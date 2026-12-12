@@ -1,11 +1,11 @@
 import Darwin
 import Foundation
 
-/// Tells which country an address is in, from a file in the MaxMind DB format.
+/// Tells which country an address is in or who owns it, from a file in the MaxMind DB format.
 ///
 /// The file is a tree that is walked one bit of the address at a time. It stays on disk, so only the few pages that
-/// are used take up memory. Nothing in it is trusted to be right: a damaged file gives no countries, not a crash.
-public final class CountryBook: Sendable {
+/// are used take up memory. Nothing in it is trusted to be right: a damaged file gives no answers, not a crash.
+public final class AddressBook: Sendable {
     private let file: Data
     private let nodes: Int
     /// Bytes per node: two numbers of 24, 28 or 32 bits.
@@ -15,11 +15,13 @@ public final class CountryBook: Sendable {
     private let start: Int
     public let built: Date
 
-    /// Beside the app's other resources, or where `scripts/update-countries.sh` puts it.
-    public static func standard() -> CountryBook? {
-        let built = URL(filePath: FileManager.default.currentDirectoryPath).appending(path: "Data/server-country.mmdb")
-        let places = [Bundle.main.resourceURL?.appending(path: "server-country.mmdb"), built].compactMap { $0 }
-        return places.lazy.compactMap { try? Data(contentsOf: $0, options: .alwaysMapped) }.compactMap(CountryBook.init).first
+    public static let countries = standard("server-country"), owners = standard("origin-asn")
+
+    /// Beside the app's other resources, or where `scripts/update-addresses.sh` puts it.
+    private static func standard(_ name: String) -> AddressBook? {
+        let built = URL(filePath: FileManager.default.currentDirectoryPath).appending(path: "Data/\(name).mmdb")
+        let places = [Bundle.main.resourceURL?.appending(path: "\(name).mmdb"), built].compactMap { $0 }
+        return places.lazy.compactMap { try? Data(contentsOf: $0, options: .alwaysMapped) }.compactMap(AddressBook.init).first
     }
 
     public init?(_ data: Data) {
@@ -48,6 +50,28 @@ public final class CountryBook: Sendable {
 
     /// Two letters, such as SE. Nil when it is not known, as for addresses on a local network.
     public func country(of address: String) -> String? {
+        guard case .map(let country)? = record(of: address)?["country"], case .text(let code)? = country["iso_code"],
+              code.count == 2, code.allSatisfy({ $0.isASCII && $0.isUppercase }) else { return nil }
+        return code
+    }
+
+    /// Who runs the network that an address belongs to, such as Cloudflare, Inc. Nil when it is not known.
+    public func owner(of address: String) -> String? {
+        guard let record = record(of: address) else { return nil }
+        if case .text(let name)? = record["autonomous_system_organization"], let name = Self.tidy(name) { return name }
+        if case .number(let number)? = record["autonomous_system_number"], number > 0 { return "AS\(number)" }
+        return nil
+    }
+
+    /// The name is chosen by its owner, so it is kept short and on one line. Some are written twice, as "Name - Name".
+    static func tidy(_ name: String) -> String? {
+        let safe = name.unicodeScalars.filter { ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
+        let parts = String(String.UnicodeScalarView(safe)).components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }
+        let text = parts.count == 2 && parts[0].lowercased() == parts[1].lowercased() ? parts[1] : parts.joined(separator: " - ")
+        return text.isEmpty ? nil : String(text.prefix(80))
+    }
+
+    private func record(of address: String) -> [String: Reader.Value]? {
         var four = in_addr(), six = in6_addr()
         let bytes: [UInt8]
         var node: Int
@@ -69,9 +93,8 @@ public final class CountryBook: Sendable {
         guard node > nodes else { return nil }
         let data = nodes * nodeSize + 16
         var reader = Reader(file: file, base: data)
-        guard case .map(let record)? = reader.value(at: data + node - nodes - 16), case .map(let country)? = record["country"],
-              case .text(let code)? = country["iso_code"], code.count == 2, code.allSatisfy({ $0.isASCII && $0.isUppercase }) else { return nil }
-        return code
+        guard case .map(let record)? = reader.value(at: data + node - nodes - 16) else { return nil }
+        return record
     }
 
     private static func next(_ file: Data, _ node: Int, _ bit: Int, _ size: Int) -> Int {

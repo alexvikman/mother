@@ -12,7 +12,11 @@ private struct Maker {
     static func number(_ n: Int) -> Data { Data([6 << 5 | 4]) + Data((0..<4).map { UInt8(n >> (24 - 8 * $0) & 255) }) }
 
     mutating func add(_ prefix: [UInt8], bits: Int, _ code: String) {
-        records.append(Data([7 << 5 | 1]) + Self.text("country") + Data([7 << 5 | 1]) + Self.text("iso_code") + Self.text(code))
+        add(prefix, bits: bits, record: Data([7 << 5 | 1]) + Self.text("country") + Data([7 << 5 | 1]) + Self.text("iso_code") + Self.text(code))
+    }
+
+    mutating func add(_ prefix: [UInt8], bits: Int, record: Data) {
+        records.append(record)
         var node = 0
         for i in 0..<bits {
             let bit = Int(prefix[i / 8] >> UInt8(7 - i % 8)) & 1
@@ -54,7 +58,7 @@ private struct Maker {
     }
 
     @Test(arguments: [24, 28, 32]) func findsCountries(size: Int) throws {
-        let book = try #require(CountryBook(maker().file(size)))
+        let book = try #require(AddressBook(maker().file(size)))
         #expect(book.country(of: "9.9.255.1") == "SE")
         #expect(book.country(of: "9.10.7.255") == "DE")
         #expect(book.country(of: "9.10.8.0") == nil)
@@ -64,6 +68,22 @@ private struct Maker {
         #expect(book.built == Date(timeIntervalSince1970: 1000))
     }
 
+    @Test func findsOwners() throws {
+        var m = Maker()
+        func owner(_ last: UInt8, _ number: Int, _ name: String?) {
+            let organization = name.map { Maker.long("autonomous_system_organization") + Maker.long($0) } ?? Data()
+            m.add([UInt8](repeating: 0, count: 12) + [9, 9, 9, last], bits: 128,
+                  record: Data([7 << 5 | (name == nil ? 1 : 2)]) + Maker.text("autonomous_system_number") + Maker.number(number) + organization)
+        }
+        owner(1, 19281, "Quad9"); owner(2, 64500, nil); owner(3, 64501, "Solution Ltd - Solution Ltd"); owner(4, 64502, "A\tB\n"); owner(5, 0, "")
+        let book = try #require(AddressBook(m.file(28)))
+        #expect((1...6).map { book.owner(of: "9.9.9.\($0)") } == ["Quad9", "AS64500", "Solution Ltd", "AB", nil, nil])
+        #expect(book.country(of: "9.9.9.1") == nil)
+        #expect(AddressBook.tidy(String(repeating: "x", count: 500))?.count == 80)
+        #expect(AddressBook.tidy("ARC International - Telecoms") == "ARC International - Telecoms")
+        #expect(ConnectionFilter("owner:quad").matches(Connection(flow: Flow(id: 1, app: "A", host: nil, ip: "9.9.9.1", owner: "Quad9"), status: .live, openedAt: 0, openedOn: 0)))
+    }
+
     @Test func damagedFilesAreHarmless() {
         let good = maker().file(24)
         var random = SystemRandomNumberGenerator()
@@ -71,21 +91,21 @@ private struct Maker {
             var bad = good
             for _ in 0..<(i % 8 + 1) { bad[Int.random(in: 0..<bad.count, using: &random)] = .random(in: 0...255, using: &random) }
             if i % 3 == 0 { bad = bad.prefix(Int.random(in: 0..<bad.count, using: &random)) }
-            guard let book = CountryBook(bad) else { continue }
+            guard let book = AddressBook(bad) else { continue }
             for address in ["9.9.1.1", "9.10.5.5", "2a00:1200::1"] { _ = book.country(of: address) }
         }
     }
 
     @Test func connectionsGetCountries() {
-        var a = Annotator { ["9.9.9.9": "SE"][$0] }
+        var a = Annotator { $0 == "9.9.9.9" ? Place(country: "SE", owner: "Quad9") : Place() }
         func flow(_ ip: String) -> Flow { Flow(id: 1, app: "A", transport: .udp, host: nil, ip: ip, port: 443, localIP: "10.0.0.2", localPort: 5) }
         guard case .opened(let known)? = a.take([.opened(flow("9.9.9.9"))], [], time: 1).first else { Issue.record(); return }
-        #expect(known.country == "SE")
+        #expect(known.country == "SE" && known.owner == "Quad9")
         guard case .existing(let old, _, _)? = a.take([.existing(flow("9.9.9.9"), FlowStats(), age: 1)], [], time: 1).first else { Issue.record(); return }
         #expect(old.country == "SE")
         // Found out later, from packets
         let events = a.take([.opened(flow(""))], [PacketNews(line: "peer\tudp\t10.0.0.2\t5\t9.9.9.9\t1")!], time: 2)
-        #expect(events.contains { if case .identified(_, let i) = $0 { i.peer?.country == "SE" } else { false } })
+        #expect(events.contains { if case .identified(_, let i) = $0 { i.peer?.place.country == "SE" } else { false } })
     }
 
     @Test func knowsTheLocalNetwork() {

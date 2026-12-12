@@ -1,6 +1,6 @@
 //! Turns packets into lines of text for the app, one event per line with tabs in between.
 
-use crate::{dns, packet::{Packet, Transport, parse}, quic, tls};
+use crate::{dns, packet::{Packet, Transport, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
@@ -22,6 +22,22 @@ struct Question {
     kind: u16,
 }
 
+/// What both ends of an SSH connection have offered so far.
+#[derive(Default)]
+struct Shell {
+    since: f64,
+    client: Option<protocols::Offer>,
+    server: Option<protocols::Offer>,
+}
+
+/// Which device has an address on the local network.
+struct Holder {
+    device: [u8; 6],
+    /// The one that had it before, and when that changed.
+    before: Option<([u8; 6], f64)>,
+    said: f64,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     hellos: HashMap<Pair, Waiting>,
@@ -30,8 +46,15 @@ pub struct Analysis {
     done: HashMap<(SocketAddr, SocketAddr), f64>,
     /// Who is at the other end of open UDP ports, and when it was last said.
     peers: HashMap<(SocketAddr, SocketAddr), f64>,
+    /// SSH connections being made, by this computer's end and the other.
+    shells: HashMap<(SocketAddr, SocketAddr), Shell>,
+    /// Tunnels that have been asked for, from and to, and when.
+    tunnels: HashMap<(SocketAddr, SocketAddr, Vpn), f64>,
+    /// What has been said about a connection, so that it is not said over and over.
+    said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
+    devices: HashMap<[u8; 4], Holder>,
     /// Addresses of this computer.
-    pub own: HashSet<IpAddr>,
+    own: HashSet<IpAddr>,
     pub lines: Vec<String>,
 }
 
@@ -39,6 +62,9 @@ pub struct Analysis {
 const DNS_PATIENCE: f64 = 5.0;
 const HELLO_PATIENCE: f64 = 5.0;
 const MOST_WAITING: usize = 2048;
+const TUNNEL_PATIENCE: f64 = 5.0;
+/// How soon two devices have to take an address from each other to be using it at the same time.
+const CONFLICT: f64 = 60.0;
 /// How often to repeat who is at the other end, as the app may not have known the port the first time.
 const PEER_INTERVAL: f64 = 5.0;
 
@@ -51,7 +77,7 @@ impl Analysis {
                 self.peer(&p, time);
                 if p.from.port() == 53 || p.to.port() == 53 {
                     self.dns(&p, time);
-                } else {
+                } else if !self.tunnel(&p, time) {
                     self.quic(&p, time);
                 }
             }
@@ -78,10 +104,66 @@ impl Analysis {
         self.hellos.retain(|_, w| time - w.since < HELLO_PATIENCE);
         self.done.retain(|_, since| time - *since < 30.0);
         self.peers.retain(|_, said| time - *said < PEER_INTERVAL);
+        self.said.retain(|_, said| time - *said < 60.0);
+        self.shells.retain(|_, s| time - s.since < 30.0);
+        let silent: Vec<_> = self.tunnels.iter().filter(|(_, since)| time - **since >= TUNNEL_PATIENCE).map(|(k, _)| *k).collect();
+        for key in silent {
+            self.tunnels.remove(&key);
+            self.line("tunnel", Transport::Udp, key.0, key.1, &[key.2.name(), "timeout"]);
+        }
         let late: Vec<_> = self.questions.iter().filter(|(_, q)| time - q.since >= DNS_PATIENCE).map(|(k, _)| *k).collect();
         for key in late {
             let q = self.questions.remove(&key).expect("just found");
             self.answer(key.1, "timeout", DNS_PATIENCE, &q, "");
+        }
+    }
+
+    /// What was known about the local network is worth nothing on another one.
+    pub fn set_own(&mut self, own: HashSet<IpAddr>) {
+        if own != self.own {
+            self.devices.clear();
+            self.own = own;
+        }
+    }
+
+    /// An ARP packet. Two devices that keep taking the same address from each other is a mistake, or someone who wants
+    /// to get in between.
+    pub fn arp(&mut self, bytes: &[u8], time: f64) {
+        let Some((address, device)) = protocols::arp(bytes) else { return };
+        if self.devices.len() >= MOST_WAITING {
+            self.devices.clear();
+        }
+        let holder = self.devices.entry(address).or_insert(Holder { device, before: None, said: f64::NEG_INFINITY });
+        if holder.device == device {
+            return;
+        }
+        let is_back = holder.before.is_some_and(|(before, since)| before == device && time - since < CONFLICT);
+        let other = std::mem::replace(&mut holder.device, device);
+        holder.before = Some((other, time));
+        if is_back && time - holder.said >= CONFLICT {
+            holder.said = time;
+            let name = |d: [u8; 6]| d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+            let mut both = [name(device), name(other)];
+            both.sort();
+            self.lines.push(format!("conflict\t{}\t{}", IpAddr::from(address), both.join(",")));
+        }
+    }
+
+    /// This computer's end and the other. The one with the lower port is taken for the server when neither is known.
+    fn ends(&self, p: &Packet) -> (SocketAddr, SocketAddr) {
+        let is_from = if self.own.contains(&p.from.ip()) != self.own.contains(&p.to.ip()) { self.own.contains(&p.from.ip()) } else { p.from.port() >= p.to.port() };
+        if is_from { (p.from, p.to) } else { (p.to, p.from) }
+    }
+
+    /// Says something about a connection unless it was just said.
+    fn say(&mut self, p: &Packet, event: &str, what: &'static str, time: f64) {
+        let (local, remote) = self.ends(p);
+        if self.said.len() >= MOST_WAITING {
+            self.said.clear();
+        }
+        // Passwords and protocols have names that differ, so the name is enough to tell them apart.
+        if self.said.insert((local, remote, what), time).is_none_or(|before| time - before >= 60.0) {
+            self.line(event, p.transport, local, remote, &[what]);
         }
     }
 
@@ -111,6 +193,88 @@ impl Analysis {
         self.line("peer", p.transport, local, remote, &[]);
     }
 
+    /// Follows attempts to open a tunnel. Returns whether the packet was one.
+    fn tunnel(&mut self, p: &Packet, time: f64) -> bool {
+        match protocols::tunnel(p.content, p.from.port() == 1194 || p.to.port() == 1194) {
+            // Strangers that knock get no answer, and that is no fault.
+            Some(Step::Asks(_)) if !self.own.is_empty() && !self.own.contains(&p.from.ip()) => {}
+            Some(Step::Asks(kind)) => {
+                if self.tunnels.len() >= MOST_WAITING {
+                    self.tunnels.clear();
+                }
+                self.tunnels.entry((p.from, p.to, kind)).or_insert(time);
+            }
+            Some(Step::Answers(kind)) => {
+                // Without a question it may be anything.
+                if self.tunnels.remove(&(p.to, p.from, kind)).is_none() {
+                    return false;
+                }
+                self.line("tunnel", p.transport, p.to, p.from, &[kind.name(), "ok"]);
+            }
+            None => return false,
+        }
+        true
+    }
+
+    /// Recognises what is spoken, and notices what should not be sent as it is.
+    fn conversation(&mut self, p: &Packet, time: f64) {
+        let b = p.content;
+        let offer = if let Some((version, rest)) = protocols::ssh_greeting(b) {
+            self.say(p, "speaks", "ssh", time);
+            let (local, remote) = self.ends(p);
+            if version.starts_with("1.") && version != "1.99" {
+                self.line("shell", p.transport, local, remote, &["", "SSH 1"]);
+            }
+            if self.shells.len() >= MOST_WAITING {
+                self.shells.clear();
+            }
+            self.shells.entry((local, remote)).or_insert_with(|| Shell { since: time, ..Default::default() });
+            protocols::ssh_offer(rest)
+        } else {
+            protocols::ssh_offer(b)
+        };
+        if let Some(offer) = offer {
+            let key = self.ends(p);
+            let Some(shell) = self.shells.get_mut(&key) else { return };
+            if p.from.port() > p.to.port() { shell.client = Some(offer) } else { shell.server = Some(offer) }
+            if let (Some(client), Some(server)) = (&shell.client, &shell.server) {
+                if let Some(a) = protocols::ssh_agreement(client, server) {
+                    self.line("shell", p.transport, key.0, key.1, &[&a.cipher, &a.weak.join(",")]);
+                }
+                self.shells.remove(&key);
+            }
+            return;
+        }
+        if let Some(code) = protocols::http_error(b) {
+            let (local, remote) = self.ends(p);
+            return self.line("weberror", p.transport, local, remote, &[&code.to_string()]);
+        }
+        match protocols::text_line(p.to.port(), b) {
+            Line::Anonymous => {
+                self.said.insert((p.from, p.to, "anonymous"), time);
+            }
+            Line::Password(kind) if !self.said.contains_key(&(p.from, p.to, "anonymous")) => self.say(p, "password", kind, time),
+            _ => {}
+        }
+        if protocols::is_mysql_greeting(b) {
+            self.say(p, "speaks", "mysql", time);
+        } else if protocols::is_postgres_start(b) {
+            self.say(p, "speaks", "postgres", time);
+        } else if protocols::postgres_wants_password(b) {
+            self.say(p, "password", "PostgreSQL", time);
+        } else if let Some(has_password) = protocols::redis_command(b) {
+            self.say(p, "speaks", "redis", time);
+            if has_password {
+                self.say(p, "password", "Redis", time);
+            }
+        } else if let Some(has_password) = protocols::mqtt_connect(b) {
+            self.say(p, "speaks", "mqtt", time);
+            if has_password {
+                self.say(p, "password", "MQTT", time);
+            }
+        }
+    }
+
     fn tcp(&mut self, p: &Packet, time: f64) {
         let key = (p.transport, p.from, p.to);
         if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&2) {
@@ -119,9 +283,12 @@ impl Analysis {
             }
             return;
         }
-        if p.to.port() == 80 && !p.content.starts_with(&[0x16]) {
+        if p.content.get(..4).is_some_and(|start| protocols::HTTP_METHODS.iter().any(|m| start == *m)) {
             if let Some(host) = http_host(p.content) {
                 self.line("name", p.transport, p.from, p.to, &[&host, "http"]);
+            }
+            if protocols::http_has_password(p.content) {
+                self.say(p, "password", "HTTP", time);
             }
             return;
         }
@@ -135,7 +302,7 @@ impl Analysis {
             }
             w.bytes.extend_from_slice(p.content);
         } else {
-            return;
+            return self.conversation(p, time);
         }
         let hello = tls::client_hello(&self.hellos[&key].bytes);
         self.finish(key, hello, "tls");
@@ -213,7 +380,7 @@ fn http_host(b: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{quic::tests::{crypto, seal}, testing::*};
+    use crate::{protocols::tests::ssh_packet, quic::tests::{crypto, seal}, testing::*};
 
     fn lines(packets: &[Vec<u8>]) -> Vec<String> {
         let mut a = Analysis::default();
@@ -251,7 +418,7 @@ mod tests {
         let (out, back) = (udp(false, 51820, 51820, &[4; 40]), udp_back(51820, 51820, &[4; 40]));
         a.take(&out, 0.0);
         assert!(a.lines.is_empty()); // Cannot tell which end is ours
-        a.own.insert("10.0.0.2".parse().unwrap());
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
         for (i, p) in [&out, &back, &out, &back].iter().enumerate() {
             a.take(p, i as f64);
         }
@@ -286,6 +453,82 @@ mod tests {
         assert!(lines(&[tcp(false, 1, 2, 1, FINISH, b""), tcp_back(1, 2, RESET)]).is_empty());
     }
 
+    fn tcp_answer(local: u16, remote: u16, content: &[u8]) -> Vec<u8> {
+        let mut p = tcp_back(local, remote, PUSH);
+        p.extend(content);
+        let length = (p.len() as u16).to_be_bytes();
+        p[2..4].copy_from_slice(&length);
+        p
+    }
+
+    #[test]
+    fn follows_ssh() {
+        let modern = ssh_packet(["curve25519-sha256", "ssh-ed25519", "aes256-gcm@openssh.com,aes128-cbc", "aes256-gcm@openssh.com", "hmac-sha2-256", "hmac-sha2-256"]);
+        let old = ssh_packet(["curve25519-sha256", "ssh-ed25519", "aes128-cbc", "aes128-cbc", "hmac-sha2-256", "hmac-sha2-256"]);
+        let talk = |server: &[u8]| lines(&[
+            tcp(false, 50000, 2222, 1, PUSH, b"SSH-2.0-OpenSSH_9.9\r\n"), tcp_answer(50000, 2222, &[b"SSH-2.0-x\r\n", server].concat()),
+            tcp(false, 50000, 2222, 22, PUSH, &modern), tcp(false, 50000, 2222, 22, PUSH, &modern),
+        ]);
+        let ends = "tcp\t10.0.0.2\t50000\t9.9.9.9\t2222";
+        assert_eq!(talk(&modern), [format!("speaks\t{ends}\tssh"), format!("shell\t{ends}\taes256-gcm@openssh.com\t")]);
+        assert_eq!(talk(&old)[1], format!("shell\t{ends}\taes128-cbc\taes128-cbc"));
+        assert_eq!(lines(&[tcp_answer(50000, 22, b"SSH-1.5-old\n")])[1], "shell\ttcp\t10.0.0.2\t50000\t9.9.9.9\t22\t\tSSH 1");
+    }
+
+    #[test]
+    fn tells_of_passwords_once_and_never_which() {
+        let login = tcp(false, 50000, 8080, 1, PUSH, b"GET / HTTP/1.1\r\nHost: a.se\r\nAuthorization: Basic c2VjcmV0\r\n\r\n");
+        let found = lines(&[login.clone(), login]);
+        assert_eq!(found.iter().filter(|l| l.starts_with("password")).collect::<Vec<_>>(), ["password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t8080\tHTTP"]);
+        assert!(!found.join("").contains("c2VjcmV0"));
+        assert_eq!(lines(&[tcp(false, 5000, 21, 1, PUSH, b"USER me\r\n"), tcp(false, 5000, 21, 9, PUSH, b"PASS hunter2\r\n")]), ["password\ttcp\t10.0.0.2\t5000\t9.9.9.9\t21\tFTP"]);
+        assert!(lines(&[tcp(false, 5000, 21, 1, PUSH, b"USER anonymous\r\n"), tcp(false, 5000, 21, 9, PUSH, b"PASS me@a.se\r\n")]).is_empty());
+        assert_eq!(lines(&[tcp_answer(50000, 5432, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3])]), ["password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t5432\tPostgreSQL"]);
+    }
+
+    #[test]
+    fn recognises_protocols_on_any_port() {
+        assert_eq!(lines(&[tcp(false, 50000, 7000, 1, PUSH, b"*1\r\n$4\r\nPING\r\n")]), ["speaks\ttcp\t10.0.0.2\t50000\t9.9.9.9\t7000\tredis"]);
+        assert_eq!(lines(&[tcp(false, 50000, 7000, 1, PUSH, &[0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f])]), ["speaks\ttcp\t10.0.0.2\t50000\t9.9.9.9\t7000\tpostgres"]);
+        assert_eq!(lines(&[tcp_answer(50000, 80, b"HTTP/1.1 503 Busy\r\n")]), ["weberror\ttcp\t10.0.0.2\t50000\t9.9.9.9\t80\t503"]);
+    }
+
+    #[test]
+    fn notices_tunnels_without_answers() {
+        let (ask, answer) = ([&[1, 0, 0, 0][..], &[7; 144]].concat(), [&[2, 0, 0, 0][..], &[7; 88]].concat());
+        let mut a = Analysis::default();
+        a.take(&udp(false, 51820, 51820, &ask), 0.0);
+        a.take(&udp_back(51820, 51820, &answer), 0.1);
+        a.take(&udp(false, 51820, 51820, &ask), 1.0);
+        a.take(&udp(false, 51820, 51820, &ask), 4.0);
+        a.clean_up(6.5);
+        a.clean_up(60.0);
+        let ends = "udp\t10.0.0.2\t51820\t9.9.9.9\t51820\twireguard";
+        assert_eq!(a.lines, [format!("tunnel\t{ends}\tok"), format!("tunnel\t{ends}\ttimeout")]);
+
+        // Someone who knocks on a closed door
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take(&udp_back(51820, 40000, &ask), 0.0);
+        a.clean_up(10.0);
+        assert!(!a.lines.iter().any(|l| l.starts_with("tunnel")));
+    }
+
+    #[test]
+    fn notices_two_devices_with_one_address() {
+        let packet = |device: u8| [&[0, 1, 8, 0, 6, 4, 0, 2][..], &[2, 0, 0, 0, 0, device], &[10, 0, 0, 1], &[0; 10]].concat();
+        let talk = |times: &[(u8, f64)]| {
+            let mut a = Analysis::default();
+            times.iter().for_each(|(device, time)| a.arp(&packet(*device), *time));
+            a.lines
+        };
+        // Handed over to another device
+        assert!(talk(&[(1, 0.0), (1, 1.0), (2, 2.0), (2, 50.0)]).is_empty());
+        // One that sleeps, while another answers for it
+        assert!(talk(&[(1, 0.0), (2, 2.0), (1, 500.0)]).is_empty());
+        assert_eq!(talk(&[(1, 0.0), (2, 2.0), (1, 5.0), (2, 6.0), (1, 7.0)]), ["conflict\t10.0.0.1\t02:00:00:00:00:01,02:00:00:00:00:02"]);
+    }
+
     #[test]
     fn nonsense_is_harmless() {
         let mut x = 12345u64;
@@ -294,14 +537,21 @@ mod tests {
             tcp(false, 50000, 443, 1, PUSH, &client_hello("example.com", 300)), udp(true, 1, 53, &dns_answer(1, "a.b.c", 0, &["1.2.3.4".parse().unwrap()])),
             udp(false, 1, 443, &seal(&[1; 8], 0, &crypto(0, b"abc"))),
             tcp(false, 443, 5, 1, ACK, &[0x16, 3, 3, 0, 50, 2, 0, 0, 46, 3, 3, 1, 1, 1]),
+            tcp(false, 5, 22, 1, PUSH, &[b"SSH-2.0-x\r\n", ssh_packet(["a", "b", "c", "c", "d", "d"]).as_slice()].concat()),
+            tcp(false, 22, 5, 1, PUSH, &[b"SSH-2.0-x\r\n", ssh_packet(["a", "b", "c", "c", "d", "d"]).as_slice()].concat()),
+            tcp(false, 5, 1883, 1, PUSH, b"\x10\x14\0\x04MQTT\x04\xc2\0\0"), tcp(false, 5, 6379, 1, PUSH, b"*2\r\n$4\r\nauth\r\n$1\r\na\r\n"),
+            tcp(false, 3306, 5, 1, PUSH, &[&[0x0f, 0, 0, 0, 10][..], b"8.4.0\0", &[1; 8]].concat()), tcp(false, 5, 80, 1, PUSH, b"POST / HTTP/1.1\r\nHost: a\r\n\r\npassword=b"),
+            udp(false, 1194, 1194, &[&[0x38; 9][..], &[0; 5]].concat()), tcp(false, 5, 5432, 1, PUSH, &[&[0, 0, 0, 16, 0, 3, 0, 0][..], b"user\0me\0"].concat()),
         ];
         let mut a = Analysis::default();
         for i in 0..200_000u64 {
-            let mut p = seeds[(i % 4) as usize].clone();
+            let mut p = seeds[i as usize % seeds.len()].clone();
             for _ in 0..random() % 6 { let at = random() as usize % p.len(); p[at] = random() as u8; }
             p.truncate(random() as usize % (p.len() + 1));
             a.take(&p, i as f64 * 0.001);
+            a.arp(p.get(20..).unwrap_or(&[]), i as f64 * 0.001);
         }
+        a.clean_up(1e6);
         assert!(a.lines.iter().all(|l| !l.contains('\n')));
     }
 }

@@ -1,0 +1,164 @@
+/// What the traffic says about how well things work.
+extension ConnectionTracker {
+    /// Leaves out what the source cannot know, instead of calling it healthy.
+    public func findings(window: Double = 300) -> [Finding] {
+        let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
+        let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
+        guard seesPackets else { return common }
+        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, passwordFinding(since, name), webFinding(since, name), guessFinding(since, name),
+                         conflictFinding(since, name)] + [tunnelFinding(since, name)].compactMap { $0 }
+    }
+
+    private func handshakeFinding(_ since: Double, _ window: String) -> Finding {
+        let handshakes = handshakes.filter { $0.time >= since }
+        let failed = handshakes.filter { $0.outcome != nil }
+        let share = handshakes.isEmpty ? 0 : Double(failed.count) / Double(handshakes.count)
+        return Finding(
+            title: "TCP handshakes", severity: failed.isEmpty ? .good : share > 0.1 && failed.count > 2 ? .bad : .warning,
+            verdict: failed.isEmpty ? "Healthy" : "Failing",
+            summary: "\(failed.count) of \(handshakes.count) failed", window: window,
+            evidence: grouped(failed.map { ($0.flow, $0.outcome!.rawValue) }))
+    }
+
+    private func resetFinding(_ since: Double, _ window: String) -> Finding {
+        let resets = resets.filter { $0.time >= since }
+        return Finding(title: "Resets", severity: resets.isEmpty ? .good : .warning, verdict: resets.isEmpty ? "None" : "Seen",
+                summary: "\(Self.count(resets.count, "open connection")) cut by the other side", window: window,
+                evidence: grouped(resets.map { ($0.flow, "Reset") }))
+    }
+
+    private var qualityFinding: Finding {
+        let poor = openConnections.filter(\.stats.isLossy).sorted { $0.stats.resentBytes > $1.stats.resentBytes }
+        let sent = openConnections.reduce(0) { $0 + $1.stats.bytesOut }, resent = openConnections.reduce(0) { $0 + $1.stats.resentBytes }
+        return Finding(title: "Flow quality", severity: poor.isEmpty ? .good : .warning, verdict: poor.isEmpty ? "Good" : "Lossy",
+                       summary: String(format: "%.1f%% of what was sent had to be sent again", sent > 0 ? resent / sent * 100 : 0), window: "open now",
+                       evidence: poor.map { .init(app: $0.flow.app, subject: $0.flow.endpoint,
+                                                  detail: String(format: "%.0f%% resent", min($0.stats.resentBytes / max($0.stats.bytesOut, 1), 1) * 100), filter: Self.filter($0.flow)) })
+    }
+
+    private func dnsFinding(_ since: Double, _ window: String) -> Finding {
+        let lookups = lookups.filter { $0.time >= since }
+        let latencies = lookups.filter { $0.answer.outcome != .timeout }.map(\.answer.latency).sorted()
+        // A name that does not exist is an answer too.
+        let failed = lookups.filter { $0.answer.outcome == .serverFailure || $0.answer.outcome == .timeout }
+        let share = lookups.isEmpty ? 0 : Double(failed.count) / Double(lookups.count)
+        let latency = latencies.isEmpty ? "" : ", 95% answered within \(Int(latencies[min(latencies.count * 95 / 100, latencies.count - 1)])) ms"
+        return Finding(title: "DNS", severity: failed.isEmpty ? .good : share > 0.2 ? .bad : .warning,
+                       verdict: failed.isEmpty ? "Responsive" : "Failures",
+                       summary: "\(Self.count(lookups.count, "lookup")), \(failed.count) failed\(latency)", window: window,
+                       evidence: failed.map { .init(app: $0.answer.app, subject: $0.answer.host, detail: $0.answer.outcome.rawValue, filter: "") })
+    }
+
+    private var cleartextFinding: Finding {
+        let open = openConnections.filter { $0.flow.isCleartext }
+        return Finding(title: "Unencrypted", severity: open.isEmpty ? .good : .warning, verdict: open.isEmpty ? "None" : "In use",
+                       summary: "\(Self.count(open.count, "connection")) without encryption", window: "open now",
+                       evidence: grouped(open.map { ($0.flow, $0.flow.proto.rawValue) }))
+    }
+
+    private var weakFinding: Finding {
+        let weak = openConnections.filter { $0.flow.weakness != nil }
+        return Finding(title: "Old encryption", severity: weak.isEmpty ? .good : .warning, verdict: weak.isEmpty ? "None" : "In use",
+                       summary: "\(Self.count(weak.count, "connection")) with encryption that is no longer safe", window: "open now",
+                       evidence: grouped(weak.map { ($0.flow, $0.flow.weakness!) }))
+    }
+
+    /// Passwords that anyone along the way could have read.
+    private func passwordFinding(_ since: Double, _ window: String) -> Finding {
+        let sent = notices.compactMap { item -> (Flow, String)? in
+            if item.time >= since, case .password(let how) = item.notice { (item.flow, how) } else { nil }
+        }
+        return Finding(title: "Passwords", severity: sent.isEmpty ? .good : sent.contains { !$0.0.isNearby } ? .bad : .warning, verdict: sent.isEmpty ? "Safe" : "Exposed",
+                       summary: sent.isEmpty ? "None seen without encryption" : "\(Self.count(Set(sent.map(\.0.id)).count, "connection")) sent one without encryption", window: window,
+                       evidence: grouped(sent), isOccasional: true)
+    }
+
+    /// Only what is sent without encryption can be read, so this is far from all.
+    private func webFinding(_ since: Double, _ window: String) -> Finding {
+        let errors = notices.compactMap { item -> (Flow, Int)? in
+            if item.time >= since, case .webError(let code) = item.notice { (item.flow, code) } else { nil }
+        }
+        let broken = errors.count { $0.1 >= 500 }, refused = errors.count - broken
+        // A page that is missing now and then is nothing to worry about.
+        let isGood = broken == 0 && refused < 10
+        return Finding(title: "Web servers", severity: isGood ? .good : .warning, verdict: errors.isEmpty ? "Good" : isGood ? "A few errors" : "Errors",
+                       summary: errors.isEmpty ? "No errors from those without encryption" : "\(broken) failed and \(refused) refused, of those without encryption", window: window,
+                       evidence: grouped(errors.map { ($0.0, "\($0.1)\(Self.webErrors[$0.1].map { " " + $0 } ?? "")") }), isOccasional: true)
+    }
+    private static let webErrors = [400: "Bad request", 401: "Not signed in", 403: "Forbidden", 404: "Not found", 429: "Too many requests", 500: "Server error", 502: "Bad gateway", 503: "Unavailable", 504: "Gateway timeout"]
+
+    /// Nil when no tunnel has been opened, which is most of the time.
+    private func tunnelFinding(_ since: Double, _ window: String) -> Finding? {
+        let tries = notices.compactMap { item -> (flow: Flow, isAnswered: Bool)? in
+            if item.time >= since, case .tunnel(let isAnswered) = item.notice { (item.flow, isAnswered) } else { nil }
+        }
+        guard !tries.isEmpty else { return nil }
+        let failed = tries.filter { !$0.isAnswered }
+        // It may have been answered since.
+        var latest: [UInt64: Bool] = [:]
+        for item in tries { latest[item.flow.id] = item.isAnswered }
+        return Finding(title: "VPN", severity: failed.isEmpty ? .good : latest.values.contains(false) ? .bad : .warning, verdict: failed.isEmpty ? "Answers" : "No answer",
+                       summary: "\(failed.count) of \(Self.count(tries.count, "handshake")) got no answer", window: window,
+                       evidence: grouped(failed.map { ($0.flow, "No answer, \($0.flow.proto.rawValue)") }), isOccasional: true)
+    }
+
+    /// Malware tries made-up names until one exists.
+    private func guessFinding(_ since: Double, _ window: String) -> Finding {
+        // Few addresses have a name, so looking for one in vain is normal.
+        let missing = lookups.filter { $0.time >= since && $0.answer.outcome == .notFound && !$0.answer.host.hasSuffix(".arpa") }
+        // The most names in any minute
+        var counts: [String: Int] = [:], most = 0, first = 0
+        for item in missing {
+            counts[item.answer.host, default: 0] += 1
+            while item.time - missing[first].time > 60 {
+                let old = missing[first].answer.host
+                counts[old] = counts[old] == 1 ? nil : counts[old]! - 1
+                first += 1
+            }
+            most = max(most, counts.count)
+        }
+        let names = Set(missing.map(\.answer.host)), isMany = most >= Self.manyGuesses
+        let places = !isMany ? [] : Dictionary(grouping: names, by: TargetResolver.baseDomain).sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+        return Finding(title: "Unknown names", severity: isMany ? .warning : .good, verdict: isMany ? "Many" : "Normal",
+                       summary: names.isEmpty ? "All names that were looked up exist" : "\(Self.count(names.count, "name")) that \(names.count == 1 ? "does" : "do") not exist" + (isMany ? ", \(most) within a minute" : ""), window: window,
+                       evidence: places.map { .init(app: "", subject: $0.value.count == 1 ? $0.value[0] : "*.\($0.key)", detail: Self.count($0.value.count, "name"), filter: "") }, isOccasional: true)
+    }
+    private static let manyGuesses = 20
+
+    private func conflictFinding(_ since: Double, _ window: String) -> Finding {
+        let found = conflicts.filter { $0.time >= since }
+        let addresses = Dictionary(found.map { ($0.conflict.ip, $0.conflict) }, uniquingKeysWith: { $1 })
+        return Finding(title: "Local network", severity: found.isEmpty ? .good : .bad, verdict: found.isEmpty ? "Good" : "Conflict",
+                       summary: found.isEmpty ? "No devices use the same address" : "\(Self.count(addresses.count, "address", "addresses")) used by two devices at once", window: window,
+                       evidence: addresses.values.sorted { $0.ip < $1.ip }.map { .init(app: "", subject: $0.ip, detail: $0.devices.joined(separator: " and "), filter: "") }, isOccasional: true)
+    }
+
+    /// Finds the connections that a piece of evidence is about.
+    private static func filter(_ flow: Flow) -> String { "process:\"\(flow.app)\" host:\"\(flow.destination)\" dport:\(flow.port)" }
+
+    private static func count(_ n: Int, _ noun: String, _ many: String? = nil) -> String { "\(n) \(n == 1 ? noun : many ?? noun + "s")" }
+
+    private func grouped(_ items: [(Flow, String)]) -> [Finding.Evidence] {
+        var counts: [Finding.Evidence: Int] = [:]
+        for (flow, detail) in items {
+            counts[.init(app: flow.app, subject: flow.endpoint, detail: detail, filter: Self.filter(flow)), default: 0] += 1
+        }
+        return counts.sorted { ($1.value, $0.key.subject, $0.key.detail) < ($0.value, $1.key.subject, $1.key.detail) }
+            .map { .init(app: $0.key.app, subject: $0.key.subject, detail: $0.value == 1 ? $0.key.detail : "\($0.key.detail) ×\($0.value)", filter: $0.key.filter) }
+    }
+}
+
+public struct Finding: Sendable {
+    public enum Severity: Int, Sendable { case good, warning, bad }
+    public struct Evidence: Sendable, Hashable {
+        public let app, subject, detail: String
+        /// Shows the connections it is about. Empty when there are none.
+        public let filter: String
+    }
+    public let title: String
+    public let severity: Severity
+    public let verdict, summary, window: String
+    public let evidence: [Evidence]
+    /// Only worth a line in a summary when something has been found.
+    public var isOccasional = false
+}

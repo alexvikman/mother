@@ -35,9 +35,10 @@ enum LocalSocket {
         return with(address) { Darwin.connect(handle.fileDescriptor, $0, $1) } ? handle : nil
     }
 
+    /// Nil when someone else is listening there already, such as another Mother that is open.
     static func listen(_ path: String) -> FileHandle? {
-        guard let address = address(path), let handle = make() else { return nil }
-        unlink(path)
+        guard let address = address(path), let handle = make(), connect(path) == nil else { return nil }
+        unlink(path) // Left by one that has ended
         guard with(address, { Darwin.bind(handle.fileDescriptor, $0, $1) }), chmod(path, 0o600) == 0, Darwin.listen(handle.fileDescriptor, 8) == 0 else { return nil }
         return handle
     }

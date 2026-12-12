@@ -75,7 +75,7 @@ final class Monitor {
         case toggleGroups, toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
-        case savedHistory, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
+        case savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
     static let maxInput = 80
@@ -90,6 +90,7 @@ final class Monitor {
     var onChange: (() -> Void)?
     var onCopy: ((String) -> Void)?
     var onSavedHistory: (() -> Void)?
+    let recorder = Recorder()
 
     // Traffic
     /// One of these is running: real traffic, which cannot be blocked yet, or made-up traffic, which can.
@@ -109,6 +110,8 @@ final class Monitor {
     var hasHelper: Bool { capture?.hasHelper ?? false }
     /// When the database of countries was made.
     var countriesFrom: Date? { capture?.countriesFrom }
+    var ownersFrom: Date? { capture?.ownersFrom }
+    var knowsOwners: Bool { isSimulated || capture?.ownersFrom != nil }
     var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
     private var simulator: TrafficSimulator?
     private var live: ConnectionTracker
@@ -262,6 +265,7 @@ final class Monitor {
     /// Everything about the Mac's network that is not connections.
     private func readNetwork(_ dt: Double) {
         guard capture != nil else { return }
+        recorder.look()
         let before = packets
         packets = capture!.packets
         if case .reading = packets { live.seesPackets = true } else if packets == .off, before != .off { live.seesPackets = false }
@@ -287,6 +291,9 @@ final class Monitor {
     var watch: Watch {
         Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
     }
+
+    /// What the list shows, for saving to a file.
+    var shown: [Connection] { listed(where: filter) }
 
     func readNames() { capture?.readPackets(); packets = capture?.packets ?? .off }
     func installHelper() { capture?.installHelper(); packets = capture?.packets ?? .off }
@@ -701,6 +708,7 @@ final class Monitor {
         case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
         case .finding(let title): toggleFinding(title)
         case .savedHistory: onSavedHistory?()
+        case .stopRecording: recorder.stop()
         case .readPackets: readNames()
         case .installHelper: installHelper()
         case .removeHelper: removeHelper()

@@ -161,6 +161,14 @@ extension AppProtocol {
         case (3478...3481, _), (19302, .udp): .stun
         case (5432, .tcp): .postgres
         case (5223, .tcp): .push
+        case (21, .tcp): .ftp
+        case (23, .tcp): .telnet
+        case (110, .tcp), (995, .tcp): .pop3
+        case (3306, .tcp): .mysql
+        case (6379, .tcp): .redis
+        case (1883, .tcp), (8883, .tcp): .mqtt
+        case (51820, .udp): .wireguard
+        case (1194, _): .openvpn
         default: .unknown
         }
     }

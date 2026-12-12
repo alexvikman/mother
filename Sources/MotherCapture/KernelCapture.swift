@@ -10,18 +10,19 @@ public struct KernelCapture {
     private let engine = PacketEngine()
     private var assembler: FlowAssembler
     private var annotator: Annotator
-    /// When the database of countries was made. Nil when there is none.
-    public let countriesFrom: Date?
+    /// When the databases of countries and owners were made. Nil when there is none.
+    public let countriesFrom: Date?, ownersFrom: Date?
     /// Milliseconds by country, see `Distances`.
     public let leastLatency: [String: Double]
     private var reader = InterfaceReader()
 
     public init() throws {
         assembler = FlowAssembler(start: KernelStatistics.now)
-        let book = CountryBook.standard()
-        countriesFrom = book?.built
-        leastLatency = book == nil ? [:] : Distances.leastLatency()
-        annotator = Annotator { book?.country(of: $0) }
+        let countries = AddressBook.countries, owners = AddressBook.owners
+        countriesFrom = countries?.built
+        ownersFrom = owners?.built
+        leastLatency = countries == nil ? [:] : Distances.leastLatency()
+        annotator = Annotator { Place(country: countries?.country(of: $0) ?? "", owner: owners?.owner(of: $0) ?? "") }
         statistics = try KernelStatistics()
     }
 

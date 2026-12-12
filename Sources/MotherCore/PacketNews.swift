@@ -41,6 +41,16 @@ public struct Security: Sendable, Equatable {
     }
 }
 
+/// The encryption of an SSH connection.
+public struct Shell: Sendable, Equatable {
+    /// Empty for the first version of SSH.
+    public let cipher: String
+    /// What should not be used any more.
+    public let weak: [String]
+    public init(cipher: String, weak: [String] = []) { self.cipher = cipher; self.weak = weak }
+    public var description: String { cipher.isEmpty ? "SSH 1" : "SSH, \(cipher.split(separator: "@").first.map(String.init) ?? cipher)" }
+}
+
 /// What the packet engine reports, one line of text each.
 public enum PacketNews: Sendable, Equatable {
     case name(Endpoints, String, AppProtocol)
@@ -49,6 +59,11 @@ public enum PacketNews: Sendable, Equatable {
     /// Someone uses a UDP port that is open to anyone.
     case peer(Endpoints)
     case dns(DNSAnswer)
+    case speaks(Endpoints, AppProtocol)
+    case shell(Endpoints, Shell)
+    case noticed(Endpoints, Notice)
+    case tunnel(Endpoints, AppProtocol, isAnswered: Bool)
+    case conflict(Conflict)
     /// Of the helper. Comes first.
     case version(Int)
     case reading([String])
@@ -77,6 +92,9 @@ public enum PacketNews: Sendable, Equatable {
             }
             self = .dns(DNSAnswer(host: parts[5], kind: parts[4], outcome: outcome, latency: milliseconds, server: parts[1],
                                   addresses: parts[6].split(separator: ",").map(String.init)))
+        case "conflict":
+            guard parts.count == 3 else { return nil }
+            self = .conflict(Conflict(ip: parts[1], devices: parts[2].split(separator: ",").map(String.init)))
         default:
             guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, parts[2], local, parts[4], remote)
@@ -90,10 +108,29 @@ public enum PacketNews: Sendable, Equatable {
             case "secure":
                 guard parts.count == 8, let version = UInt16(parts[6], radix: 16), let cipher = UInt16(parts[7], radix: 16) else { return nil }
                 self = .secure(ends, Security(version: version, cipher: cipher))
+            case "speaks":
+                guard parts.count == 7, let proto = Self.protocols[parts[6]] else { return nil }
+                self = .speaks(ends, proto)
+            case "shell":
+                guard parts.count == 8 else { return nil }
+                self = .shell(ends, Shell(cipher: parts[6], weak: parts[7].split(separator: ",").map(String.init)))
+            case "password":
+                guard parts.count == 7 else { return nil }
+                self = .noticed(ends, .password(parts[6]))
+            case "weberror":
+                guard parts.count == 7, let code = Int(parts[6]) else { return nil }
+                self = .noticed(ends, .webError(code))
+            case "tunnel":
+                guard parts.count == 8, let proto = Self.protocols[parts[6]] else { return nil }
+                self = .tunnel(ends, proto, isAnswered: parts[7] == "ok")
             default: return nil
             }
         }
     }
+
+    private static let protocols: [String: AppProtocol] = [
+        "ssh": .ssh, "mysql": .mysql, "postgres": .postgres, "redis": .redis, "mqtt": .mqtt, "wireguard": .wireguard, "openvpn": .openvpn,
+    ]
 }
 
 /// Puts what packets say together with the connections they belong to, whichever is heard of first.
@@ -102,7 +139,7 @@ public struct Annotator: Sendable {
         let id: UInt64
         var endedAt: Double?
     }
-    private struct Early { var identity = Identity(); var isCut = false; var time: Double }
+    private struct Early { var identity = Identity(); var isCut = false; var notices: [Notice] = []; var time: Double }
 
     private var flows: [Endpoints: Known] = [:]
     private var ends: [UInt64: Endpoints] = [:]
@@ -119,10 +156,10 @@ public struct Annotator: Sendable {
     private var strangers: [UInt16: (key: Endpoints, time: Double)] = [:]
 
     static let mostNames = 20_000
-    private let country: @Sendable (String) -> String?
+    private let place: @Sendable (String) -> Place
 
-    /// `country` tells which country an address is in.
-    public init(country: @escaping @Sendable (String) -> String? = { _ in nil }) { self.country = country }
+    /// `place` tells where an address is and who owns it.
+    public init(place: @escaping @Sendable (String) -> Place = { _ in Place() }) { self.place = place }
 
     /// `time` is in seconds.
     public mutating func take(_ events: [FlowEvent], _ news: [PacketNews], time: Double) -> [FlowEvent] {
@@ -141,15 +178,26 @@ public struct Annotator: Sendable {
 
     private mutating func take(_ news: PacketNews, _ time: Double, _ result: inout [FlowEvent]) {
         func identify(_ key: Endpoints, _ change: (inout Identity) -> Void) {
-            if let known = flows[key] {
+            if let id = connection(key) {
                 var identity = Identity()
                 change(&identity)
-                result.append(.identified(known.id, identity))
+                result.append(.identified(id, identity))
             } else {
                 change(&early[key, default: Early(time: time)].identity)
             }
         }
+        func notice(_ key: Endpoints, _ notice: Notice) {
+            if let id = connection(key) { result.append(.noticed(id, notice)) }
+            else if early[key]?.notices.count ?? 0 < 8 { early[key, default: Early(time: time)].notices.append(notice) }
+        }
         switch news {
+        case .speaks(let key, let proto): identify(key) { $0.proto = proto }
+        case .shell(let key, let shell): identify(key) { $0.shell = shell; $0.proto = .ssh }
+        case .noticed(let key, let what): notice(key, what)
+        case .tunnel(let key, let proto, let isAnswered):
+            identify(key) { $0.proto = proto }
+            notice(key, .tunnel(isAnswered: isAnswered))
+        case .conflict(let conflict): result.append(.conflict(conflict))
         case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
         case .secure(let key, let security): identify(key) { $0.security = security }
         case .reset(let key):
@@ -164,7 +212,7 @@ public struct Annotator: Sendable {
                 item.seen.append(name)
                 loose[key.localPort]?[id] = item
                 let first = item.seen[0].split(separator: " ")
-                let peer = Peer(ip: String(first[0]), port: UInt16(first[1]) ?? 0, others: item.seen.count - 1, country: country(String(first[0])) ?? "")
+                let peer = Peer(ip: String(first[0]), port: UInt16(first[1]) ?? 0, others: item.seen.count - 1, place: place(String(first[0])))
                 result.append(.identified(id, Identity(host: item.seen.count == 1 ? names[key.remoteIP] : nil, peer: peer)))
             }
         case .dns(let answer):
@@ -183,12 +231,19 @@ public struct Annotator: Sendable {
             // What the app itself asked for is certain. What the address was last called is a good guess.
             flow.apply(known?.identity ?? Identity())
             if flow.host == nil { flow.host = names[flow.ip] }
-            flow.country = country(flow.ip) ?? ""
+            flow.place = place(flow.ip)
             remember(flow, key)
             result.append(.opened(flow))
-            if flow.ip.isEmpty, let peer = strangers.removeValue(forKey: flow.localPort) { take(.peer(peer.key), time, &result) }
+            result += (known?.notices ?? []).map { .noticed(flow.id, $0) }
+            if flow.ip.isEmpty, let peer = strangers.removeValue(forKey: flow.localPort) {
+                take(.peer(peer.key), time, &result)
+                if let known = early.removeValue(forKey: peer.key) {
+                    result.append(.identified(flow.id, known.identity))
+                    result += known.notices.map { .noticed(flow.id, $0) }
+                }
+            }
         case .existing(var flow, let stats, let age):
-            flow.country = country(flow.ip) ?? ""
+            flow.place = place(flow.ip)
             remember(flow, Endpoints(flow))
             result.append(.existing(flow, stats, age: age))
         case .closed(let id, let reason):
@@ -201,6 +256,15 @@ public struct Annotator: Sendable {
             result.append(.closed(id, !wasCut ? reason : reason == .finished ? .reset : .refused))
         default: result.append(event)
         }
+    }
+
+    /// Which connection a packet belongs to. For UDP the kernel may only know the port, which is enough if one program has it.
+    private func connection(_ key: Endpoints) -> UInt64? {
+        if let known = flows[key] { return known.id }
+        guard key.transport == .udp, let sockets = loose[key.localPort]?.filter({ $0.value.localIP.isEmpty || $0.value.localIP == key.localIP }),
+              Set(sockets.values.map(\.pid)).count == 1 else { return nil }
+        let name = "\(key.remoteIP) \(key.remotePort)"
+        return sockets.filter { $0.value.seen.contains(name) }.keys.min() ?? sockets.keys.min()
     }
 
     private mutating func remember(_ flow: Flow, _ key: Endpoints) {

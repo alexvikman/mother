@@ -35,7 +35,7 @@ public final class Inquiry {
         var parameters: [(String, String, String)] = []
     }
 
-    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: pid:. "
+    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: owner: (who runs the network of the address) pid:. "
         + "Every term has to match, ! leaves out, quotes hold spaces and /.../ is a regular expression. Example: process:safari !country:us"
 
     static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
@@ -46,9 +46,9 @@ public final class Inquiry {
                 + "steady calls home, shells with connections, open ports, visitors from the internet, and what starts by itself. Start here for questions such as "
                 + "\"have we been hacked?\". Each sign is a reason to look closer, not proof. Also says what cannot be seen."),
         Tool(name: "network_overview", title: "Overview of the network",
-             description: "What is going on right now and since watching started: busiest apps, countries, network interfaces and health."),
+             description: "What is going on right now and since watching started: busiest apps, countries, owners of networks, network interfaces and health."),
         Tool(name: "list_connections", title: "List connections",
-             description: "Connections of apps on this Mac, open and ended, with destination, country, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
+             description: "Connections of apps on this Mac, open and ended, with destination, country, owner of the network, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
              parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
                           ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
         Tool(name: "history", title: "Look back",
@@ -193,17 +193,20 @@ public final class Inquiry {
              "now_down": Self.size(p.rate.down) + "/s", "now_up": Self.size(p.rate.up) + "/s"]
         }
         let countries = Dictionary(grouping: open.filter { !$0.flow.country.isEmpty }, by: \.flow.country).mapValues(\.count)
+        let owners = Dictionary(grouping: open.filter { !$0.flow.owner.isEmpty }, by: { Self.clean($0.flow.owner) }).mapValues(\.count)
         return [
             "now": ["down": Self.size(t.totalIn) + "/s", "up": Self.size(t.totalOut) + "/s", "open_connections": open.count],
             "busiest_apps": t.processes.values.sorted { ($1.total.sum, $0.name) < ($0.total.sum, $1.name) }.prefix(20).map(total),
             "open_connections_by_country": countries,
+            "open_connections_by_owner": owners,
+            "owner_note": "Who runs the network that an address belongs to. Anyone can rent a server from the large ones",
             "country_note": "Where an address is registered, which for large services is often not where the server is",
             "interfaces": w.interfaces.filter(\.latest.isUp).map { i -> Object in
                 ["name": i.id, "kind": i.latest.title, "addresses": i.latest.addresses, "down": Self.size(i.total.down), "up": Self.size(i.total.up)]
             },
             "health": t.findings().map { f -> Object in
                 ["title": f.title, "verdict": f.verdict, "summary": f.summary, "period": f.window,
-                 "evidence": f.evidence.prefix(8).map { Self.clean("\($0.app) \($0.subject): \($0.detail)") }]
+                 "evidence": f.evidence.prefix(8).map { Self.clean("\($0.app.isEmpty ? "" : $0.app + " ")\($0.subject): \($0.detail)") }]
             },
         ]
     }
@@ -296,6 +299,7 @@ public final class Inquiry {
             var o: Object = ["to": Self.clean(place), "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
                              "down": Self.size(down), "up": Self.size(up), "first": Self.time(items.map(\.first).min() ?? 0), "last": Self.time(items.map(\.last).max() ?? 0)]
             if !flow.country.isEmpty { o["country"] = country(flow, w) }
+            if !flow.owner.isEmpty { o["owner"] = Self.clean(flow.owner) }
             if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
@@ -343,7 +347,9 @@ public final class Inquiry {
         if f.process != f.app { o["process"] = f.process }
         if f.host != nil { o["address"] = f.remoteAddress }
         if !f.country.isEmpty { o["country"] = country(f, w) }
-        if let security = f.security { o["encryption"] = security.description }
+        if !f.owner.isEmpty { o["owner"] = Self.clean(f.owner) }
+        if let encryption = f.encryption { o["encryption"] = encryption }
+        if let weakness = f.weakness { o["weak_encryption"] = weakness }
         if let ended = c.endedOn { o["ended"] = Self.time(ended) }
         return o
     }

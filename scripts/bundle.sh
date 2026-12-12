@@ -14,11 +14,13 @@ cp "$BIN" "$APP/Contents/MacOS/Mother"
 cp Engine/target/release/mother-engine "$APP/Contents/MacOS/mother-engine"
 codesign --force --sign - "$APP/Contents/MacOS/mother-engine"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-if [ -f Data/server-country.mmdb ]; then
-  cp Data/server-country.mmdb "$APP/Contents/Resources/"
-else
-  echo "No countries will be shown. Fetch them with scripts/update-countries.sh."
-fi
+for NAME in server-country origin-asn; do
+  if [ -f "Data/$NAME.mmdb" ]; then
+    cp "Data/$NAME.mmdb" "$APP/Contents/Resources/"
+  else
+    echo "Without $NAME.mmdb, not all is known about addresses. Fetch it with scripts/update-addresses.sh."
+  fi
+done
 # Tells builds of the same version apart.
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 cat > "$APP/Contents/Info.plist" <<PLIST

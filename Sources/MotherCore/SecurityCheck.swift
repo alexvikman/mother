@@ -244,6 +244,10 @@ public struct SecurityCheck {
         for program in programs.values { signs += look(at: program) }
         signs += startup.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
         signs += lookups()
+        for conflict in Dictionary(tracker.conflicts.map { ($0.conflict.ip, $0.conflict) }, uniquingKeysWith: { $1 }).values {
+            signs.append(Sign(level: .medium, title: "Two devices use the same address on the local network", app: "", path: "", evidence: ["\(conflict.ip): \(conflict.devices.joined(separator: " and "))"],
+                              meaning: "Someone who wants to listen in pretends to be the router like this. A wrong setting in the network, or a device that answers for one that sleeps, looks the same. Compare with the router's address."))
+        }
         return signs.sorted { ($1.level, $0.app, $0.title) < ($0.level, $1.app, $1.title) }
     }
 
@@ -381,7 +385,10 @@ public struct SecurityCheck {
     /// The places that have been used most, one line each.
     static func summary(_ contacts: [Contact]) -> [String] {
         func count(_ items: [Contact]) -> Int { items.reduce(0) { $0 + $1.count } }
-        let places = Dictionary(grouping: contacts) { "\($0.flow.endpoint)\($0.flow.country.isEmpty ? "" : " (\($0.flow.country))")" }
+        let places = Dictionary(grouping: contacts) { 
+            let known = [$0.flow.country, $0.flow.owner].filter { !$0.isEmpty }.joined(separator: ", ")
+            return $0.flow.endpoint + (known.isEmpty ? "" : " (\(known))")
+        }
             .sorted { (count($1.value), $0.key) < (count($0.value), $1.key) }
         return places.prefix(6).map { place, items in
             let open = items.reduce(0) { $0 + $1.open }, all = count(items)

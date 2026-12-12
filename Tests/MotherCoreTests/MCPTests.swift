@@ -81,6 +81,8 @@ import Testing
         defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) } }
         for _ in 0..<3 { #expect(try #require(InquiryDesk.ask(path, "list_connections", ["filter": "mail"])).get().contains("mail.test")) }
         #expect(throws: Inquiry.Mistake.self) { try #require(InquiryDesk.ask(path, "list_connections", ["limit": -1])).get() }
+        // Another Mother does not take its place.
+        #expect(InquiryDesk(path: path, inquiry: Inquiry { [] }) { w } == nil)
         // Someone who hangs up without asking does not stop the next.
         _ = LocalSocket.connect(path)
         #expect(InquiryDesk.ask(path, "network_overview", [:]) != nil)

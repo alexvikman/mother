@@ -21,6 +21,7 @@ public struct TrafficSimulator: Sendable {
         let host: String?
         let ip: String
         let country: String
+        var owner = ""
         let profile: Profile
         var port: UInt16 = 443
         var transport = Transport.tcp
@@ -184,7 +185,7 @@ public struct TrafficSimulator: Sendable {
         defer { nextID += 1 }
         let pids = apps.first { $0.name == app }?.pids ?? [0]
         return Flow(id: nextID, app: app, pid: pids[Int(nextID % UInt64(pids.count))], transport: e.transport, proto: e.proto,
-                    host: e.host, ip: e.ip, port: e.port, localIP: "192.168.1.20", localPort: nextPort, country: e.country)
+                    host: e.host, ip: e.ip, port: e.port, localIP: "192.168.1.20", localPort: nextPort, country: e.country, owner: e.owner)
     }
 
     private mutating func open(_ app: AppModel, _ events: inout [FlowEvent]) {
@@ -319,7 +320,7 @@ extension TrafficSimulator {
     ]
 
     static let defaultUnknown: [(app: String, endpoint: Endpoint)] = [
-        ("Spotify", Endpoint(host: nil, ip: "35.186.224.25", country: "US", profile: .chat)),
+        ("Spotify", Endpoint(host: nil, ip: "35.186.224.25", country: "US", owner: "Google LLC", profile: .chat)),
         ("Mail", e("pixel.mailtrack.example", "RU", .chat)),
         ("Docker", e("telemetry.unknown-host.example", "CN", .upload)),
         ("Chrome", e("cdn.cryptominer.example", "PA", .stream)),

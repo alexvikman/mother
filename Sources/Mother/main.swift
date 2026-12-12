@@ -1,8 +1,9 @@
 import AppKit
 import MotherCapture
+import UniformTypeIdentifiers
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private var window: NSWindow?
     private let stats = Stats()
     private var activity: NSObjectProtocol?
@@ -71,10 +72,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
             updateMenuBar()
             desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
+            // Left by a Mother that did not end as it should, unless there is another one open.
+            if desk != nil { model.recorder.discard() }
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { model?.saveEverything() }
+    func applicationWillTerminate(_ notification: Notification) {
+        model?.saveEverything()
+        // Ends by itself when Mother does.
+        if model?.recorder.isActive == true { model?.recorder.discard() }
+    }
+
+    // MARK: - Files
+
+    private var console: Monitor? { (window?.contentView as? ConsoleView)?.model }
+
+    /// Saves what the list shows, with the filter and the history as they are.
+    @objc func exportConnections(_ sender: Any?) {
+        guard let window, let console else { return }
+        showMother(nil)
+        let list = console.shown, panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText, .json]
+        panel.showsContentTypes = true
+        panel.nameFieldStringValue = "Connections \(Self.stamp())"
+        panel.message = list.count == 1 ? "Saves the connection shown in Overview." : "Saves the \(list.count) connections shown in Overview."
+        panel.beginSheetModal(for: window) { [weak self] answer in
+            guard answer == .OK, let url = panel.url else { return }
+            do {
+                try (url.pathExtension.lowercased() == "json" ? Export.json(list) : Export.csv(list)).write(to: url, options: .atomic)
+                console.say("Saved \(url.lastPathComponent).")
+            } catch { self?.complain("The connections could not be saved", error.localizedDescription) }
+        }
+    }
+
+    @objc func toggleRecording(_ sender: Any?) {
+        guard let window, let model else { return }
+        if model.recorder.isActive { return model.recorder.stop() }
+        showMother(nil)
+        let alert = NSAlert()
+        alert.messageText = "Record everything this Mac sends and receives?"
+        alert.informativeText = "The file can be opened in Wireshark. It holds whole packets, also passwords and messages that are sent without encryption, so be careful with whom you share it.\n\n"
+            + "macOS asks for an administrator’s password. Recording ends when you stop it, or after \(Recorder.mostSeconds / 60) minutes."
+        alert.addButton(withTitle: "Record")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            guard answer == .alertFirstButtonReturn, let self else { return }
+            model.recorder.onEnd = { [weak self] in self?.recordingEnded($0) }
+            model.recorder.start()
+        }
+    }
+
+    private func recordingEnded(_ outcome: Recorder.Outcome) {
+        switch outcome {
+        case .finished(let file): keep(file)
+        case .declined: break
+        case .failed(let reason): complain("The recording did not work", reason)
+        }
+    }
+
+    /// Asks where the recording should go.
+    private func keep(_ file: URL) {
+        guard let window, let model else { return }
+        showMother(nil)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "pcapng") ?? .data]
+        panel.nameFieldStringValue = "Recording \(Self.stamp())"
+        panel.beginSheetModal(for: window) { [weak self] answer in
+            guard let self else { return }
+            guard answer == .OK, let url = panel.url else {
+                let alert = NSAlert()
+                alert.messageText = "Delete the recording?"
+                alert.addButton(withTitle: "Save…")
+                alert.addButton(withTitle: "Delete")
+                return alert.beginSheetModal(for: window) { [weak self] answer in
+                    if answer == .alertSecondButtonReturn { model.recorder.discard() } else { self?.keep(file) }
+                }
+            }
+            do {
+                // The panel has asked already if there was one.
+                try? FileManager.default.removeItem(at: url)
+                try FileManager.default.moveItem(at: file, to: url)
+                model.say("Saved \(url.lastPathComponent).")
+            } catch { self.complain("The recording could not be saved", error.localizedDescription) }
+        }
+    }
+
+    private func complain(_ title: String, _ reason: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = reason
+        alert.beginSheetModal(for: window)
+    }
+
+    /// Without colons, which Finder shows as slashes.
+    private static func stamp() -> String {
+        let writer = DateFormatter()
+        writer.locale = Locale(identifier: "en_US_POSIX")
+        writer.dateFormat = "yyyy-MM-dd HH.mm"
+        return writer.string(from: Date())
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let isFree = window?.attachedSheet == nil
+        switch item.action {
+        case #selector(exportConnections): return console != nil && isFree
+        case #selector(toggleRecording):
+            let isActive = model?.recorder.isActive == true
+            item.title = isActive ? "Stop Recording" : "Record Packets for Wireshark…"
+            // Made-up traffic has no packets. One that has ended has to be saved first.
+            return model != nil && (isActive || isFree) && model?.recorder.state != .asking && model?.recorder.state != .stopping
+        default: return true
+        }
+    }
 
     // MARK: - Who may read the history
 
@@ -109,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: About.credits(countries: model?.countriesFrom)])
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: About.credits(countries: model?.countriesFrom, owners: model?.ownersFrom)])
         NSApp.activate()
     }
 
@@ -170,6 +280,11 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications), keyEquivalent: ""),
         .separator(),
         NSMenuItem(title: "Quit Mother", action: #selector(NSApplication.terminate), keyEquivalent: "q"),
+    ]))
+    main.addItem(menu("File", [
+        NSMenuItem(title: "Export Connections…", action: #selector(AppDelegate.exportConnections), keyEquivalent: "e"),
+        .separator(),
+        NSMenuItem(title: "Record Packets for Wireshark…", action: #selector(AppDelegate.toggleRecording), keyEquivalent: "r"),
     ]))
     main.addItem(menu("Edit", [
         NSMenuItem(title: "Copy", action: #selector(ConsoleView.copy(_:)), keyEquivalent: "c"),

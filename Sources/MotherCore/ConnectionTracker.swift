@@ -68,7 +68,7 @@ public struct Trend: Sendable {
 
 public struct ProcessSummary: Sendable, Identifiable {
     public struct Destination: Sendable {
-        public let country: String
+        public let country: String, owner: String
         public let ip: String
         public internal(set) var usage = Usage()
         public internal(set) var connections = 0
@@ -105,7 +105,7 @@ public struct ProcessSummary: Sendable, Identifiable {
                 destinations[least.key] = nil
                 hasMoreDestinations = true
             }
-            destinations[flow.destination] = Destination(country: flow.country, ip: flow.ip)
+            destinations[flow.destination] = Destination(country: flow.country, owner: flow.owner, ip: flow.ip)
         }
         destinations[flow.destination]!.connections += 1
         if pids[flow.pid] == nil {
@@ -123,7 +123,7 @@ extension ProcessSummary {
             if wasBlocked { left.blocked -= 1 }
             destinations[old.destination] = left.connections > 0 ? left : nil
         }
-        var item = destinations[new.destination] ?? Destination(country: new.country, ip: new.ip)
+        var item = destinations[new.destination] ?? Destination(country: new.country, owner: new.owner, ip: new.ip)
         item.usage += used
         item.connections += 1
         if wasBlocked { item.blocked += 1 }
@@ -182,7 +182,9 @@ public struct ConnectionTracker: Sendable {
     public private(set) var blockedCount = 0
     private(set) var handshakes: [Handshake] = []
     private(set) var lookups: [Lookup] = []
-    private var resets: [(time: Double, flow: Flow)] = []
+    private(set) var resets: [(time: Double, flow: Flow)] = []
+    private(set) var notices: [(time: Double, flow: Flow, notice: Notice)] = []
+    private(set) var conflicts: [(time: Double, conflict: Conflict)] = []
     private var openedNow = 0.0, closedNow = 0.0, resentNow = 0.0
     private var sinceSecond = 0.0, sinceHalf = 0.0
     private var used = Usage()
@@ -292,6 +294,11 @@ public struct ConnectionTracker: Sendable {
             resolvers[answer.server, default: ResolverSummary(server: answer.server)].add(answer)
             answers.append(answer)
             if answers.count >= 1000 { answers.removeFirst(500) }
+
+        case .noticed(let id, let notice):
+            if let flow = connection(id)?.flow { notices.append((clock, flow, notice)) }
+
+        case .conflict(let conflict): conflicts.append((clock, conflict))
         }
     }
 
@@ -366,6 +373,8 @@ public struct ConnectionTracker: Sendable {
             trim(&handshakes) { $0.time }
             trim(&resets) { $0.time }
             trim(&lookups) { $0.time }
+            trim(&notices) { $0.time }
+            trim(&conflicts) { $0.time }
         }
     }
     private var packetsAtSecond = 0.0
@@ -457,97 +466,6 @@ public struct ConnectionTracker: Sendable {
         let values = openConnections.compactMap(\.stats.roundTrip)
         return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
     }
-
-
-    // MARK: - Health
-
-    /// Leaves out what the source cannot know, instead of calling it healthy.
-    public func findings(window: Double = 300) -> [Finding] {
-        let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
-        let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
-        return seesPackets ? common + [resetFinding(since, name), dnsFinding(since, name), weakFinding] : common
-    }
-
-    private func handshakeFinding(_ since: Double, _ window: String) -> Finding {
-        let handshakes = handshakes.filter { $0.time >= since }
-        let failed = handshakes.filter { $0.outcome != nil }
-        let share = handshakes.isEmpty ? 0 : Double(failed.count) / Double(handshakes.count)
-        return Finding(
-            title: "TCP handshakes", severity: failed.isEmpty ? .good : share > 0.1 && failed.count > 2 ? .bad : .warning,
-            verdict: failed.isEmpty ? "Healthy" : "Failing",
-            summary: "\(failed.count) of \(handshakes.count) failed", window: window,
-            evidence: grouped(failed.map { ($0.flow, $0.outcome!.rawValue) }))
-    }
-
-    private func resetFinding(_ since: Double, _ window: String) -> Finding {
-        let resets = resets.filter { $0.time >= since }
-        return Finding(title: "Resets", severity: resets.isEmpty ? .good : .warning, verdict: resets.isEmpty ? "None" : "Seen",
-                summary: "\(Self.count(resets.count, "open connection")) cut by the other side", window: window,
-                evidence: grouped(resets.map { ($0.flow, "Reset") }))
-    }
-
-    private var qualityFinding: Finding {
-        let poor = openConnections.filter(\.stats.isLossy).sorted { $0.stats.resentBytes > $1.stats.resentBytes }
-        let sent = openConnections.reduce(0) { $0 + $1.stats.bytesOut }, resent = openConnections.reduce(0) { $0 + $1.stats.resentBytes }
-        return Finding(title: "Flow quality", severity: poor.isEmpty ? .good : .warning, verdict: poor.isEmpty ? "Good" : "Lossy",
-                       summary: String(format: "%.1f%% of what was sent had to be sent again", sent > 0 ? resent / sent * 100 : 0), window: "open now",
-                       evidence: poor.map { .init(app: $0.flow.app, subject: $0.flow.endpoint,
-                                                  detail: String(format: "%.0f%% resent", min($0.stats.resentBytes / max($0.stats.bytesOut, 1), 1) * 100), filter: Self.filter($0.flow)) })
-    }
-
-    private func dnsFinding(_ since: Double, _ window: String) -> Finding {
-        let lookups = lookups.filter { $0.time >= since }
-        let latencies = lookups.filter { $0.answer.outcome != .timeout }.map(\.answer.latency).sorted()
-        // A name that does not exist is an answer too.
-        let failed = lookups.filter { $0.answer.outcome == .serverFailure || $0.answer.outcome == .timeout }
-        let share = lookups.isEmpty ? 0 : Double(failed.count) / Double(lookups.count)
-        let latency = latencies.isEmpty ? "" : ", 95% answered within \(Int(latencies[min(latencies.count * 95 / 100, latencies.count - 1)])) ms"
-        return Finding(title: "DNS", severity: failed.isEmpty ? .good : share > 0.2 ? .bad : .warning,
-                       verdict: failed.isEmpty ? "Responsive" : "Failures",
-                       summary: "\(Self.count(lookups.count, "lookup")), \(failed.count) failed\(latency)", window: window,
-                       evidence: failed.map { .init(app: $0.answer.app, subject: $0.answer.host, detail: $0.answer.outcome.rawValue, filter: "") })
-    }
-
-    private var cleartextFinding: Finding {
-        let open = openConnections.filter { $0.flow.proto == .http }
-        return Finding(title: "Unencrypted", severity: open.isEmpty ? .good : .warning, verdict: open.isEmpty ? "None" : "In use",
-                       summary: "\(Self.count(open.count, "connection")) without encryption", window: "open now",
-                       evidence: grouped(open.map { ($0.flow, "HTTP") }))
-    }
-
-    private var weakFinding: Finding {
-        let weak = openConnections.filter { $0.flow.security?.isWeak == true }
-        return Finding(title: "Old encryption", severity: weak.isEmpty ? .good : .warning, verdict: weak.isEmpty ? "None" : "In use",
-                       summary: "\(Self.count(weak.count, "connection")) with a version that is no longer safe", window: "open now",
-                       evidence: grouped(weak.map { ($0.flow, $0.flow.security!.description) }))
-    }
-
-    /// Finds the connections that a piece of evidence is about.
-    private static func filter(_ flow: Flow) -> String { "process:\"\(flow.app)\" host:\"\(flow.destination)\" dport:\(flow.port)" }
-
-    private static func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
-
-    private func grouped(_ items: [(Flow, String)]) -> [Finding.Evidence] {
-        var counts: [Finding.Evidence: Int] = [:]
-        for (flow, detail) in items {
-            counts[.init(app: flow.app, subject: flow.endpoint, detail: detail, filter: Self.filter(flow)), default: 0] += 1
-        }
-        return counts.sorted { ($1.value, $0.key.subject, $0.key.detail) < ($0.value, $1.key.subject, $1.key.detail) }
-            .map { .init(app: $0.key.app, subject: $0.key.subject, detail: $0.value == 1 ? $0.key.detail : "\($0.key.detail) ×\($0.value)", filter: $0.key.filter) }
-    }
-}
-
-public struct Finding: Sendable {
-    public enum Severity: Int, Sendable { case good, warning, bad }
-    public struct Evidence: Sendable, Hashable {
-        public let app, subject, detail: String
-        /// Shows the connections it is about. Empty when there are none.
-        public let filter: String
-    }
-    public let title: String
-    public let severity: Severity
-    public let verdict, summary, window: String
-    public let evidence: [Evidence]
 }
 
 public struct HistoryCache: Sendable {

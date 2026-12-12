@@ -4,14 +4,14 @@ import Foundation
 /// A term without a field is searched for in the process, host, address, protocol and state.
 /// Values with spaces go in quotes, and `/.../` is a regular expression.
 public struct ConnectionFilter: Sendable, Equatable {
-    enum Field: Sendable { case any, process, host, port, localPort, remotePort, source, proto, state, country, pid }
+    enum Field: Sendable { case any, process, host, port, localPort, remotePort, source, proto, state, country, owner, pid }
     enum Pattern: Sendable { case text(String), regex(NSRegularExpression) }
     struct Term: Sendable { let field: Field, pattern: Pattern, negated: Bool }
 
     private static let fields: [String: Field] = [
         "process": .process, "proc": .process, "app": .process, "host": .host, "sni": .host, "ip": .host, "dst": .host,
         "port": .port, "sport": .localPort, "dport": .remotePort, "src": .source,
-        "proto": .proto, "state": .state, "country": .country, "pid": .pid,
+        "proto": .proto, "state": .state, "country": .country, "owner": .owner, "pid": .pid,
     ]
 
     private let text: String
@@ -108,6 +108,7 @@ public struct ConnectionFilter: Sendable, Equatable {
         case .proto: hasProto()
         case .state: has(c.stateName)
         case .country: equals(c.flow.country)
+        case .owner: has(c.flow.owner)
         case .pid: equals(String(c.flow.pid))
         case .any: has(c.flow.app) || has(c.flow.process) || hasHost() || hasProto() || has(c.stateName)
         }

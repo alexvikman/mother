@@ -4,6 +4,10 @@ public enum Transport: String, Sendable { case tcp = "TCP", udp = "UDP" }
 public enum AppProtocol: String, Sendable, CaseIterable {
     case https = "HTTPS", quic = "QUIC", http = "HTTP", ssh = "SSH", imap = "IMAP", smtp = "SMTP"
     case stun = "STUN", postgres = "PostgreSQL", push = "APNs", dns = "DNS", mdns = "mDNS", ntp = "NTP", tls = "TLS", unknown = "Unknown"
+    case ftp = "FTP", telnet = "Telnet", pop3 = "POP3", mysql = "MySQL", redis = "Redis", mqtt = "MQTT", wireguard = "WireGuard", openvpn = "OpenVPN"
+
+    /// Those that never encrypt anything by themselves.
+    public var isCleartext: Bool { [.http, .ftp, .telnet].contains(self) }
 }
 
 public enum ConnectionState: String, Sendable {
@@ -22,10 +26,11 @@ public struct Identity: Sendable, Equatable {
     public var host: String?
     public var proto: AppProtocol?
     public var security: Security?
+    public var shell: Shell?
     /// For connections that the kernel knows no address for.
     public var peer: Peer?
-    public init(host: String? = nil, proto: AppProtocol? = nil, security: Security? = nil, peer: Peer? = nil) {
-        self.host = host; self.proto = proto; self.security = security; self.peer = peer
+    public init(host: String? = nil, proto: AppProtocol? = nil, security: Security? = nil, shell: Shell? = nil, peer: Peer? = nil) {
+        self.host = host; self.proto = proto; self.security = security; self.shell = shell; self.peer = peer
     }
 }
 
@@ -34,8 +39,17 @@ public struct Peer: Sendable, Equatable {
     /// How many more there are.
     public let others: Int
     /// Where the first one is.
-    public let country: String
+    public let place: Place
     static let most = 15
+}
+
+/// What is known about an address without asking anyone.
+public struct Place: Sendable, Equatable {
+    /// Two letters. Empty when it is not known.
+    public var country: String
+    /// Who runs the network. Empty when it is not known.
+    public var owner: String
+    public init(country: String = "", owner: String = "") { self.country = country; self.owner = owner }
 }
 
 /// A network connection, regardless of whether it is simulated or real.
@@ -55,6 +69,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var host: String?
     /// Missing when the connection is not encrypted, or when that is not known.
     public internal(set) var security: Security?
+    /// The same for SSH.
+    public internal(set) var shell: Shell?
     /// Empty when it is not known, as for a UDP port that can send to anyone.
     public internal(set) var ip: String
     public internal(set) var port: UInt16
@@ -62,11 +78,12 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var otherPeers = 0
     public let localIP: String
     public let localPort: UInt16
-    /// Two letters. Empty when it is not known.
-    public internal(set) var country: String
+    public internal(set) var place: Place
+    public var country: String { place.country }
+    public var owner: String { place.owner }
 
     public init(id: UInt64, app: String, process: String? = nil, pid: Int32 = 0, transport: Transport = .tcp, proto: AppProtocol = .https,
-                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "", path: String = "") {
+                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "", owner: String = "", path: String = "") {
         self.id = id
         self.app = app
         appKey = app.lowercased()
@@ -80,23 +97,31 @@ public struct Flow: Sendable, Identifiable, Equatable {
         self.port = port
         self.localIP = localIP
         self.localPort = localPort
-        self.country = country
+        place = Place(country: country, owner: owner)
     }
 
     /// The same, with what was learned about it later.
     public init(id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
-                localPort: UInt16, country: String, path: String, security: Security?) {
+                localPort: UInt16, country: String, owner: String, path: String, security: Security?) {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
-                  localPort: localPort, country: country, path: path)
+                  localPort: localPort, country: country, owner: owner, path: path)
         self.security = security
     }
 
     mutating func apply(_ identity: Identity) {
         if let host = identity.host { self.host = host }
-        if let proto = identity.proto { self.proto = proto }
+        // Mail and databases are also encrypted with TLS, which says less about them.
+        if let proto = identity.proto, proto != .tls || self.proto == .unknown { self.proto = proto }
         if let security = identity.security { self.security = security }
-        if let peer = identity.peer { ip = peer.ip; port = peer.port; otherPeers = peer.others; country = peer.country }
+        if let shell = identity.shell { self.shell = shell }
+        if let peer = identity.peer { ip = peer.ip; port = peer.port; otherPeers = peer.others; place = peer.place }
     }
+
+    /// Nil when it is not known, or when there is none.
+    public var encryption: String? { security?.description ?? shell?.description }
+    /// What is no longer safe about the encryption.
+    public var weakness: String? { security.flatMap { $0.isWeak ? $0.description : nil } ?? shell.flatMap { $0.weak.isEmpty ? nil : $0.weak.joined(separator: ", ") } }
+    public var isCleartext: Bool { proto.isCleartext && encryption == nil }
 
     public var destination: String { host ?? address }
     /// On the same network, rather than on the internet.
@@ -179,6 +204,22 @@ public struct DNSAnswer: Sendable, Equatable {
     }
 }
 
+/// Something worth knowing that happened on a connection.
+public enum Notice: Sendable, Equatable {
+    /// Sent so that anyone along the way could read it. Says how, such as FTP.
+    case password(String)
+    /// The number of a web answer, from 400 and up.
+    case webError(Int)
+    /// An attempt to open a tunnel, and whether the other side answered.
+    case tunnel(isAnswered: Bool)
+}
+
+/// Two devices on the local network that use the same address at the same time.
+public struct Conflict: Sendable, Equatable {
+    public let ip: String, devices: [String]
+    public init(ip: String, devices: [String]) { self.ip = ip; self.devices = devices }
+}
+
 /// Everything the interface learns about traffic. Simulated and real traffic arrive the same way.
 public enum FlowEvent: Sendable {
     case opened(Flow)
@@ -193,4 +234,6 @@ public enum FlowEvent: Sendable {
     /// No rule exists: the user has to answer.
     case undecided(Flow)
     case dns(DNSAnswer)
+    case noticed(UInt64, Notice)
+    case conflict(Conflict)
 }

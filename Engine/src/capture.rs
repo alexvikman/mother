@@ -139,7 +139,7 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
         if now - checked >= 2.0 {
             checked = now;
             analysis.clean_up(now);
-            analysis.own = addresses().into_iter().map(|(_, address)| address).collect();
+            analysis.set_own(addresses().into_iter().map(|(_, address)| address).collect());
             let present = interfaces();
             for name in &present {
                 if unknown.contains(name) || sources.iter().any(|s| s.interface == *name) {
@@ -180,9 +180,8 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
             }
             let time = start.elapsed().as_secs_f64();
             records(&buffer[..length as usize], |frame| {
-                if let Some(packet) = frame.get(source.link..) {
-                    analysis.take(packet, time);
-                }
+                let Some(packet) = frame.get(source.link..) else { return };
+                if source.link == 14 && frame[12..14] == [8, 6] { analysis.arp(packet, time) } else { analysis.take(packet, time) }
             });
         }
         // A VPN that is turned off takes its interface with it. The device can be used again.

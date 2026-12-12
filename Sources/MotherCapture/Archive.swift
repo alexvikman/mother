@@ -352,6 +352,8 @@ final class ArchiveReader {
         try database.run("SELECT sealed FROM \(table) WHERE id = ?", [.integer(Int64(id))]) { fields = sealer.open($0.data(0), table) ?? []; return false }
         // So that a damaged row is empty, and not the end of the answer.
         fields += [String](repeating: "", count: max(4 - fields.count, 0))
+        // Not saved, as it can be looked up.
+        if table == "places" { fields[3] = AddressBook.owners?.owner(of: fields[1]) ?? "" }
         opened[table, default: [:]][id] = fields
         return fields
     }
@@ -360,7 +362,7 @@ final class ArchiveReader {
         let program = try names("programs", program), place = try names("places", place)
         return Flow(id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
                     host: place[0].isEmpty ? nil : place[0], ip: place[1], port: UInt16(truncatingIfNeeded: port), localPort: UInt16(truncatingIfNeeded: localPort),
-                    country: place[2], path: program[0], security: security)
+                    country: place[2], owner: place[3], path: program[0], security: security)
     }
 
     /// When the oldest that is kept was seen.

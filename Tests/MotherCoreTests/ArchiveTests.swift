@@ -30,7 +30,7 @@ import Testing
         return t
     }
     private func flow(_ id: UInt64, _ host: String? = "secret-site.example", app: String = "Hush", pid: Int32 = 7, ip: String = "9.8.7.6", port: UInt16 = 443, localPort: UInt16 = 50_000) -> Flow {
-        Flow(id: id, app: app, process: app + "Helper", pid: pid, transport: .tcp, proto: .https, host: host, ip: ip, port: port, localPort: localPort, country: "SE",
+        Flow(id: id, app: app, process: app + "Helper", pid: pid, transport: .tcp, proto: .https, host: host, ip: ip, port: port, localPort: localPort, country: "SE", owner: "",
              path: "/opt/hidden/\(app)", security: Security(version: 0x0304, cipher: 0x1302))
     }
     private func all(_ r: ArchiveReader) throws -> [Connection] {

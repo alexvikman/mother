@@ -291,7 +291,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 }
 
 enum About {
-    @MainActor static func credits(countries: Date?) -> NSAttributedString {
+    @MainActor static func credits(countries: Date?, owners: Date?) -> NSAttributedString {
         let center = NSMutableParagraphStyle()
         center.alignment = .center
         center.paragraphSpacing = 6
@@ -299,10 +299,11 @@ enum About {
         let text = NSMutableAttributedString(string: "Shows what your Mac is talking to.\n", attributes: plain)
         func link(_ title: String, _ address: String) { text.append(NSAttributedString(string: title, attributes: plain.merging([.link: URL(string: address)!]) { $1 })) }
         link("Source code", "https://github.com/alexvikman/mother")
-        if let countries {
-            text.append(NSAttributedString(string: "\nCountries from ", attributes: plain))
+        if let made = [countries, owners].compactMap({ $0 }).min() {
+            let what = countries == nil ? "Owners" : owners == nil ? "Countries" : "Countries and owners"
+            text.append(NSAttributedString(string: "\n\(what) from ", attributes: plain))
             link("ip-location-db", "https://github.com/sapics/ip-location-db")
-            text.append(NSAttributedString(string: ", \(countries.formatted(date: .abbreviated, time: .omitted))", attributes: plain))
+            text.append(NSAttributedString(string: ", \(made.formatted(date: .abbreviated, time: .omitted))", attributes: plain))
         }
         return text
     }

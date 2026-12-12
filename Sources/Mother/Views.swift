@@ -135,6 +135,12 @@ extension Monitor {
         _ = button(label, pauseX, 9, .pause)
         let status = isPaused ? "Paused" : isSimulated ? "Simulated traffic" : "Live"
         canvas.text(status, pauseX - 16, 14, isPaused || isSimulated ? Palette.amber : Palette.green, align: .right)
+        if case .recording(let since) = recorder.state {
+            let label = "Stop recording, \(Format.duration(Date().timeIntervalSince(since)))"
+            _ = button(label, pauseX - 28 - canvas.width(status) - buttonWidth(label), 9, .stopRecording, Palette.red)
+        } else if recorder.state == .stopping {
+            canvas.text("Still recording, stopping…", pauseX - 28 - canvas.width(status), 14, Palette.red, align: .right)
+        }
     }
 
     private func drawHold(_ flow: Flow) {
@@ -152,7 +158,7 @@ extension Monitor {
         let y = r.y + 16
         x = canvas.text(flow.app, r.x + 16, y, Palette.primary, .strong)
         x = canvas.text(" wants to connect to ", x, y, Palette.secondary)
-        let origin = "  " + countryName(flow.country) + (flow.host == nil ? ", no domain name" : "")
+        let origin = "  " + countryName(flow.country) + (flow.owner.isEmpty ? "" : ", \(flow.owner)") + (flow.host == nil ? ", no domain name" : "")
         let room = start - 20 - x - canvas.width(origin)
         x = canvas.text(canvas.fit(flow.endpoint, room, .strong, keepEnd: true), x, y, Palette.primary, .strong)
         canvas.text(origin, x, y, Palette.secondary)
@@ -171,7 +177,7 @@ extension Monitor {
         }
         if case .filter = mode {
             if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")  pid:     ! leaves out     /regex/", x, y, Palette.secondary)
+                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  pid:     ! leaves out     /regex/", x, y, Palette.secondary)
             }
             return
         }
@@ -316,9 +322,13 @@ extension Monitor {
                 case .remote:
                     let port = c.flow.port == 0 || c.flow.otherPeers > 0 ? "" : ":\(c.flow.port)"
                     let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, field.width - canvas.width(port), keepEnd: true)
-                    canvas.text(port, canvas.text(host, x, y, strong), y, selected ? soft : Palette.tertiary)
+                    let end = canvas.text(port, canvas.text(host, x, y, strong), y, selected ? soft : Palette.tertiary) + 8
+                    // An address says nothing by itself.
+                    if c.flow.host == nil || showsAddresses, !c.flow.owner.isEmpty, x + field.width - end > 40 {
+                        canvas.text(canvas.fit(c.flow.owner, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
+                    }
                 case .local: put(canvas.fit(c.flow.localAddress, field.width, keepEnd: true), selected ? soft : Palette.tertiary)
-                case .proto: put(c.flow.protocolName, c.flow.proto == .http && !ended ? Palette.amber : soft)
+                case .proto: put(c.flow.protocolName, c.flow.isCleartext && !ended ? Palette.amber : soft)
                 case .country:
                     let isDoubtful = c.flow.country.isEmpty || tracker.isElsewhere(c.flow.ip, than: c.flow.country)
                     put(c.flow.country.isEmpty ? "–" : isDoubtful ? c.flow.country + "?" : c.flow.country, isDoubtful && !selected ? Palette.tertiary : soft)
@@ -429,7 +439,7 @@ extension Monitor {
         y += 14
 
         section("Health")
-        for finding in t.findings() {
+        for finding in t.findings() where !finding.isOccasional || finding.severity != .good {
             item(finding.title, finding.verdict, finding.severity == .good ? Palette.secondary : color(finding.severity))
         }
         y += 14
@@ -485,15 +495,17 @@ extension Monitor {
             ("Domain", f.host ?? (isSimulated ? "None, connects straight to an address" : "Not known"), f.host == nil ? Palette.secondary : Palette.primary),
             ("Address", f.remoteAddress, Palette.primary),
             ("Local address", f.localAddress, Palette.primary),
-            ("Protocol", f.protocolName, f.proto == .http ? Palette.amber : Palette.primary),
-            ("Encryption", f.security?.description ?? "Not known", f.security?.isWeak == true ? Palette.amber : f.security == nil ? Palette.secondary : Palette.primary),
+            ("Protocol", f.protocolName, f.isCleartext ? Palette.amber : Palette.primary),
+            ("Encryption", f.encryption ?? "Not known", f.weakness != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
             ("Interface", interfaces.title(of: c.stats.interface) ?? "Not known", Palette.primary),
+            ("Owner", f.owner.isEmpty ? f.isNearby ? "On the local network" : "Not known" : f.owner, f.owner.isEmpty ? Palette.secondary : Palette.primary),
             ("Country", place, f.country.isEmpty ? Palette.secondary : Palette.primary),
             ("Open for", c.endedAt.map { "\(lasted), ended \(Format.ago(tracker.clock - $0))" } ?? lasted, Palette.primary),
             ("Rule", ruleText, match?.action == .block ? Palette.red : Palette.primary),
         ]
         if !isSimulated { facts.removeAll { $0.0 == "Rule" } }
         if !knowsCountries { facts.removeAll { $0.0 == "Country" } }
+        if !knowsOwners { facts.removeAll { $0.0 == "Owner" } }
         if isSimulated { facts.removeAll { $0.0 == "Encryption" || $0.0 == "Interface" } }
         for (i, fact) in facts.enumerated() {
             copyable(fact.1, Rect(x: area.x - 6, y: y + Float(i) * 20 - 2, w: half + 6, h: 20))
@@ -639,7 +651,8 @@ extension Monitor {
         let most = max(places.first?.value.usage[direction] ?? 1, 1)
         for (host, place) in places.prefix(max(Int((area.bottom - y) / Self.rowHeight), 0)) {
             let rate = rates[host]?[direction] ?? 0
-            canvas.text(canvas.fit(host, 230, keepEnd: true), first.x + 8, y, Palette.primary)
+            let end = canvas.text(canvas.fit(host, 230, keepEnd: true), first.x + 8, y, Palette.primary) + 8, room = first.x + 238 - end
+            if host.hasPrefix(place.ip), !place.owner.isEmpty, room > 40 { canvas.text(canvas.fit(place.owner, room), end, y, Palette.tertiary) }
             if !place.country.isEmpty { 
                 let isDoubtful = tracker.isElsewhere(place.ip, than: place.country)
                 canvas.text(canvas.fit(countryName(place.country) + (isDoubtful ? "?" : ""), 100), first.x + 250, y, isDoubtful ? Palette.tertiary : Palette.secondary)
@@ -738,7 +751,7 @@ extension Monitor {
             }
         }
         let protocols = AppProtocol.allCases.map { ($0, t.share(of: $0)) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
-        bars("Protocols", columns[0], protocols.map { ($0.0.rawValue, $0.1, "\(Int(($0.1 * 100).rounded()))%", $0.0 == .http ? Palette.amber : Palette.green) })
+        bars("Protocols", columns[0], protocols.map { ($0.0.rawValue, $0.1, "\(Int(($0.1 * 100).rounded()))%", $0.0.isCleartext ? Palette.amber : Palette.green) })
         let processes = t.processes.values.sorted { ($1.rate.sum, $0.name) < ($0.rate.sum, $1.name) }
         let peak = max(processes.first?.rate.sum ?? 1, 1)
         bars("Apps", columns[1], processes.map { ($0.name, $0.rate.sum / peak, Format.rate($0.rate.sum), Palette.green) })
@@ -805,7 +818,7 @@ extension Monitor {
         if !seesPackets, let last = range.last, range.count == lines.count {
             let y = top + Float(last - range.lowerBound + 1) * height + 16
             guard y + 80 < area.bottom else { return }
-            canvas.text("Resets, DNS and old encryption can only be seen by reading packets.", area.x, y, Palette.secondary)
+            canvas.text("Resets, DNS, passwords, old encryption and more can only be seen by reading packets.", area.x, y, Palette.secondary)
             drawOffer(area.x, y + 28, area.w)
         }
     }

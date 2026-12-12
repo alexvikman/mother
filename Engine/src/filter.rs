@@ -7,6 +7,8 @@ use libc::bpf_insn;
 pub const SNAP: u32 = 4096;
 /// Enough for addresses and ports.
 const SAMPLE: u32 = 96;
+/// Enough to recognise what is spoken.
+const LITTLE: u32 = 512;
 
 const LD_H_ABS: u16 = 0x28;
 const LD_B_ABS: u16 = 0x30;
@@ -22,6 +24,7 @@ const RSH: u16 = 0x74;
 const ADD_X: u16 = 0x0c;
 const TAX: u16 = 0x07;
 const JEQ: u16 = 0x15;
+const JGT: u16 = 0x25;
 const JSET: u16 = 0x45;
 const RET: u16 = 0x06;
 
@@ -77,7 +80,7 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_B_ABS, link + 9);
     a.jump(JEQ, 6, L("tcp"), L("udp?"));
     a.label("v6?");
-    a.jump(JEQ, 0x60, Next, L("drop"));
+    a.jump(JEQ, 0x60, Next, L("arp?"));
     a.op(LDX_IMM, 40);
     a.op(LD_B_ABS, link + 6);
     a.jump(JEQ, 6, L("tcp"), L("udp?"));
@@ -96,24 +99,78 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(TAX, 0);
     // X now points at the content. Reading past the end of a packet drops it.
     a.op(LD_B_IND, link);
-    a.jump(JEQ, 0x16, Next, L("more?"));
+    a.jump(JEQ, 0x17, L("drop"), Next); // Encrypted content
+    a.jump(JEQ, 0x16, L("hello"), Next);
+    a.jump(JEQ, 0, L("zero"), L("pushed?"));
+    a.label("hello");
     a.op(LD_B_IND, link + 5);
     a.jump(JEQ, 1, L("keep"), Next); // ClientHello
     a.jump(JEQ, 2, L("keep"), L("drop")); // ServerHello
-    a.label("more?");
-    a.jump(JEQ, 0x17, L("drop"), Next); // Encrypted content
+    a.label("zero");
     a.op(LD_MEM, 1);
-    a.jump(JEQ, 80, L("http"), Next);
-    a.jump(JEQ, 443, Next, L("drop"));
-    // The end of a ClientHello that did not fit in one packet was pushed. Most of a large upload is not.
+    a.jump(JEQ, 443, L("pushed?"), Next);
+    a.op(LD_B_IND, link + 5);
+    a.jump(JEQ, 20, L("keep"), Next); // SSH, choosing its algorithms
+    a.op(LD_W_IND, link + 4);
+    a.jump(JEQ, 0x0003_0000, L("little"), Next); // Hello to PostgreSQL
+    a.jump(JEQ, 0x04d2_162f, L("little"), L("drop")); // The same, asking for encryption
+    a.label("pushed?");
+    // What begins a conversation fits in one packet, or ends with one that was pushed. Most of a large transfer is not.
     a.op(LD_MEM, 0);
-    a.jump(JSET, 0x08, L("keep"), L("drop"));
-    a.label("http");
+    a.jump(JSET, 0x08, L("pushed"), Next);
+    a.op(LD_MEM, 1);
+    a.jump(JEQ, 80, L("words"), L("drop"));
+    a.label("pushed");
+    a.op(LD_MEM, 1);
+    a.jump(JEQ, 443, L("keep"), Next); // The end of a ClientHello that did not fit in one packet
+    for port in [21, 25, 110, 143, 587] {
+        a.jump(JEQ, port, L("little"), Next); // Files and mail, where passwords may be sent as they are
+    }
+    a.label("words");
     a.op(LD_W_IND, link);
-    for method in [b"GET ", b"POST", b"HEAD"] {
+    for method in crate::protocols::HTTP_METHODS {
         a.jump(JEQ, u32::from_be_bytes(*method), L("keep"), Next);
     }
+    a.jump(JEQ, u32::from_be_bytes(*b"SSH-"), L("keep"), Next);
+    a.jump(JEQ, u32::from_be_bytes(*b"HTTP"), L("answer"), Next);
+    a.jump(JEQ, 0x5200_0000, L("postgres"), Next);
+    a.op(AND, 0xff00_ffff);
+    a.jump(JEQ, 0x2a00_0d0a, L("redis"), Next); // "*2\r\n"
+    a.op(AND, 0xff);
+    a.jump(JEQ, 0, Next, L("mqtt?"));
+    a.op(LD_B_IND, link + 4);
+    a.jump(JEQ, 10, L("little"), L("mqtt?")); // The greeting of MySQL
+    a.label("mqtt?");
+    a.op(LD_B_IND, link);
+    a.jump(JEQ, 0x10, Next, L("drop"));
+    for at in [4, 5] {
+        a.op(LD_W_IND, link + at); // Depends on how many bytes the length takes
+        a.jump(JEQ, u32::from_be_bytes(*b"MQTT"), L("little"), Next);
+    }
     a.op(RET, 0);
+    a.label("answer");
+    a.op(LD_B_IND, link + 9);
+    a.jump(JEQ, u32::from(b'4'), L("little"), Next);
+    a.jump(JEQ, u32::from(b'5'), L("little"), L("drop"));
+    a.label("postgres");
+    a.op(LD_W_IND, link + 5);
+    a.jump(JEQ, 3, L("little"), L("drop"));
+    a.label("redis");
+    // Only the commands that begin a conversation, as there can be thousands of others every second.
+    a.op(LD_W_IND, link + 8);
+    a.op(AND, 0xdfdf_dfdf);
+    for command in [b"AUTH", b"HELL", b"CLIE", b"PING", b"SELE"] {
+        a.jump(JEQ, u32::from_be_bytes(*command), L("little"), Next);
+    }
+    a.op(RET, 0);
+
+    a.label("arp?");
+    if link == 14 {
+        a.op(LD_H_ABS, 12);
+        a.jump(JEQ, 0x0806, L("little"), L("drop")); // Which device has which address on the local network
+    } else {
+        a.op(RET, 0);
+    }
 
     a.label("udp?");
     a.jump(JEQ, 17, Next, L("drop"));
@@ -121,10 +178,21 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 53, L("keep"), Next);
     a.op(LD_H_IND, link + 2);
     a.jump(JEQ, 53, L("keep"), Next);
-    a.jump(JEQ, 443, Next, L("sample"));
+    a.jump(JEQ, 443, Next, L("tunnel?"));
     a.op(LD_B_IND, link + 8);
     a.op(AND, 0xc0);
     a.jump(JEQ, 0xc0, L("keep"), Next); // QUIC, while the connection is being made
+    a.jump(JEQ, 0, L("tunnel?"), L("sample")); // Not QUIC at all
+    a.label("tunnel?");
+    a.op(LD_W_IND, link + 8);
+    a.jump(JEQ, 0x0100_0000, L("little"), Next); // WireGuard asks
+    a.jump(JEQ, 0x0200_0000, L("little"), Next); // and answers
+    a.op(LD_B_IND, link + 8);
+    a.jump(JEQ, 0x38, L("small?"), Next); // The same for OpenVPN
+    a.jump(JEQ, 0x40, L("small?"), L("sample"));
+    a.label("small?");
+    a.op(LD_H_IND, link + 4);
+    a.jump(JGT, 168, L("sample"), L("little"));
     // The kernel does not know who an app talks to through an open UDP port, such as a VPN. One packet in 64 tells.
     // What picks them is the content, where most protocols are encrypted and so as good as random.
     a.label("sample");
@@ -133,6 +201,8 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(RET, SAMPLE);
     a.label("drop");
     a.op(RET, 0);
+    a.label("little");
+    a.op(RET, LITTLE);
     a.label("keep");
     a.op(RET, SNAP);
     a.finish()
@@ -149,14 +219,14 @@ mod tests {
         fn bpf_validate(program: *const bpf_insn, length: i32) -> i32;
     }
 
+    fn runs(link: usize, framed: &[u8]) -> bool {
+        let p = program(link as u32);
+        assert_eq!(unsafe { bpf_validate(p.as_ptr(), p.len() as i32) }, 1);
+        unsafe { bpf_filter(p.as_ptr(), framed.as_ptr(), framed.len() as u32, framed.len() as u32) > 0 }
+    }
+
     fn keeps(packet: &[u8]) -> bool {
-        let mut results = vec![];
-        for link in [0usize, 4, 14] {
-            let framed = [vec![0u8; link], packet.to_vec()].concat();
-            let p = program(link as u32);
-            assert_eq!(unsafe { bpf_validate(p.as_ptr(), p.len() as i32) }, 1);
-            results.push(unsafe { bpf_filter(p.as_ptr(), framed.as_ptr(), framed.len() as u32, framed.len() as u32) } > 0);
-        }
+        let results: Vec<_> = [0usize, 4, 14].iter().map(|&link| runs(link, &[vec![0u8; link], packet.to_vec()].concat())).collect();
         assert!(results.iter().all(|r| *r == results[0]));
         results[0]
     }
@@ -181,11 +251,32 @@ mod tests {
             assert!(!keeps(&tcp(v6, 50000, 443, 1, ACK, b"middle of an upload")));
             assert!(!keeps(&tcp(v6, 443, 50000, 1, PUSH, b"a download")));
             assert!(!keeps(&tcp(v6, 80, 50000, 1, PUSH, b"HTTP/1.1 200 OK")));
+
+            // Recognised on any port
+            let pushed = |content: &[u8]| keeps(&tcp(v6, 50000, 9999, 1, PUSH, content));
+            for start in [&b"GET / HTTP/1.1"[..], b"SSH-2.0-x\r\n", b"HTTP/1.1 404 Not Found", b"HTTP/1.1 500 Oh", b"*2\r\n$4\r\nauth\r\n", b"\x10\x14\0\x04MQTT\x04\xc2", b"\x10\x94\x01\0\x04MQTT\x04\xc2",
+                          &[0x4a, 0, 0, 0, 10, b'8', b'.'], &[0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f], &[0, 0, 0, 30, 0, 3, 0, 0, b'u'], &[b'R', 0, 0, 0, 8, 0, 0, 0, 3]] {
+                assert!(pushed(start), "{start:?}");
+            }
+            assert!(keeps(&tcp(v6, 22, 50000, 1, ACK, &[0, 0, 5, 0, 4, 20, 1, 2])));
+            assert!(keeps(&tcp(v6, 50000, 21, 1, PUSH, b"PASS x\r\n")));
+            assert!(keeps(&tcp(v6, 50000, 80, 1, ACK, b"GET /long")));
+            assert!(keeps(&udp(v6, 50000, 5000, &[1, 0, 0, 0, 9])));
+            assert!(keeps(&udp(v6, 50000, 443, &[1, 0, 0, 0, 9])));
+            assert!(keeps(&udp(v6, 5000, 50000, &[2, 0, 0, 0, 9])));
+            assert!(keeps(&udp(v6, 50000, 5000, &[0x38; 14])));
+            for start in [&b"HTTP/1.1 200 OK"[..], b"*3\r\n$3\r\nSET\r\n", b"something", b"a", &[0, 0, 0, 8, 1, 2, 3, 4], &[b'R', 0, 0, 0, 8, 0, 0, 0, 0], &[0x4a, 0, 0, 0, 9, 9], &[0x10; 12]] {
+                assert!(!pushed(start), "{start:?}");
+            }
+            assert!(!keeps(&tcp(v6, 50000, 9999, 1, ACK, b"SSH-2.0-x middle of something")));
+            assert!(!keeps(&udp(v6, 50000, 5000, &[0x38; 1000])));
             assert!(!keeps(&udp(v6, 50000, 443, &[0x43, 1, 2, 3])));
             assert!(!keeps(&udp(v6, 50000, 5000, b"something")));
             let sampled = (0..=255u8).filter(|i| keeps(&udp(v6, 50000, 5000, &[[0; 17].as_slice(), &[*i, 0]].concat()))).count();
             assert_eq!(sampled, 4);
         }
+        let arp = |kind: [u8; 2]| [&[9; 12][..], &kind, &[0, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();
+        assert!(runs(14, &arp([8, 6])) && !runs(14, &arp([8, 7])) && !runs(4, &arp([8, 6])));
         assert!(!keeps(&[0; 60]));
         assert!(!keeps(&[]));
     }

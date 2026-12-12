@@ -7,7 +7,7 @@ A visual network monitor and firewall for macOS.
 ## Run
 
 ```bash
-scripts/update-countries.sh                     # once, to show countries
+scripts/update-addresses.sh                     # once, to show countries and owners
 scripts/bundle.sh && open build/Mother.app
 open -n build/Mother.app --args --demo          # simulated traffic
 ```
@@ -46,18 +46,37 @@ sudo rm /Library/LaunchDaemons/local.mother.engine.plist /Library/PrivilegedHelp
 
 Two things to know. Any program you run can connect to the helper and see which names your apps ask for, as it cannot tell Mother from others without a Developer ID signature. And the helper is copied from `Mother.app` when it is installed, so install it only from a copy you trust.
 
-A filter in the kernel lets through only what can tell something: the first packets of TLS, QUIC and HTTP connections, DNS, resets and a sample of other UDP. The rest, such as a large download, is never copied to Mother.
+A filter in the kernel lets through only what can tell something: the first packets of connections, DNS, web requests and errors sent without encryption, resets, which device has which address on the local network, and a sample of other UDP. The rest, such as a large download, is never copied to the helper.
+
+Protocols are recognised by what is said, on any port: TLS, QUIC, HTTP, SSH, MySQL, PostgreSQL, Redis, MQTT, WireGuard and OpenVPN. Others are guessed from the port. If a password is sent without encryption, the helper says that it happened and how, never which password.
 
 - The name an app asks for in its first packet is certain. Without one, the latest DNS answer for the address is used, which is a good guess.
 - Apps that hide the name (Encrypted Client Hello) show the name of the outer server.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
 - Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
 
-### Countries
+### Countries and owners
 
-`scripts/update-countries.sh` fetches a database of which country each address is registered in (`server-country` from [ip-location-db](https://github.com/sapics/ip-location-db), public domain, about 7 MB) and checks it against its checksum. `scripts/bundle.sh` puts it in the app. Lookups are made on this Mac and nothing is sent anywhere. Run the script again now and then to update it. Without the file, Mother works but shows no countries.
+`scripts/update-addresses.sh` fetches two databases from [ip-location-db](https://github.com/sapics/ip-location-db), both in the public domain, and checks them against their checksums: which country each address is registered in (`server-country`, about 7 MB) and who runs its network (`origin-asn`, about 11 MB). `scripts/bundle.sh` puts them in the app. Lookups are made on this Mac and nothing is sent anywhere. Run the script again now and then to update them. Without the files, Mother works but shows no countries or owners.
+
+The owner, such as Cloudflare, Inc., is shown beside addresses that have no name. Anyone can rent a server from the large ones, so it tells where something is, not who is behind it.
 
 Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
+
+### What Health looks for
+
+- **Passwords** sent without encryption over HTTP, FTP, mail, Redis, MQTT or PostgreSQL. Change them, as anyone along the way could have read them.
+- **Old encryption**: TLS before 1.2, and SSH with algorithms that are no longer safe.
+- **Web servers** that answer with errors. Only those without encryption can be read.
+- **VPN** handshakes that get no answer, for WireGuard and OpenVPN. Shown when there have been any.
+- **Unknown names**: at least 20 different names within a minute that do not exist. Malware guesses like that, but so can a wrong setting for search domains.
+- **Local network**: two devices that take the same address from each other within a minute. It can be a wrong setting, or someone who pretends to be the router to listen in. Only for IPv4.
+
+## Export
+
+**File, Export Connections…** saves what the list shows, with the filter and the history as they are, as CSV or JSON.
+
+**File, Record Packets for Wireshark…** records everything the Mac sends and receives, with the system's own `tcpdump`. The helper never hands out what is in packets, so this takes an administrator's password every time. Recording ends when you stop it, after ten minutes, at 2 GB or when Mother quits, and a recording that has not been saved by then is deleted. The file holds whole packets, also what is sent without encryption, so be careful with whom you share it.
 
 ## History
 
@@ -98,7 +117,7 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 |---|---|
 | `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
 | `history` | A period up to 30 days back: traffic per day, programs seen for the first time, and the busiest |
-| `network_overview` | What is going on: busiest apps, countries, interfaces and health |
+| `network_overview` | What is going on: busiest apps, countries, owners, interfaces and health |
 | `list_connections` | Connections, open and ended, with the same filter as in the app |
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
 | `list_open_ports` | Who can be reached, by whom |
@@ -120,7 +139,7 @@ The check looks for things that back doors tend to have in common: programs that
 | `2` | Details | One connection, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
-| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures and old encryption |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old encryption, web errors, VPNs without answers and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
@@ -153,6 +172,8 @@ Colour is only used where it means something: green for download, blue for uploa
 | `p` | Pause the display |
 | `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
 | `?` | Help |
+| `⌘E` | Save the list to a file |
+| `⌘R` | Record packets for Wireshark, or stop |
 | `⌘,` | Settings |
 
 When several rules match, the narrowest one wins.
@@ -169,6 +190,7 @@ Words are searched for everywhere. These fields narrow it down, and every term h
 | `src:` | Local address |
 | `proto:`, `state:` | For example `quic`, `reset` |
 | `country:`, `pid:` | Country code, process id |
+| `owner:` | Who runs the network of the address, part of it is enough |
 
 `!` in front leaves out what matches, quotes hold values with spaces (`process:"microsoft teams"`) and slashes hold a regular expression (`host:/^api\./`).
 
@@ -183,7 +205,7 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` for a picture of the settings with made-up contents, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
-- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, inspects programs and answers MCP questions.
+- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs and answers MCP questions.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
 - `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `ConsoleView` is the window's view.
 
