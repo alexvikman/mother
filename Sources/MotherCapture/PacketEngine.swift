@@ -119,7 +119,7 @@ public final class PacketEngine: Sendable {
     /// `isFirst` is right after the password, which Mother then still says it is waiting for.
     private func connect(isFirst: Bool = false) {
         hangUp(isFirst ? .asking : .starting)
-        guard let connection = Self.open(socket) else {
+        guard let connection = LocalSocket.connect(socket) else {
             return hangUp(.failed("The helper does not answer. It may be turned off in System Settings, under Login Items."))
         }
         let run = inner.withLockUnchecked { $0.connection = connection; return $0.run }
@@ -128,24 +128,6 @@ public final class PacketEngine: Sendable {
             if data.isEmpty { handle.readabilityHandler = nil }
             self?.take(data, run)
         }
-    }
-
-    static func open(_ path: String) -> FileHandle? {
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let fits = withUnsafeMutableBytes(of: &address.sun_path) { room in
-            guard path.utf8.count < room.count else { return false }
-            room.copyBytes(from: path.utf8)
-            return true
-        }
-        let file = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard file >= 0 else { return nil }
-        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-        _ = fcntl(file, F_SETFD, FD_CLOEXEC)
-        let isOpen = fits && withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(file, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0 }
-        }
-        return isOpen ? handle : nil
     }
 
     private func take(_ data: Data, _ run: Int) {

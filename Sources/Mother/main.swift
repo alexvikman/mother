@@ -1,10 +1,12 @@
 import AppKit
+import MotherCapture
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
     private let stats = Stats()
     private var activity: NSObjectProtocol?
+    private var desk: InquiryDesk?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Otherwise macOS slows the app down when it is hidden, and the graphs get holes.
@@ -53,7 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate()
         }
         self.window = window
-        (window.contentView as? ConsoleView)?.model.offerHelper()
+        if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
+            model.offerHelper()
+            desk = InquiryDesk { await MainActor.run { model.watch } }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -86,7 +91,9 @@ func makeMenu() -> NSMenu {
     return main
 }
 
-if CommandLine.arguments.contains("--snapshot") {
+if CommandLine.arguments.contains("--mcp") {
+    MCPServer().run()
+} else if CommandLine.arguments.contains("--snapshot") {
     do {
         try Headless.run(CommandLine.arguments)
     } catch {

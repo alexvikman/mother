@@ -1,0 +1,327 @@
+import Foundation
+
+/// Who vouches for a program.
+public enum Signature: Sendable, Equatable {
+    /// Part of macOS, or made by Apple.
+    case apple
+    case appStore(String)
+    /// A company or person with a Developer ID from Apple. Notarized means that Apple has also scanned the program for
+    /// known malware. Without the internet, that can only be told when the proof came with the program.
+    case developer(String, notarized: Bool)
+    /// A certificate for development, or one that has nothing to do with Apple.
+    case other(String)
+    /// Signed by nobody in particular, as programs built on the Mac itself or by Homebrew are.
+    case adHoc
+    case none
+    /// Changed after it was signed.
+    case broken
+    /// The file cannot be read, or is gone.
+    case unknown
+
+    public var isTrusted: Bool {
+        switch self { case .apple, .appStore, .developer: true; default: false }
+    }
+
+    public var description: String {
+        switch self {
+        case .apple: "Apple"
+        case .appStore(let name): "App Store, \(name)"
+        case .developer(let name, let notarized): "\(name), \(notarized ? "notarized by Apple" : "Developer ID, no proof of notarization found")"
+        case .other(let name): "\(name), not meant for giving to others"
+        case .adHoc: "ad hoc: signed by nobody, as programs built locally or by Homebrew are"
+        case .none: "unsigned"
+        case .broken: "BROKEN: the file does not match its signature"
+        case .unknown: "could not be read"
+        }
+    }
+}
+
+/// What can be found out about a program on disk and the process running it.
+public struct ProgramFacts: Sendable, Equatable {
+    public var path = ""
+    public var signature = Signature.unknown
+    /// What the signature says the program is called, such as com.apple.Safari.
+    public var identifier = ""
+    public var fileExists = true
+    /// When the file was last changed, in seconds since 1970.
+    public var changed: Double?
+    /// Whether only an administrator can change it.
+    public var isProtected = true
+    public var isRunning = false
+    public var startedOn: Double?
+    public var user = ""
+    /// The file that an interpreter such as Python runs.
+    public var script = ""
+    /// The program that started it, the one that started that, and so on.
+    public var ancestors: [String] = []
+
+    public init(path: String = "", signature: Signature = .unknown) { self.path = path; self.signature = signature }
+}
+
+/// Something that macOS starts by itself, at login or when the Mac starts.
+public struct StartupItem: Sendable, Equatable {
+    public let label: String, file: String, program: String
+    /// When the description was last changed, in seconds since 1970.
+    public let changed: Double?
+    /// Whether it runs with all rights.
+    public let isRoot: Bool
+    public init(label: String, file: String, program: String, changed: Double? = nil, isRoot: Bool = false) {
+        self.label = label; self.file = file; self.program = program; self.changed = changed; self.isRoot = isRoot
+    }
+}
+
+/// Something worth a closer look. It is a reason to ask, not proof of anything.
+public struct Sign: Sendable, Equatable {
+    public enum Level: Int, Sendable, Comparable {
+        case low, medium, high
+        public static func < (a: Level, b: Level) -> Bool { a.rawValue < b.rawValue }
+        public var name: String { switch self { case .low: "low"; case .medium: "medium"; case .high: "high" } }
+    }
+    public var level: Level
+    public let title: String
+    public let app: String, path: String
+    public let evidence: [String]
+    /// What it would mean if it was bad, and when it is not.
+    public let meaning: String
+}
+
+/// Looks for what back doors and other unwanted programs tend to have in common.
+public struct SecurityCheck {
+    public let tracker: ConnectionTracker
+    public let listeners: [Listener]
+    public let startup: [StartupItem]
+    /// By path and process id. The id is 0 for what is not running.
+    public let facts: (String, Int32) -> ProgramFacts
+
+    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], facts: @escaping (String, Int32) -> ProgramFacts) {
+        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.facts = facts
+    }
+
+    // MARK: - Kinds of programs
+
+    /// Programs that hand over the keyboard to whoever is at the other end.
+    static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "nc", "ncat", "netcat", "socat", "telnet", "osascript"]
+    /// Programs that run what others have written, so that their own signature says nothing.
+    static let interpreters: Set<String> = ["python", "perl", "ruby", "php", "node", "deno", "bun", "java", "lua", "tclsh", "expect"]
+    /// Ports that macOS opens for controlling the Mac or reading its files.
+    static let remoteAccess: [UInt16: String] = [22: "Remote Login (SSH)", 5900: "Screen Sharing", 3283: "Remote Management", 445: "File Sharing", 548: "File Sharing (AFP)", 3031: "Remote Apple Events"]
+    /// Where tools for taking over computers listen unless told otherwise, and where Tor and IRC are.
+    static let oddPorts: Set<UInt16> = [1337, 4444, 4445, 5555, 6660, 6661, 6662, 6663, 6664, 6665, 6666, 6667, 6668, 6669, 6697, 9001, 9030, 9050, 12345, 31337]
+
+    /// `python3.13` is python.
+    static func kind(_ process: String) -> String {
+        String(process.lowercased().prefix { $0.isLetter })
+    }
+
+    public enum Kind: Sendable { case shell, interpreter, other }
+    public static func kind(of path: String) -> Kind {
+        let name = kind(path.split(separator: "/").last.map(String.init) ?? path)
+        return shells.contains(name) ? .shell : interpreters.contains(name) ? .interpreter : .other
+    }
+
+    /// Why a place is an odd one for a program to run from. Nil when it is not.
+    public static func oddPlace(_ path: String) -> String? {
+        let parts = path.split(separator: "/")
+        for start in ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/private/var/folders/", "/var/folders/"] where path.hasPrefix(start) {
+            return "a folder for temporary files"
+        }
+        if path.hasPrefix("/Users/Shared/") { return "a folder that every user can write to" }
+        if path.hasPrefix("/Users/"), parts.count > 2, ["Downloads", "Public", ".Trash"].contains(parts[2]) { return "the folder \(parts[2])" }
+        if let hidden = parts.dropLast().first(where: { $0.hasPrefix(".") }) { return "the hidden folder \(hidden)" }
+        if parts.last?.hasPrefix(".") == true { return "a hidden file" }
+        return nil
+    }
+
+    /// How often something happens, when it happens with clockwork regularity. Seconds.
+    public static func interval(of times: [Double]) -> (seconds: Double, count: Int)? {
+        // Apps often open several connections at once. That is one contact.
+        var contacts: [Double] = []
+        for time in times.sorted() where time - (contacts.last ?? -.infinity) > 2 { contacts.append(time) }
+        guard contacts.count >= 6 else { return nil }
+        let gaps = zip(contacts.dropFirst(), contacts).map { $0 - $1 }, middle = gaps.sorted()[gaps.count / 2]
+        let close = gaps.filter { abs($0 - middle) <= max(middle * 0.15, 1) }.count
+        return middle >= 5 && Double(close) >= Double(gaps.count) * 0.8 ? (middle, contacts.count) : nil
+    }
+
+    /// The App Store only lets Apple use Apple's names.
+    private static func isUnlikeApple(_ signature: Signature) -> Bool {
+        switch signature { case .apple, .appStore, .unknown, .broken: false; default: true }
+    }
+
+    private static func homebrew(_ path: String) -> Bool { ["/opt/homebrew/", "/usr/local/", "/opt/local/"].contains { path.hasPrefix($0) } }
+
+    // MARK: - The check
+
+    private struct Program {
+        let app: String, process: String, path: String
+        var pids: Set<Int32> = []
+        var connections: [Connection] = []
+        var listeners: [Listener] = []
+        /// Reached out of the local network.
+        var outside: [Connection] { connections.filter { !$0.flow.ip.isEmpty && !$0.flow.isNearby } }
+    }
+
+    /// The most serious first.
+    public func run() -> [Sign] {
+        var programs: [String: Program] = [:]
+        func key(_ path: String, _ process: String) -> String { path.isEmpty ? "?" + process : path }
+        for c in Array(tracker.connections.values) + tracker.history {
+            let f = c.flow
+            programs[key(f.path, f.process), default: Program(app: f.app, process: f.process, path: f.path)].connections.append(c)
+            programs[key(f.path, f.process)]!.pids.insert(f.pid)
+        }
+        for l in listeners {
+            programs[key(l.path, l.process), default: Program(app: l.app, process: l.process, path: l.path)].listeners.append(l)
+            programs[key(l.path, l.process)]!.pids.insert(l.pid)
+        }
+        var signs: [Sign] = []
+        for program in programs.values { signs += look(at: program) }
+        signs += startup.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
+        signs += lookups()
+        return signs.sorted { ($1.level, $0.app, $0.title) < ($0.level, $1.app, $1.title) }
+    }
+
+    private func look(at p: Program) -> [Sign] {
+        var signs: [Sign] = []
+        func add(_ level: Sign.Level, _ title: String, _ evidence: [String], _ meaning: String) {
+            signs.append(Sign(level: level, title: title, app: p.app, path: p.path, evidence: evidence, meaning: meaning))
+        }
+        let all = p.pids.sorted().map { facts(p.path, $0) }, f = all.first { $0.isRunning } ?? all.first ?? ProgramFacts()
+        let outside = p.outside, kind = Self.kind(p.process), isTrusted = f.signature.isTrusted
+        let isShell = Self.shells.contains(kind), isInterpreter = Self.interpreters.contains(kind)
+        let places = Self.summary(outside)
+        let origin = f.ancestors.isEmpty ? [] : ["Started by \(f.ancestors.joined(separator: " < "))"]
+        let script = f.script.isEmpty ? [] : ["Runs \(f.script)"]
+
+        // The file itself
+        if f.signature == .broken {
+            add(.high, "Program changed after it was signed", places + origin, "Malware that has got into another program looks like this. An update that is half done, or a program that someone has altered on purpose, does too.")
+        }
+        if f.identifier.hasPrefix("com.apple."), Self.isUnlikeApple(f.signature) {
+            add(.high, "Claims to be made by Apple, but is not signed by Apple", ["Calls itself \(f.identifier)", "Signature: \(f.signature.description)"] + places + origin, "Malware often borrows Apple's names. There is seldom an innocent reason.")
+        }
+        if !p.path.isEmpty, !f.fileExists, f.isRunning {
+            add(outside.isEmpty ? .low : .medium, "Runs, but its file is gone", places + origin, "Malware deletes itself to leave no traces. Far more often the app has been updated while it was running, and is fine after a restart.")
+        }
+        if let place = Self.oddPlace(p.path), !outside.isEmpty || !p.listeners.isEmpty, !isTrusted {
+            add(.medium, "Runs from \(place)", ["Signature: \(f.signature.description)"] + places + origin, "Unwanted programs often live here, as no password is needed to put them there. Developer tools do too.")
+        } else if !outside.isEmpty, [.adHoc, .none].contains(f.signature) || { if case .other = f.signature { true } else { false } }() {
+            add(Self.homebrew(p.path) ? .low : .medium, "Nobody vouches for this program, and it uses the internet", ["Signature: \(f.signature.description)"] + places + origin,
+                "Most malware for Mac is unsigned or signed ad hoc. So is what you build yourself or install with Homebrew.")
+        }
+
+        // Who it talks to
+        if isShell, !outside.isEmpty {
+            add(.high, "A shell or network tool has its own connection to the internet", places + script + origin, "This is how a reverse shell looks: someone else types the commands. Someone may also be using the tool in Terminal.")
+        } else if isInterpreter, !outside.isEmpty {
+            add(.low, "A script uses the internet", places + script + origin, "The signature is that of the interpreter and says nothing about the script. Check which script it is.")
+        }
+        let odd = outside.filter { $0.flow.transport == .tcp && Self.oddPorts.contains($0.flow.port) }
+        if !odd.isEmpty {
+            add(isTrusted ? .low : .high, "Connects to a port that is common for remote control", Self.summary(odd) + origin, "Tools for taking over computers, Tor and IRC use these ports. So do some games and development servers.")
+        }
+        for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) where f.signature != .apple {
+            guard let rhythm = Self.interval(of: contacts.map(\.openedOn)) else { continue }
+            add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, every \(Self.duration(rhythm.seconds))"] + origin,
+                "Back doors call home on a schedule to ask for orders. So do update checks, monitoring and apps that fetch news.")
+        }
+        // Names are only known for what was opened while packets were read.
+        let nameless = outside.filter { $0.flow.host == nil && $0.flow.transport == .tcp && $0.openedOn > tracker.since + 5 && $0.stats.bytesIn > 0 }
+        if tracker.seesPackets, !isTrusted, !nameless.isEmpty {
+            add(.medium, "Connects to bare addresses, without a name", Self.summary(nameless) + origin, "Ordinary services have names. Malware often skips them, but so do file sharing, VPNs and some developer tools.")
+        }
+        for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) {
+            let up = contacts.reduce(0) { $0 + $1.stats.bytesOut }, down = contacts.reduce(0) { $0 + $1.stats.bytesIn }
+            guard up > 50_000_000, up > down * 5 else { continue }
+            add(isTrusted ? .low : .medium, "Has sent far more than it has received", ["\(place): \(Self.megabytes(up)) sent, \(Self.megabytes(down)) received"] + origin,
+                "Stolen files leave this way. So do backups, synced folders, video calls and uploads you have made yourself.")
+        }
+
+        // Who can reach it
+        let open = p.listeners.filter { $0.reach != .thisMac }, ports = Set(open.filter { $0.transport == .tcp }.map(\.port))
+        let visitors = outside.filter { $0.flow.transport == .tcp && ports.contains($0.flow.localPort) && $0.stats.bytesIn > 0 }
+        if !visitors.isEmpty {
+            add(.high, "Someone on the internet has connected to this Mac", visitors.prefix(8).map { "\($0.flow.remoteAddress) \($0.flow.country) to port \($0.flow.localPort)" } + origin,
+                "This is only right if you run a server that others are meant to reach.")
+        }
+        let remote = open.filter { $0.transport == .tcp }.compactMap { l in Self.remoteAccess[l.port].map { "\($0), port \(l.port)" } }
+        if f.signature == .apple, !remote.isEmpty {
+            add(.low, "Remote access is turned on", Array(Set(remote)).sorted(), "Others can sign in to or read from this Mac with the right password. Turn it off under General, Sharing in System Settings if you do not use it.")
+        }
+        if !ports.isEmpty, f.signature != .apple || isShell || isInterpreter {
+            add(isShell ? .high : isTrusted || Self.homebrew(p.path) ? .low : .medium, "Others on the network can connect to this program",
+                ["Open ports: \(ports.sorted().prefix(12).map(String.init).joined(separator: ", "))"] + script + origin,
+                "A back door can wait for its owner like this. So do development servers, file sharing and apps that talk to your phone.")
+        }
+        return signs
+    }
+
+    private func look(at item: StartupItem, isOnline: Bool) -> Sign? {
+        let f = facts(item.program, 0)
+        guard !item.program.isEmpty else { return nil }
+        var evidence = ["Described in \(item.file)", "Signature: \(f.signature.description)"]
+        if isOnline { evidence.append("It also uses the internet") }
+        let name = item.program.split(separator: "/").last.map(String.init) ?? item.program, kind = Self.kind(name)
+        func sign(_ level: Sign.Level, _ title: String, _ meaning: String) -> Sign {
+            Sign(level: level, title: title, app: item.label, path: item.program, evidence: evidence, meaning: meaning)
+        }
+        if item.label == "local.mother.engine" {
+            return sign(.low, "Mother's own helper", "It reads names for Mother, and is there because you let Mother install it.")
+        }
+        if item.isRoot, f.fileExists, !f.isProtected {
+            return sign(.high, "Runs with all rights, but can be changed without a password", "Any program you run could replace it, and would then control the whole Mac after the next restart. It need not have happened, but should be mended: the program belongs in a folder that only an administrator can write to.")
+        }
+        if item.label.hasPrefix("com.apple."), Self.isUnlikeApple(f.signature) {
+            return sign(.high, "Starts by itself under an Apple name, but is not Apple's", "Apple's own are kept elsewhere, in /System. Malware uses such names to be overlooked.")
+        }
+        if !f.fileExists { return sign(.low, "Set to start by itself, but the program is gone", "Usually left behind by an app that has been removed.") }
+        if Self.shells.contains(kind) || Self.interpreters.contains(kind) {
+            return sign(.medium, "A script starts by itself", "A common way for malware to survive a restart, and for tools to run in the background. Read the description to see which script it is.")
+        }
+        if f.signature.isTrusted { return nil }
+        if f.signature == .unknown { return sign(.low, "Starts by itself, and could not be checked", "The file can only be read by an administrator.") }
+        let isOdd = Self.oddPlace(item.program) != nil
+        return sign(f.signature == .broken || isOdd && isOnline ? .high : Self.homebrew(item.program) ? .low : .medium, "Starts by itself, and nobody vouches for it",
+                    "Malware arranges to be started again after a restart. Homebrew services and programs of your own look the same.")
+    }
+
+    /// Signs in what has been looked up. Who asked is not known.
+    private func lookups() -> [Sign] {
+        var signs: [Sign] = []
+        func base(_ host: String) -> String { TargetResolver.baseDomain(host) }
+        let missing = Set(tracker.answers.filter { $0.outcome == .notFound }.map(\.host)), random = missing.filter { Self.looksRandom($0) }
+        if random.count >= 10 {
+            signs.append(Sign(level: .medium, title: "Many names that look random and do not exist", app: "", path: "", evidence: ["\(random.count) names, such as \(random.sorted().prefix(5).joined(separator: ", "))"],
+                              meaning: "Some malware tries made-up names until one answers. Chromium browsers also look up a few random names when they start."))
+        }
+        for (domain, hosts) in Dictionary(grouping: Set(tracker.answers.map(\.host)), by: base) {
+            let long = hosts.filter { $0.count - domain.count > 40 }
+            guard long.count >= 20 else { continue }
+            signs.append(Sign(level: .medium, title: "Many long names under one domain", app: "", path: "", evidence: ["\(long.count) different names under \(domain)"],
+                              meaning: "Data can be smuggled out inside lookups. Security products and some content networks also use long names."))
+        }
+        return signs
+    }
+
+    /// Long first labels with hardly any vowels, or with digits all over.
+    static func looksRandom(_ host: String) -> Bool {
+        guard let label = host.split(separator: ".").first?.lowercased(), label.count >= 8, !label.contains("-"), !label.contains("_") else { return false }
+        let vowels = label.filter { "aeiouy".contains($0) }.count, digits = label.filter(\.isNumber).count
+        return Double(vowels) / Double(label.count) < 0.2 || digits >= 3 && digits < label.count && label.count >= 12
+    }
+
+    // MARK: - Words
+
+    /// The places that have been used most, one line each.
+    static func summary(_ connections: [Connection]) -> [String] {
+        let places = Dictionary(grouping: connections) { "\($0.flow.endpoint)\($0.flow.country.isEmpty ? "" : " (\($0.flow.country))")" }
+            .sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+        return places.prefix(6).map { place, items in
+            let open = items.filter(\.isOpen).count
+            return "\(place): \(items.count) connection\(items.count == 1 ? "" : "s"), \(open) open"
+        } + (places.count > 6 ? ["and \(places.count - 6) more places"] : [])
+    }
+
+    static func megabytes(_ bytes: Double) -> String { String(format: "%.1f MB", bytes / 1_000_000) }
+    static func duration(_ seconds: Double) -> String { seconds < 120 ? "\(Int(seconds.rounded())) s" : "\(Int((seconds / 60).rounded())) min" }
+}

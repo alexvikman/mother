@@ -201,6 +201,7 @@ final class Monitor {
         // Timers are never exact.
         guard sinceSimulation >= step * 0.9 else { return }
         let before = held?.id
+        live.date = Date().timeIntervalSince1970
         receive(simulator?.tick(sinceSimulation) ?? capture?.poll(adding: rehearsal) ?? [], quiet: false)
         rehearsal.removeAll()
         readNetwork(sinceSimulation)
@@ -233,6 +234,11 @@ final class Monitor {
         guard sinceInterfaces >= 0.95 || interfaces.all.isEmpty else { return }
         interfaces.take(capture!.readInterfaces(), sinceInterfaces)
         sinceInterfaces = 0
+    }
+
+    /// What is known now, also when the picture is paused.
+    var watch: Watch {
+        Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
     }
 
     /// Called once the window is there, so that it is clear who is asking.

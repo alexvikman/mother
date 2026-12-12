@@ -3,7 +3,7 @@ public struct Listener: Sendable, Identifiable, Equatable {
     public enum Reach: Sendable, Hashable { case everyone, thisMac, address(String) }
 
     public let id: UInt64
-    public let app: String, process: String
+    public let app: String, process: String, path: String
     public let pid: Int32
     public let transport: Transport
     public let port: UInt16
@@ -13,7 +13,7 @@ public struct Listener: Sendable, Identifiable, Equatable {
 
     init?(_ r: SocketReading) {
         guard r.remoteIP.isEmpty, r.localPort > 0, r.state == .listen || r.transport == .udp else { return nil }
-        id = r.id; app = r.app; process = r.process; pid = r.pid; transport = r.transport; port = r.localPort; age = r.age
+        id = r.id; app = r.app; process = r.process; path = r.path; pid = r.pid; transport = r.transport; port = r.localPort; age = r.age
         reach = r.localIP.hasPrefix("127.") || r.localIP == "::1" ? .thisMac : r.localIP.isEmpty ? .everyone : .address(r.localIP)
     }
 }

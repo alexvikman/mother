@@ -7,7 +7,7 @@ public struct SocketReading: Sendable, Equatable {
 
     /// Identifies the socket while it exists.
     public var id: UInt64
-    public var app = "", process = ""
+    public var app = "", process = "", path = ""
     public var pid: Int32 = 0
     public var transport = Transport.tcp
     public var localIP = "", remoteIP = ""
@@ -91,7 +91,8 @@ public struct FlowAssembler: Sendable {
         let guess = AppProtocol(guessedFrom: r.remotePort, r.transport)
         let flow = Flow(id: nextID, app: r.app, process: r.process, pid: r.pid, transport: r.transport,
                         proto: guess == .unknown ? AppProtocol(guessedFrom: r.localPort, r.transport) : guess,
-                        host: nil, ip: r.remoteIP, port: r.remotePort, localIP: r.localIP, localPort: r.localPort)
+                        host: nil, ip: r.remoteIP, port: r.remotePort, localIP: r.localIP, localPort: r.localPort,
+                        path: r.path)
         nextID += 1
         // What was sent before Mother started watching is not counted as traffic now.
         let isOld = r.age > r.time - start

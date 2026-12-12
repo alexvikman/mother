@@ -9,6 +9,8 @@ public struct Connection: Sendable, Identifiable {
     public internal(set) var status: Status
     public let openedAt: Double
     public internal(set) var endedAt: Double?
+    /// The same by the calendar, in seconds since 1970. The clock above stands still while the Mac sleeps.
+    public internal(set) var openedOn = 0.0, endedOn: Double?
     /// Total rate, one sample per half second.
     public internal(set) var trend = Trend(capacity: 120)
 
@@ -137,6 +139,10 @@ public struct ConnectionTracker: Sendable {
     struct Lookup: Sendable { let time: Double, answer: DNSAnswer }
 
     public private(set) var clock = 0.0
+    /// Seconds since 1970, set by whoever feeds the tracker. What happens is dated with it.
+    public var date = 0.0 { didSet { if since == 0 { since = date } } }
+    /// When watching started.
+    public private(set) var since = 0.0
     public private(set) var connections: [UInt64: Connection] = [:]
     /// Ended connections that have left the live table, oldest first.
     public private(set) var history: [Connection] = []
@@ -182,11 +188,13 @@ public struct ConnectionTracker: Sendable {
     public mutating func clear() {
         var new = ConnectionTracker(step: step, seesPackets: seesPackets)
         new.clock = clock
+        new.date = date
         new.leastLatency = leastLatency
         new.fastest = fastest
         for c in connections.values where c.isOpen {
             new.add(c.flow, c.status, age: clock - c.openedAt)
             new.connections[c.id]?.stats = c.stats
+            new.connections[c.id]?.openedOn = c.openedOn
         }
         // Tells lists that were made from the old history.
         new.trimmed = trimmed + 1
@@ -335,7 +343,7 @@ public struct ConnectionTracker: Sendable {
     private var packetsAtSecond = 0.0
 
     private mutating func add(_ flow: Flow, _ status: Connection.Status, age: Double = 0) {
-        connections[flow.id] = Connection(flow: flow, status: status, openedAt: clock - age)
+        connections[flow.id] = Connection(flow: flow, status: status, openedAt: clock - age, openedOn: date - age)
         processes[flow.app, default: ProcessSummary(name: flow.app)].add(flow)
     }
 
@@ -367,6 +375,7 @@ public struct ConnectionTracker: Sendable {
     private mutating func end(_ id: UInt64, _ status: Connection.Status) {
         connections[id]?.status = status
         connections[id]?.endedAt = clock
+        connections[id]?.endedOn = date
         connections[id]?.stats.rateIn = 0
         connections[id]?.stats.rateOut = 0
     }

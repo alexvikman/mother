@@ -59,6 +59,35 @@ A filter in the kernel lets through only what can tell something: the first pack
 
 Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
 
+## Ask Claude about the traffic
+
+Mother has an MCP server, so that Claude and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of Claude or any other program. For Claude Code:
+
+```bash
+claude mcp add --scope user mother -- "$PWD/build/Mother.app/Contents/MacOS/Mother" --mcp
+```
+
+For Claude Desktop, add this under `mcpServers` in its configuration file, with the full path:
+
+```json
+"mother": { "command": "/path/to/Mother.app/Contents/MacOS/Mother", "args": ["--mcp"] }
+```
+
+| Tool | Answers |
+|---|---|
+| `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
+| `network_overview` | What is going on: busiest apps, countries, interfaces and health |
+| `list_connections` | Connections, open and ended, with the same filter as in the app |
+| `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
+| `list_open_ports` | Who can be reached, by whom |
+| `dns_lookups` | Names that have been looked up |
+
+The server asks the Mother that is open, which remembers what has happened since it started. If none is open, the server watches by itself from the first question, so leave Mother open for answers that go further back. The tools can only read. They cannot block, change or start anything.
+
+**What you ask about leaves the Mac.** Mother itself sends nothing, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
+
+The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened before it started watching, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
+
 ## Views
 
 | Key | View | Shows |
@@ -129,7 +158,7 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
-- `Sources/MotherCapture`: reads real traffic from the kernel, and runs the packet engine.
+- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, inspects programs and answers MCP questions.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
 - `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `ConsoleView` is the window's view.
 

@@ -47,13 +47,14 @@ public struct Flow: Sendable, Identifiable, Equatable {
     /// The program itself, which may be a helper of the app.
     public let process: String
     public let pid: Int32
+    /// Where the program is. Empty when it is not known.
+    public let path: String
     public let transport: Transport
     public internal(set) var proto: AppProtocol
     /// Missing when the app connects straight to an IP address, or when the name is not known.
     public internal(set) var host: String?
     /// Missing when the connection is not encrypted, or when that is not known.
     public internal(set) var security: Security?
-    /// Empty when the socket is not tied to one address.
     /// Empty when it is not known, as for a UDP port that can send to anyone.
     public internal(set) var ip: String
     public internal(set) var port: UInt16
@@ -61,17 +62,17 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var otherPeers = 0
     public let localIP: String
     public let localPort: UInt16
-    /// Empty when it is not known.
     /// Two letters. Empty when it is not known.
     public internal(set) var country: String
 
     public init(id: UInt64, app: String, process: String? = nil, pid: Int32 = 0, transport: Transport = .tcp, proto: AppProtocol = .https,
-                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "") {
+                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "", path: String = "") {
         self.id = id
         self.app = app
         appKey = app.lowercased()
         self.process = process ?? app
         self.pid = pid
+        self.path = path
         self.transport = transport
         self.proto = proto
         self.host = host

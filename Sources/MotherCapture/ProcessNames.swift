@@ -2,7 +2,8 @@ import Darwin
 
 /// Finds out which app a process belongs to, so that helpers are counted as the app people know.
 struct ProcessNames {
-    struct Name { let app, process: String }
+    /// `path` is empty when the process was gone before it could be looked up.
+    struct Name { let app, process, path: String }
 
     private var known: [UInt64: Name] = [:]
     private typealias Responsible = @convention(c) (pid_t) -> pid_t
@@ -23,15 +24,15 @@ struct ProcessNames {
     private func look(up pid: Int32, _ fallback: String) -> Name {
         guard let path = Self.path(of: pid) else {
             let name = fallback.isEmpty ? (pid == 0 ? "kernel" : "pid \(pid)") : fallback
-            return Name(app: name, process: name)
+            return Name(app: name, process: name, path: "")
         }
         let process = Self.program(in: path)
-        if let app = Self.app(in: path) { return Name(app: app, process: process) }
+        if let app = Self.app(in: path) { return Name(app: app, process: process, path: path) }
         if path.contains(".xpc/"), let owner = responsible?(pid), owner > 0, owner != pid,
            let app = Self.path(of: owner).flatMap(Self.app) {
-            return Name(app: app, process: process)
+            return Name(app: app, process: process, path: path)
         }
-        return Name(app: process, process: process)
+        return Name(app: process, process: process, path: path)
     }
 
     static func path(of pid: Int32) -> String? {

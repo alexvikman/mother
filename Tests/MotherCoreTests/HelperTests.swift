@@ -42,8 +42,8 @@ import Testing
     }
 
     @Test func missingSocketIsNoConnection() {
-        #expect(PacketEngine.open("/nowhere/at/all") == nil)
-        #expect(PacketEngine.open(String(repeating: "x", count: 500)) == nil)
+        #expect(LocalSocket.connect("/nowhere/at/all") == nil)
+        #expect(LocalSocket.connect(String(repeating: "x", count: 500)) == nil)
     }
 
     /// Listens as launchd does, and answers with `text`.
