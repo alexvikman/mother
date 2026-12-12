@@ -1,0 +1,60 @@
+# Tests and builds Mother on every push to main and every pull request.
+#
+# The token can only read, there are no secrets, and every action is pinned to a commit. Pull requests from forks run
+# with `pull_request`, which gives them access to nothing.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mother:
+    name: Test and build
+    # macOS 27 with Swift 6.4, as Mother is written with.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup comes with the runner.
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked --manifest-path Engine/Cargo.toml -- -D warnings
+
+      - name: Test
+        run: scripts/test.sh
+
+      - name: Build Mother.app
+        run: |
+          scripts/bundle.sh
+          codesign --verify --deep --strict build/Mother.app
+          # Draws the window with simulated traffic, without showing it.
+          build/Mother.app/Contents/MacOS/Mother --snapshot "$RUNNER_TEMP/mother.png" --seconds 5
+
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # shellcheck comes with the runner.
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
