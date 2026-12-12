@@ -258,6 +258,8 @@ public final class Archive: @unchecked Sendable {
         }
     }
 
+    var key: Sealer? { state.withLock { $0.sealer } }
+
     /// Nil when nothing is saved, or not yet.
     func reader() -> ArchiveReader? { state.withLock { $0.sealer }.flatMap { try? ArchiveReader(path, $0) } }
 

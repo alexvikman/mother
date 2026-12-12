@@ -215,22 +215,41 @@ import Testing
         #expect(try reader().mayRead(claude) == nil)
     }
 
-    @Test func knowsWhoIsAsking() throws {
-        // Run straight from a shell: the one who asks is told by its signature, and a shell is never enough.
-        let sleep = Process()
-        sleep.executableURL = URL(filePath: "/bin/sleep"); sleep.arguments = ["20"]
-        try sleep.run()
-        defer { sleep.terminate() }
-        usleep(200_000)
-        let asker = try #require(Asker.of(sleep.processIdentifier))
-        #expect(asker.identity == "apple:com.apple.sleep" && asker.name == "sleep" && asker.signature == "Apple")
-        let shell = Process()
-        shell.executableURL = URL(filePath: "/bin/sh"); shell.arguments = ["-c", "sleep 20; true"]
-        try shell.run()
-        defer { shell.terminate() }
-        usleep(200_000)
-        #expect(Asker.of(shell.processIdentifier) == nil)
+    @Test func letsFewAsk() throws {
+        // What comes with macOS can be used by anyone for anything, and a script can be changed by anyone.
+        for (file, arguments) in [("/bin/sleep", ["20"]), ("/bin/sh", ["-c", "sleep 20; true"])] {
+            let process = Process()
+            process.executableURL = URL(filePath: file); process.arguments = arguments
+            try process.run()
+            defer { process.terminate() }
+            usleep(200_000)
+            #expect(Asker.of(process.processIdentifier) == nil)
+        }
         #expect(Asker.of(1) == nil)
+        #expect(SecurityCheck.kind(of: "node") == .interpreter && SecurityCheck.kind(of: "claude-code") == .other)
+    }
+
+    /// A program starts Mother and then turns into one that is trusted.
+    @Test func isNotFooledByADisguise() throws {
+        func starter(_ script: String) throws -> (pid_t?, Process) {
+            let shell = Process(), out = Pipe()
+            shell.executableURL = URL(filePath: "/bin/sh"); shell.arguments = ["-c", script]; shell.standardOutput = out
+            try shell.run()
+            usleep(600_000)
+            let text = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self)
+            return (Asker.unchangedParent(of: try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))), shell)
+        }
+        let (disguised, shell) = try starter("sleep 5 >/dev/null & echo $!; exec sleep 5 >/dev/null")
+        defer { shell.terminate() }
+        #expect(ProcessNames.path(of: shell.processIdentifier) == "/bin/sleep", "It looks like the one it has turned into")
+        #expect(disguised == nil)
+        // One that has not changed, which here is the one that runs the tests.
+        let child = Process()
+        child.executableURL = URL(filePath: "/bin/sleep"); child.arguments = ["5"]
+        try child.run()
+        defer { child.terminate() }
+        usleep(100_000)
+        #expect(Asker.unchangedParent(of: child.processIdentifier) == getpid())
     }
 
     @Test func asksTheUserFirst() throws {
@@ -247,7 +266,8 @@ import Testing
         let asked = Asked()
         let desk = try #require(InquiryDesk(path: socket, inquiry: Inquiry { [] }, archive: a, wantsToRead: { asked.all.append($0) }) { w })
         defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (socket as NSString).deletingLastPathComponent) } }
-        func ask(_ tool: String, _ arguments: [String: Any] = [:]) throws -> String { try #require(InquiryDesk.ask(socket, tool, arguments)).get() }
+        let sealer = Sealer(try #require(keys.key)), claude = Asker(identity: "team:X:claude", name: "claude", signature: "")
+        func ask(_ tool: String, _ arguments: [String: Any] = [:]) throws -> String { try #require(InquiryDesk.ask(socket, tool, arguments, sealer: sealer, asker: claude)).get() }
         let earlier: [String: Any] = ["from": "2020-01-01"]
         #expect(try ask("network_overview").contains("today.example") == false && asked.all.isEmpty, "Only asks when it matters")
         let before = try ask("list_connections", earlier)
@@ -259,7 +279,19 @@ import Testing
         a.remember(asked.all[0], mayRead: true)
         #expect(a.finish(seconds: 10))
         let after = try ask("list_connections", earlier)
-        #expect(after.contains("today.example") && after.contains("yesterday.example") && asked.all.count == 1)
+        #expect(after.contains("today.example") && after.contains("yesterday.example") && asked.all == [claude])
+        // Those without the key get what is happening now, whoever they say they are.
+        let plain = try #require(InquiryDesk.ask(socket, "list_connections", earlier, asker: claude)).get()
+        #expect(plain.contains("today.example") && !plain.contains("yesterday.example"))
+        let forged = try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: Sealer(SymmetricKey(size: .bits256)), asker: claude)).get()
+        #expect(!forged.contains("yesterday.example"))
+        let nobody = try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: sealer)).get()
+        #expect(!nobody.contains("yesterday.example") && nobody.contains("cannot be sure"))
+        // Someone who listens in on the socket sees neither question nor answer.
+        let wire = try #require(LocalSocket.connect(socket)), question = try sealer.close(["1", "list_connections", "{\"from\":\"2020-01-01\"}", claude.identity, "claude", ""], "question")
+        try wire.write(contentsOf: Data("{\"sealed\":\"\(question.base64EncodedString())\"}\n".utf8))
+        let heard = String(decoding: try #require(try wire.readToEnd()), as: UTF8.self)
+        #expect(heard.contains("sealed") && !heard.contains("example") && !heard.contains("Hush"))
         #expect(try ask("list_connections", ["from": "2020-01-01", "to": "2020-01-02"]).contains("\"matching\":0"))
         #expect(try ask("inspect_program", ["name": "hush"]).contains("yesterday.example"))
         #expect(try ask("history", ["from": "2020-01-01"]).contains("\"first_seen_in_period_count\":1"))

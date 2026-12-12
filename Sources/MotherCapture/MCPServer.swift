@@ -11,7 +11,9 @@ public final class MCPServer {
     public convenience init() {
         var own: Watcher?
         self.init { tool, arguments in
-            if let reply = InquiryDesk.ask(InquiryDesk.standard, tool, arguments) { own = nil; return try reply.get() }
+            // Read every time, as it is new when the history has been erased.
+            let sealer = Inquiry.usesHistory(tool) ? (try? KeyStore.keychain(mayAsk: false).find()).map(Sealer.init) : nil
+            if let reply = InquiryDesk.ask(InquiryDesk.standard, tool, arguments, sealer: sealer, asker: sealer == nil ? nil : Asker.parent()) { own = nil; return try reply.get() }
             if own == nil { own = try Watcher() }
             return try own!.answer(tool, arguments)
         }
@@ -128,7 +130,7 @@ private final class Watcher: @unchecked Sendable {
     /// Only the Mother with a window can ask the user, and only it can write down the answer.
     private func past(_ watch: Watch) -> Past {
         guard let sealer, let reader = try? ArchiveReader(Archive.standard, sealer) else { return .closed("Not included, as nothing is saved or this build of Mother has no key to it yet. Open Mother") }
-        guard let asker = Asker.of(getppid()), reader.mayRead(asker) == true else { return .closed("Not included, as the user has not let this program read it. Open Mother and ask again") }
+        guard let asker = Asker.parent(), reader.mayRead(asker) == true else { return .closed("Not included, as the user has not let this program read it. Open Mother and ask again") }
         do { try reader.leaveOut(watch.tracker.watched, session: 0) } catch { return .closed("Could not be read: \(error)") }
         return .open(reader)
     }

@@ -112,15 +112,34 @@ public final class InquiryDesk: @unchecked Sendable {
             question += part[..<length]
         }
         guard let end = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<end]) as? [String: Any],
-              let tool = asked["tool"] as? String else { return }
-        let reply: [String: Any]
-        do { reply = ["answer": try inquiry.answer(tool, asked["arguments"] as? [String: Any] ?? [:], watch, past: Inquiry.usesHistory(tool) ? past(client, watch) : .none)] } catch { reply = ["mistake": "\(error)"] }
+              let reply = reply(to: asked, watch) else { return }
         if let data = try? JSONSerialization.data(withJSONObject: reply) { try? client.write(contentsOf: data) }
     }
 
-    private func past(_ client: FileHandle, _ watch: Watch) -> Past {
+    /// What is saved is only given in answer to questions sealed with Mother's key, and the answer is sealed too. Who is at the other end of
+    /// the socket is then of no importance: those without the key cannot ask, and learn nothing from listening in or passing it on.
+    private func reply(to asked: [String: Any], _ watch: Watch) -> [String: Any]? {
+        guard let sealed = asked["sealed"] as? String else {
+            guard let tool = asked["tool"] as? String else { return nil }
+            let past = Past.closed("Not included, as the one asking has no key to it. If Mother has been updated, start a new session with the assistant")
+            return answer(tool, asked["arguments"] as? [String: Any] ?? [:], watch, past)
+        }
+        guard let sealer = archive?.key, let data = Data(base64Encoded: sealed), let f = sealer.open(data, "question"), f.count == 6,
+              let arguments = try? JSONSerialization.jsonObject(with: Data(f[2].utf8)) as? [String: Any] else { return ["unsealed": true] }
+        let reply = answer(f[1], arguments, watch, past(f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5]), watch))
+        let isAnswer = reply["answer"] != nil
+        // With the number of the question, so that an old answer cannot be given to a new one.
+        guard let closed = try? sealer.close([f[0], isAnswer ? "answer" : "mistake", reply[isAnswer ? "answer" : "mistake"] as? String ?? ""], "answer") else { return nil }
+        return ["sealed": closed.base64EncodedString()]
+    }
+
+    private func answer(_ tool: String, _ arguments: [String: Any], _ watch: Watch, _ past: @autoclosure () -> Past) -> [String: Any] {
+        do { return ["answer": try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past() : .none)] } catch { return ["mistake": "\(error)"] }
+    }
+
+    private func past(_ asker: Asker?, _ watch: Watch) -> Past {
         guard let archive, let reader = archive.reader() else { return .closed(archive?.trouble ?? "Nothing has been saved yet") }
-        guard let asker = Asker.at(client) else { return .closed("Not included, as Mother cannot be sure which program is asking. Scripts, such as those run by Python or Node, cannot be let in") }
+        guard let asker else { return .closed("Not included, as Mother cannot be sure which program is asking. Only programs signed by a known developer can be let in, and no scripts, such as those run by Python or Node") }
         switch reader.mayRead(asker) {
         case true?: break
         case false?: return .closed("Not included, as the user has told Mother not to let \(asker.name) read it. They can change this under Saved… in Mother")
@@ -132,16 +151,35 @@ public final class InquiryDesk: @unchecked Sendable {
         return .open(reader)
     }
 
-    /// Nil when no Mother is open.
-    static func ask(_ path: String, _ tool: String, _ arguments: [String: Any]) -> Result<String, Inquiry.Mistake>? {
+    /// Nil when no Mother is open. With `sealer`, what is saved can be part of the answer, if `asker` may have it.
+    static func ask(_ path: String, _ tool: String, _ arguments: [String: Any], sealer: Sealer? = nil, asker: Asker? = nil) -> Result<String, Inquiry.Mistake>? {
+        let number = UUID().uuidString, plain: [String: Any] = ["tool": tool, "arguments": arguments]
+        var question = plain
+        if let sealer {
+            guard let text = try? JSONSerialization.data(withJSONObject: arguments),
+                  let closed = try? sealer.close([number, tool, String(decoding: text, as: UTF8.self), asker?.identity ?? "", asker?.name ?? "", asker?.signature ?? ""], "question") else { return nil }
+            question = ["sealed": closed.base64EncodedString()]
+        }
+        guard let reply = send(path, question) else { return nil }
+        if let sealer {
+            // The history was erased a moment ago, and has a new key.
+            if reply["unsealed"] != nil { return ask(path, tool, arguments) }
+            guard let sealed = (reply["sealed"] as? String).flatMap({ Data(base64Encoded: $0) }), let f = sealer.open(sealed, "answer"), f.count == 3, f[0] == number else {
+                return .failure(Inquiry.Mistake(description: "The answer did not come from Mother"))
+            }
+            return f[1] == "answer" ? .success(f[2]) : .failure(Inquiry.Mistake(description: f[2]))
+        }
+        if let answer = reply["answer"] as? String { return .success(answer) }
+        return .failure(Inquiry.Mistake(description: reply["mistake"] as? String ?? "No answer"))
+    }
+
+    private static func send(_ path: String, _ question: [String: Any]) -> [String: Any]? {
         guard let desk = LocalSocket.connect(path) else { return nil }
         // Checking signatures the first time takes a few seconds.
         LocalSocket.patience(desk, seconds: 60)
-        guard var question = try? JSONSerialization.data(withJSONObject: ["tool": tool, "arguments": arguments]) else { return nil }
-        question.append(10)
-        guard (try? desk.write(contentsOf: question)) != nil, let data = try? desk.readToEnd(),
-              let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        if let answer = reply["answer"] as? String { return .success(answer) }
-        return .failure(Inquiry.Mistake(description: reply["mistake"] as? String ?? "No answer"))
+        guard var line = try? JSONSerialization.data(withJSONObject: question) else { return nil }
+        line.append(10)
+        guard (try? desk.write(contentsOf: line)) != nil, let data = try? desk.readToEnd() else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }
