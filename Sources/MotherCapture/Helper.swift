@@ -12,6 +12,22 @@ enum Helper {
     static let settings = "/Library/LaunchDaemons/\(label).plist"
     static let socket = "/var/run/\(label).sock"
 
+    /// The version that someone said no to, or removed. Nil when nobody has.
+    static var declined: Int? {
+        get { UserDefaults.standard.object(forKey: "DeclinedHelper") as? Int }
+        set { UserDefaults.standard.set(newValue, forKey: "DeclinedHelper") }
+    }
+
+    /// Whether to ask without being told to. A no counts until the helper is installed by hand, and a no to a newer one
+    /// until there is a newer one still.
+    static func shouldAsk(_ state: PacketEngine.State, declined: Int?) -> Bool {
+        switch state {
+        case .off: declined == nil
+        case .outdated: declined != version
+        default: false
+        }
+    }
+
     static var isInstalled: Bool { FileManager.default.fileExists(atPath: settings) }
 
     /// The copy to install, beside Mother in the app.

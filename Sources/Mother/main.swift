@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate()
         }
         self.window = window
+        (window.contentView as? ConsoleView)?.model.offerHelper()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

@@ -235,6 +235,9 @@ final class Monitor {
         sinceInterfaces = 0
     }
 
+    /// Called once the window is there, so that it is clear who is asking.
+    func offerHelper() { capture?.offerHelper() }
+
     /// Starts as if the packet engine was running, for trying things out.
     func rehearse(_ news: [PacketNews]) {
         live.seesPackets = true

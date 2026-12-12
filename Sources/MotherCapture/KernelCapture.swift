@@ -36,6 +36,8 @@ public struct KernelCapture {
 
     public var packets: PacketEngine.State { engine.state }
     public var hasHelper: Bool { engine.isInstalled }
+    /// For when Mother starts: asks for the password at once if it is needed and has not been refused.
+    public func offerHelper() { engine.offer() }
     /// macOS asks for an administrator's password if the helper has to be installed.
     public func readPackets() { engine.start() }
     public func installHelper() { engine.install() }

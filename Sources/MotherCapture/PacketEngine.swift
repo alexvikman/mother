@@ -17,6 +17,8 @@ public final class PacketEngine: Sendable {
         var connection: FileHandle?
         /// Tells a connection from the one before it.
         var run = 0
+        /// Whether to ask for the password without being told to. Once at most each time Mother runs.
+        var asksFirst = false
     }
     private let inner = OSAllocatedUnfairLock(uncheckedState: Inner())
 
@@ -49,6 +51,14 @@ public final class PacketEngine: Sendable {
         }
     }
 
+    /// Asks for the password at once if the helper is missing or too old, unless the answer has been no before.
+    public func offer() {
+        inner.withLock { $0.asksFirst = true }
+        guard Helper.source != nil, Helper.shouldAsk(state, declined: Helper.declined) else { return }
+        inner.withLock { $0.asksFirst = false }
+        install()
+    }
+
     /// Connects to the helper, and installs it first if it is missing or of another version.
     public func start() {
         switch state {
@@ -67,12 +77,17 @@ public final class PacketEngine: Sendable {
         }
         hangUp(.asking)
         Helper.runAsRoot(Helper.install, [source.path, description],
-                         prompt: "Mother wants to install a helper that reads the names of the servers your apps connect to.") { [weak self] outcome in
+                         prompt: "Mother wants to install a helper that reads the names of the servers your apps connect to. Without it, Mother shows addresses instead.") { [weak self] outcome in
             switch outcome {
-            case .done: self?.connect(isFirst: true)
+            case .done:
+                Helper.declined = nil
+                self?.connect(isFirst: true)
             case .failed(let reason): self?.hangUp(.failed("The helper could not be installed: \(reason.prefix(160))"))
             // Saying no is not an error.
-            case .declined: if case .reading = before { self?.connect() } else { self?.hangUp(before) }
+            case .declined:
+                if case .reading = before { self?.connect(); return }
+                Helper.declined = Helper.version
+                self?.hangUp(before)
             }
         }
     }
@@ -82,7 +97,9 @@ public final class PacketEngine: Sendable {
         guard state != .asking else { return }
         Helper.runAsRoot(Helper.remove, prompt: "Mother wants to remove its helper.") { [weak self] outcome in
             switch outcome {
-            case .done: self?.hangUp(.off)
+            case .done:
+                Helper.declined = Helper.version
+                self?.hangUp(.off)
             case .failed(let reason): self?.hangUp(.failed("The helper could not be removed: \(reason.prefix(160))"))
             case .declined: break
             }
@@ -149,6 +166,8 @@ public final class PacketEngine: Sendable {
             }
             return nil
         }
-        if let end { hangUp(end) }
+        guard let end else { return }
+        hangUp(end)
+        if end == .outdated, inner.withLock({ $0.asksFirst }) { offer() }
     }
 }

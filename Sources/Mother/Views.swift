@@ -211,8 +211,7 @@ extension Monitor {
         let table = Rect(x: area.x, y: area.y + 26, w: area.w - side - 40, h: area.h - 26)
         let x = toggle("History", showsHistory, right: table.right, area.y, .toggleHistory)
         let left = toggle("Group by app", isGrouped, right: x - 6, area.y, .toggleGroups)
-        // Leads to where it is explained, rather than straight to the password.
-        if !isSimulated, !seesPackets { _ = toggle("Show names…", false, right: left - 6, area.y, .tab(.dns)) }
+        if !isSimulated, !seesPackets { _ = toggle("Show names…", false, right: left - 6, area.y, .readPackets) }
         drawTable(isGrouped ? grouped(list) : list.map { .connection($0, nested: false) }, table)
         canvas.fill(Rect(x: area.right - side - 20, y: area.y, w: 1, h: area.h), Palette.line)
         drawSystem(Rect(x: area.right - side, y: area.y, w: side, h: area.h))

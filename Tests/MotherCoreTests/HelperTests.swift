@@ -9,6 +9,17 @@ import Testing
         #expect(try String(contentsOf: main, encoding: .utf8).contains("pub const VERSION: u32 = \(Helper.version);"))
     }
 
+    @Test func takesNoForAnAnswer() {
+        let now = Helper.version
+        #expect(Helper.shouldAsk(.off, declined: nil))
+        #expect(!Helper.shouldAsk(.off, declined: now))
+        #expect(!Helper.shouldAsk(.off, declined: now - 1), "A newer helper is no reason to ask someone who never wanted one")
+        #expect(Helper.shouldAsk(.outdated, declined: nil))
+        #expect(Helper.shouldAsk(.outdated, declined: now - 1))
+        #expect(!Helper.shouldAsk(.outdated, declined: now))
+        for state in [PacketEngine.State.asking, .starting, .reading(["en0"]), .failed("x")] { #expect(!Helper.shouldAsk(state, declined: nil)) }
+    }
+
     @Test func onlyTheOwnerGetsIn() throws {
         let text = try Helper.description(owner: 501)
         let all = try #require(try PropertyListSerialization.propertyList(from: Data(text.utf8), format: nil) as? [String: Any])

@@ -29,7 +29,7 @@ What follows from that:
 
 ### Names, DNS and encryption
 
-The kernel does not know names, so they are read from the packets themselves, which takes administrator rights. Click **Show names…** and give an administrator's password once. That installs a helper, and from then on names are there from the start. Connections that were open before Mother started stay without names.
+The kernel does not know names, so they are read from the packets themselves, which takes administrator rights. The first time Mother starts, macOS asks for an administrator's password to install a helper. From then on names are there from the start. If you say no, Mother shows addresses instead and does not ask again. **Show names…** brings the question back. Connections that were open before Mother started stay without names.
 
 The helper is `mother-engine`, written in Rust:
 
@@ -37,7 +37,7 @@ The helper is `mother-engine`, written in Rust:
 - It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
 - Only the user who installed it can connect. Mother gets names and facts about connections, never the packets.
 
-**Remove helper…** in the DNS view takes it away, which also needs the password. So does a Mother that needs a newer helper. By hand:
+**Remove helper…** in the DNS view takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts. To remove the helper by hand:
 
 ```bash
 sudo launchctl bootout system/local.mother.engine
