@@ -76,6 +76,8 @@ A list of where someone has been should not lie around for anyone to read:
 
 Nothing is saved while Mother is not running. Turn on **Open Mother at login** and **Keep watching when the window is closed** to miss as little as possible.
 
+The icon in the menu bar shows how much goes in and out and which apps are busiest, and brings the window back. Turn it off in Settings.
+
 This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, has administrator rights, or can control your screen and keyboard.
 
 ## Ask Claude about the traffic
@@ -183,7 +185,7 @@ The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--s
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
 - `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, inspects programs and answers MCP questions.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
-- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `ConsoleView` is the window's view.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 

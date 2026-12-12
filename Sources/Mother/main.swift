@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var archive: Archive?
     private var model: Monitor?
     private var settings: SettingsWindow?
+    private var menuBar: MenuBar?
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
@@ -68,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.model = model
             model.keep(in: archive)
             model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
+            updateMenuBar()
             desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
         }
     }
@@ -98,7 +100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Settings and About
 
     @objc func showSettings(_ sender: Any?) {
-        if settings == nil { settings = SettingsWindow(SettingsModel(model, archive)) }
+        if settings == nil {
+            let contents = SettingsModel(model, archive)
+            contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
+            settings = SettingsWindow(contents)
+        }
         settings?.show()
     }
 
@@ -107,7 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate()
     }
 
-    @objc func showMother(_ sender: Any?) { window?.makeKeyAndOrderFront(nil) }
+    @objc func showMother(_ sender: Any?) {
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func updateMenuBar() {
+        if !Preferences.showsInMenuBar { menuBar?.remove(); menuBar = nil }
+        else if menuBar == nil, let model { menuBar = MenuBar(model) { [weak self] in self?.showMother(nil) } }
+    }
 
     /// A click in the Dock brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

@@ -10,6 +10,10 @@ enum Preferences {
         get { UserDefaults.standard.bool(forKey: "StaysOpen") }
         set { UserDefaults.standard.set(newValue, forKey: "StaysOpen") }
     }
+    static var showsInMenuBar: Bool {
+        get { UserDefaults.standard.object(forKey: "ShowsInMenuBar") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "ShowsInMenuBar") }
+    }
     /// How long history is kept. 0 saves nothing.
     static var days: Int {
         get { (UserDefaults.standard.object(forKey: "HistoryDays") as? Int).map { min(max($0, 0), Archive.mostDays) } ?? Archive.mostDays }
@@ -25,6 +29,8 @@ final class SettingsModel: ObservableObject {
     private let monitor: Monitor?, archive: Archive?
     @Published var opensAtLogin = false
     @Published var staysOpen = false
+    @Published var showsInMenuBar = true
+    var onMenuBar: (() -> Void)?
     @Published var days = 30
     @Published var helper = ""
     @Published var helperIsReading = false
@@ -60,6 +66,7 @@ final class SettingsModel: ObservableObject {
         func set<T: Equatable>(_ path: ReferenceWritableKeyPath<SettingsModel, T>, _ value: T) { if self[keyPath: path] != value { self[keyPath: path] = value } }
         set(\.opensAtLogin, SMAppService.mainApp.status == .enabled)
         set(\.staysOpen, Preferences.staysOpen)
+        set(\.showsInMenuBar, Preferences.showsInMenuBar)
         set(\.days, Preferences.days)
         if let monitor {
             let state = monitor.packets
@@ -94,6 +101,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
+    func showInMenuBar(_ on: Bool) { Preferences.showsInMenuBar = on; refresh(); onMenuBar?() }
 
     /// Asks first when something would be lost.
     func keep(_ new: Int, in window: NSWindow?) {
@@ -166,6 +174,7 @@ struct SettingsView: View {
                     Text("Keep watching when the window is closed")
                     Text("Otherwise Mother quits. Nothing is saved while it is not running.")
                 }
+                if model.isReal { Toggle("Show Mother in the menu bar", isOn: Binding { model.showsInMenuBar } set: { model.showInMenuBar($0) }) }
                 if let problem = model.problem { Text(problem).foregroundStyle(.orange) }
             }
             if model.isReal {
@@ -246,7 +255,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     init(_ model: SettingsModel) {
         self.model = model
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: model.isReal ? 730 : 170), styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: model.isReal ? 767 : 170), styleMask: [.titled, .closable], backing: .buffered, defer: true)
         super.init()
         window.title = "Settings"
         window.appearance = NSAppearance(named: .darkAqua)
@@ -262,6 +271,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.hasCopied = false
         model.problem = nil
         model.refresh()
+        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.model.refresh() } }

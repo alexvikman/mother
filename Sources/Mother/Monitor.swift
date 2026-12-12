@@ -340,6 +340,14 @@ final class Monitor {
 
     // MARK: - Navigation
 
+    // For the menu bar. What goes on now, also when the picture is paused.
+    var totalRates: (down: Double, up: Double) { (live.totalIn, live.totalOut) }
+    func rate(of app: String) -> Double { live.processes[app]?.rate.sum ?? 0 }
+    func busiest(_ count: Int) -> [String] {
+        live.processes.values.filter { $0.rate.sum >= 1 }.sorted { ($1.rate.sum, $0.name) < ($0.rate.sum, $1.name) }.prefix(count).map(\.name)
+    }
+    func show(app: String) { open(.process(app)) }
+
     func show(_ next: Tab) {
         guard next != tab else { return }
         tab = next
