@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var archive: Archive?
     private var model: Monitor?
     private var settings: SettingsWindow?
+    private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
 
@@ -114,10 +115,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    func windowWillClose(_ notification: Notification) {
-        // Settings left open should not keep Mother running when the user has not asked for it.
-        if !Preferences.staysOpen || model == nil { NSApp.terminate(nil) }
+    /// Hides the window instead when Mother goes on without it. A Metal view whose window has been closed never draws again.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard Preferences.staysOpen, model != nil else { return true }
+        // Hiding it in full screen would leave an empty space behind.
+        if sender.styleMask.contains(.fullScreen) { hidesAfterFullScreen = true; sender.toggleFullScreen(nil) } else { sender.orderOut(nil) }
+        return false
     }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if hidesAfterFullScreen { hidesAfterFullScreen = false; window?.orderOut(nil) }
+    }
+
+    /// Settings left open should not keep Mother running.
+    func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
