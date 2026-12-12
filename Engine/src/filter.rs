@@ -34,9 +34,12 @@ enum To {
     Label(&'static str),
 }
 
+/// Code, number and where to go when it fits and when it does not.
+type Step = (u16, u32, Option<(To, To)>);
+
 #[derive(Default)]
 struct Assembler {
-    code: Vec<(u16, u32, Option<(To, To)>)>,
+    code: Vec<Step>,
     labels: Vec<(&'static str, usize)>,
 }
 
@@ -58,7 +61,7 @@ impl Assembler {
                 u8::try_from(target - from - 1).expect("jump too long")
             }
         };
-        let build = |(i, &(code, k, jump)): (usize, &(u16, u32, Option<(To, To)>))| {
+        let build = |(i, &(code, k, jump)): (usize, &Step)| {
             let (jt, jf) = jump.map_or((0, 0), |(yes, no)| (offset(i, yes), offset(i, no)));
             bpf_insn { code, jt, jf, k }
         };
@@ -173,9 +176,10 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     }
 
     a.label("udp?");
-    a.jump(JEQ, 17, Next, L("drop"));
+    a.jump(JEQ, 17, Next, L("icmp?"));
     a.op(LD_H_IND, link);
     a.jump(JEQ, 53, L("keep"), Next);
+    a.jump(JEQ, 5353, L("keep"), Next); // Devices on the local network that say what they are called
     a.op(LD_H_IND, link + 2);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 443, Next, L("tunnel?"));
@@ -193,6 +197,15 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.label("small?");
     a.op(LD_H_IND, link + 4);
     a.jump(JGT, 168, L("sample"), L("little"));
+    a.label("icmp?");
+    a.jump(JEQ, 1, L("error?"), Next);
+    a.jump(JEQ, 58, L("error?"), L("drop"));
+    a.label("error?");
+    a.op(LD_B_IND, link);
+    for kind in [1, 3, 11] {
+        a.jump(JEQ, kind, L("little"), Next); // Could not be delivered, in either version of IP
+    }
+    a.op(RET, 0);
     // The kernel does not know who an app talks to through an open UDP port, such as a VPN. One packet in 64 tells.
     // What picks them is the content, where most protocols are encrypted and so as good as random.
     a.label("sample");
@@ -275,6 +288,11 @@ mod tests {
             let sampled = (0..=255u8).filter(|i| keeps(&udp(v6, 50000, 5000, &[[0; 17].as_slice(), &[*i, 0]].concat()))).count();
             assert_eq!(sampled, 4);
         }
+        for (v6, protocol, kept, other) in [(false, 1, [3, 11], [0, 8]), (true, 58, [1, 3], [135, 128])] {
+            assert!(kept.iter().all(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
+            assert!(!other.iter().any(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
+        }
+        assert!(keeps(&udp(false, 5353, 5353, b"hello")) && !keeps(&udp(false, 50000, 5353, b"hello")));
         let arp = |kind: [u8; 2]| [&[9; 12][..], &kind, &[0, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();
         assert!(runs(14, &arp([8, 6])) && !runs(14, &arp([8, 7])) && !runs(4, &arp([8, 6])));
         assert!(!keeps(&[0; 60]));

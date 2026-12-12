@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release --manifest-path Engine/Cargo.toml
+cargo build --release --locked --manifest-path Engine/Cargo.toml
 swift build -c release --product Mother
 BIN="$(swift build -c release --show-bin-path)/Mother"
 APP="build/Mother.app"
@@ -12,7 +12,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Mother"
 cp Engine/target/release/mother-engine "$APP/Contents/MacOS/mother-engine"
-codesign --force --sign - "$APP/Contents/MacOS/mother-engine"
+codesign --force --sign - --options runtime --identifier local.mother.engine "$APP/Contents/MacOS/mother-engine"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 for NAME in server-country origin-asn; do
   if [ -f "Data/$NAME.mmdb" ]; then
@@ -21,6 +21,7 @@ for NAME in server-country origin-asn; do
     echo "Without $NAME.mmdb, not all is known about addresses. Fetch it with scripts/update-addresses.sh."
   fi
 done
+VERSION="$(cat VERSION)"
 # Tells builds of the same version apart.
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -31,7 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Mother</string>
   <key>CFBundleIdentifier</key><string>local.mother.prototype</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$BUILD</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -43,4 +44,4 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 # The hardened runtime keeps other programs from putting their code into Mother, and so from getting at the key to the history.
 codesign --force --sign - --options runtime "$APP"
-echo "Done: $APP"
+echo "Done: $APP, version $VERSION"

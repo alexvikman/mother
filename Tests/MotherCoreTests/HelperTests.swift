@@ -41,6 +41,29 @@ import Testing
         }
     }
 
+    /// The program can be changed while the password is typed.
+    @Test func onlyInstallsWhatWasAskedFor() throws {
+        let copy = FileManager.default.temporaryDirectory.appending(path: "a copy \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        func check(_ checksum: String) throws -> Int32 {
+            let shell = Process()
+            shell.executableURL = URL(filePath: "/bin/sh")
+            shell.arguments = ["-c", "set -e\n" + Helper.check("$1", is: "$2"), "mother", copy.path, checksum]
+            shell.standardError = FileHandle.nullDevice
+            try shell.run()
+            shell.waitUntilExit()
+            return shell.terminationStatus
+        }
+        try Data("the helper".utf8).write(to: copy)
+        let checksum = try #require(Helper.checksum(of: copy))
+        #expect(checksum.count == 64)
+        #expect(try check(checksum) == 0 && FileManager.default.fileExists(atPath: copy.path))
+        try Data("something else".utf8).write(to: copy)
+        #expect(try check(checksum) == 1 && !FileManager.default.fileExists(atPath: copy.path))
+        #expect(try check(checksum) == 1, "Nothing is not the helper either")
+        #expect(Helper.install.contains("\(Helper.program).new\" | ") || Helper.install.contains("< \"\(Helper.program).new\""))
+    }
+
     @Test func missingSocketIsNoConnection() {
         #expect(LocalSocket.connect("/nowhere/at/all") == nil)
         #expect(LocalSocket.connect(String(repeating: "x", count: 500)) == nil)

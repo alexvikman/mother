@@ -29,9 +29,10 @@ public final class Recorder {
     ///
     /// `-Z` makes tcpdump become the user before it opens the file, so that nothing is ever written as root.
     /// On macOS 27, tcpdump takes the signal to end but goes on recording, so it is forced to after a second. The file is
-    /// whole all the same, as `-U` writes every packet when it comes.
+    /// whole all the same, as `-U` writes every packet when it comes. What is in it is for nobody else on this Mac to read.
     nonisolated static func script(_ program: String = "/usr/sbin/tcpdump") -> String {
         """
+        umask 077
         "\(program)" -n -U -s 0 -i pktap,all -Z "$2" -w "$1" &
         dump=$!
         i=0

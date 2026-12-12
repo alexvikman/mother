@@ -6,6 +6,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let monitor: Monitor
     private let show: () -> Void
+    /// A newer version that waits to be installed.
+    var update: String? {
+        didSet { if update != oldValue { item.length = update == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength; item.button?.image = update == nil ? Self.icon : Self.iconWithDot } }
+    }
     private let traffic = NSMenuItem(title: "", action: #selector(AppDelegate.showMother), keyEquivalent: "")
     private var apps: [NSMenuItem] = []
     private var timer: Timer?
@@ -27,18 +31,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     /// The M of the app's icon. As a template, macOS draws it light on a dark menu bar and dark on a light one.
-    static let icon: NSImage = {
-        let image = NSImage(size: NSSize(width: 18, height: 16), flipped: false) { _ in
+    static let icon = draw(hasDot: false)
+    static let iconWithDot = draw(hasDot: true)
+
+    private static func draw(hasDot: Bool) -> NSImage {
+        let image = NSImage(size: NSSize(width: hasDot ? 26 : 18, height: 16), flipped: false) { _ in
             NSColor.black.setFill()
             for (i, bar) in [(1.0, 14.0), (8, 6), (4, 6), (8, 6), (1, 14)].enumerated() {
                 NSBezierPath(roundedRect: NSRect(x: Double(i) * 4, y: bar.0, width: 2, height: bar.1), xRadius: 1, yRadius: 1).fill()
             }
+            if hasDot { NSBezierPath(ovalIn: NSRect(x: 21, y: 10, width: 5, height: 5)).fill() }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "Mother"
+        image.accessibilityDescription = hasDot ? "Mother, update available" : "Mother"
         return image
-    }()
+    }
 
     // MARK: - The menu
 
@@ -52,6 +60,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
             app.target = self
             app.representedObject = name
             return app
+        }
+        if let update {
+            menu.addItem(NSMenuItem(title: "Update to Mother \(update)…", action: #selector(AppDelegate.lookForUpdates), keyEquivalent: ""))
+            menu.addItem(.separator())
         }
         menu.addItem(traffic)
         if !apps.isEmpty { menu.addItem(.separator()) }

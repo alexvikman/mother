@@ -19,6 +19,24 @@ enum Preferences {
         get { (UserDefaults.standard.object(forKey: "HistoryDays") as? Int).map { min(max($0, 0), Archive.mostDays) } ?? Archive.mostDays }
         set { UserDefaults.standard.set(newValue, forKey: "HistoryDays") }
     }
+    /// Asks GitHub for new versions without being told to.
+    static var looksForUpdates: Bool {
+        get { UserDefaults.standard.object(forKey: "LooksForUpdates") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "LooksForUpdates") }
+    }
+    static var lastLook: Date? {
+        get { UserDefaults.standard.object(forKey: "LastLookForUpdates") as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: "LastLookForUpdates") }
+    }
+    static var skippedVersion: String? {
+        get { UserDefaults.standard.string(forKey: "SkippedVersion") }
+        set { UserDefaults.standard.set(newValue, forKey: "SkippedVersion") }
+    }
+    /// Kept while Mother starts again, to tell that it went well.
+    static var installingVersion: String? {
+        get { UserDefaults.standard.string(forKey: "InstallingVersion") }
+        set { UserDefaults.standard.set(newValue, forKey: "InstallingVersion") }
+    }
 }
 
 /// What the settings show and change. Read again every second while they are open, as much of it changes by itself.
@@ -26,7 +44,7 @@ enum Preferences {
 final class SettingsModel: ObservableObject {
     struct Program: Identifiable { let asker: Asker?, name: String, origin: String, mayRead: Bool; var id: String { name + origin } }
 
-    private let monitor: Monitor?, archive: Archive?
+    private let monitor: Monitor?, archive: Archive?, updater: Updater?
     @Published var opensAtLogin = false
     @Published var staysOpen = false
     @Published var showsInMenuBar = true
@@ -41,20 +59,27 @@ final class SettingsModel: ObservableObject {
     @Published var programs: [Program] = []
     @Published var problem: String?
     @Published var hasCopied = false
+    @Published var version = ""
+    @Published var updates = ""
+    @Published var looksForUpdates = true
+    @Published var hasUpdate = false
+    @Published var canLook = false
     /// Simulated traffic has no helper and no history.
     var isReal: Bool { monitor != nil || isSample }
     private var isSample = false
 
-    init(_ monitor: Monitor?, _ archive: Archive?) {
+    init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?) {
+        self.updater = updater
         self.monitor = monitor
         self.archive = archive
         refresh()
     }
 
     static var sample: SettingsModel {
-        let m = SettingsModel(nil, nil)
+        let m = SettingsModel(nil, nil, nil)
         m.isSample = true
         m.helper = "On. Names, DNS and encryption are shown."; m.helperIsReading = true; m.hasHelper = true
+        m.version = "0.1.0"; m.updates = "Mother 0.2.0 is available."; m.hasUpdate = true; m.canLook = true
         m.saved = "Since 12 Nov 2026, 214 MB"
         m.programs = [Program(asker: nil, name: "claude", origin: "com.example.assistant, ABCDE12345", mayRead: true), Program(asker: nil, name: "Helper", origin: "com.example.helper, FGHIJ67890", mayRead: false)]
         return m
@@ -83,6 +108,13 @@ final class SettingsModel: ObservableObject {
             }
             set(\.helper, words)
         }
+        if let updater {
+            set(\.version, Updates.current ?? "")
+            set(\.updates, updater.status)
+            set(\.looksForUpdates, Preferences.looksForUpdates)
+            if case .found = updater.state { set(\.hasUpdate, true) } else { set(\.hasUpdate, false) }
+            switch updater.state { case .looking, .installing: set(\.canLook, false); default: set(\.canLook, Updater.canLook) }
+        }
         if let archive {
             set(\.trouble, archive.trouble)
             let summary = archive.summary(), size = Int64(summary.bytes).formatted(.byteCount(style: .file))
@@ -101,6 +133,9 @@ final class SettingsModel: ObservableObject {
     }
 
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
+    func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
+    func look() { updater?.look { [weak self] in self?.refresh() }; refresh() }
+    func update() { updater?.offer() }
     func showInMenuBar(_ on: Bool) { Preferences.showsInMenuBar = on; refresh(); onMenuBar?() }
 
     /// Asks first when something would be lost.
@@ -178,6 +213,19 @@ struct SettingsView: View {
                 if let problem = model.problem { Text(problem).foregroundStyle(.orange) }
             }
             if model.isReal {
+                Section("Updates") {
+                    LabeledContent {
+                        if model.hasUpdate { Button("Update…") { model.update() }.disabled(!model.canLook) }
+                        else { Button("Check Now") { model.look() }.disabled(!model.canLook) }
+                    } label: {
+                        Text("Mother \(model.version)")
+                        Text(model.updates)
+                    }
+                    Toggle(isOn: Binding { model.looksForUpdates } set: { model.lookForUpdates($0) }) {
+                        Text("Check for updates")
+                        Text("Asks GitHub at start and once a day. Nothing is installed by itself.")
+                    }
+                }
                 Section("Names") {
                     LabeledContent {
                         if model.hasHelper {
@@ -255,7 +303,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     init(_ model: SettingsModel) {
         self.model = model
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: model.isReal ? 767 : 170), styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: model.isReal ? min(911, (NSScreen.main?.visibleFrame.height ?? 1000) - 40) : 170), styleMask: [.titled, .closable], backing: .buffered, defer: true)
         super.init()
         window.title = "Settings"
         window.appearance = NSAppearance(named: .darkAqua)

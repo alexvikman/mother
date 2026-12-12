@@ -120,7 +120,12 @@ public struct Flow: Sendable, Identifiable, Equatable {
     /// Nil when it is not known, or when there is none.
     public var encryption: String? { security?.description ?? shell?.description }
     /// What is no longer safe about the encryption.
-    public var weakness: String? { security.flatMap { $0.isWeak ? $0.description : nil } ?? shell.flatMap { $0.weak.isEmpty ? nil : $0.weak.joined(separator: ", ") } }
+    public var weakness: String? { security.flatMap { $0.isWeak ? $0.description : nil } ?? shell?.weakness }
+    /// The encryption, and what is wrong with it when that cannot be seen from its name.
+    public var encryptionNote: String? {
+        guard let encryption, let weakness, weakness != encryption else { return encryption }
+        return "\(encryption) (\(weakness))"
+    }
     public var isCleartext: Bool { proto.isCleartext && encryption == nil }
 
     public var destination: String { host ?? address }
@@ -212,6 +217,22 @@ public enum Notice: Sendable, Equatable {
     case webError(Int)
     /// An attempt to open a tunnel, and whether the other side answered.
     case tunnel(isAnswered: Bool)
+    /// Something along the way said that what was sent could not be delivered.
+    case undelivered(Undelivered)
+}
+
+public enum Undelivered: String, Sendable {
+    case network, host, port, refused, lost
+
+    public var description: String {
+        switch self {
+        case .network: "No way to its network"
+        case .host: "Cannot be reached"
+        case .port: "Nobody listens on the port"
+        case .refused: "Refused by a firewall"
+        case .lost: "Lost on the way"
+        }
+    }
 }
 
 /// Two devices on the local network that use the same address at the same time.

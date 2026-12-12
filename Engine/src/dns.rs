@@ -75,6 +75,40 @@ pub fn parse(b: &[u8]) -> Option<Message> {
     Some(Message { id: be16(b, 0)?, is_answer: flags & 0x8000 != 0, code: (flags & 15) as u8, kind, name: question, addresses })
 }
 
+/// What devices on the local network say that they are called, and the addresses that go with it.
+pub fn announced(b: &[u8]) -> Vec<(String, IpAddr)> {
+    let mut found = vec![];
+    let mut read = || -> Option<()> {
+        if be16(b, 2)? & 0x8000 == 0 {
+            return None;
+        }
+        let mut at = 12;
+        for _ in 0..be16(b, 4)?.min(64) {
+            name(b, &mut at)?;
+            at += 4;
+        }
+        let count = u32::from(be16(b, 6)?) + u32::from(be16(b, 8)?) + u32::from(be16(b, 10)?);
+        for _ in 0..count.min(64) {
+            let name = name(b, &mut at)?;
+            let (kind, length) = (be16(b, at)?, usize::from(be16(b, at + 8)?));
+            let body = b.get(at + 10..at + 10 + length)?;
+            let address: Option<IpAddr> = match kind {
+                1 => <[u8; 4]>::try_from(body).ok().map(|a| Ipv4Addr::from(a).into()),
+                28 => <[u8; 16]>::try_from(body).ok().map(|a| Ipv6Addr::from(a).into()),
+                _ => None,
+            };
+            if let (Some(address), Some(name)) = (address, clean(&name).filter(|n| n.ends_with(".local"))) {
+                found.push((name, address));
+            }
+            at += 10 + length;
+        }
+        Some(())
+    };
+    // What came before something odd is still good.
+    let _ = read();
+    found
+}
+
 /// What the kind of question is called.
 pub fn kind_name(kind: u16) -> String {
     match kind {
@@ -106,6 +140,27 @@ mod tests {
         for end in 0..b.len() {
             parse(&b[..end]);
         }
+    }
+
+    #[test]
+    fn hears_what_devices_are_called() {
+        let mut b = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 2];
+        let mut add = |name: &[u8], kind: u8, body: &[u8]| {
+            b.extend(name);
+            b.extend([0, kind, 0x80, 1, 0, 0, 0, 120, 0, body.len() as u8]);
+            b.extend(body);
+        };
+        add(b"\x07My-Mac2\x05local\0", 1, &[10, 0, 0, 7]);
+        add(&[0xc0, 12], 16, b"whatever");
+        add(&[0xc0, 12], 28, &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+        add(b"\x04bank\x02se\0", 1, &[10, 0, 0, 7]);
+        let name = "my-mac2.local".to_owned();
+        assert_eq!(announced(&b), [(name.clone(), "10.0.0.7".parse().unwrap()), (name, "fe80::7".parse().unwrap())]);
+        for end in 0..b.len() {
+            announced(&b[..end]);
+        }
+        b[2] = 0; // A question
+        assert!(announced(&b).is_empty());
     }
 
     #[test]

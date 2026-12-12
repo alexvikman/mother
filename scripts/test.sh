@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo test --quiet --manifest-path Engine/Cargo.toml
+cargo test --quiet --locked --manifest-path Engine/Cargo.toml
 
 PLUGINS="$(xcode-select -p)/usr/lib/swift/host/plugins/testing"
 if [ -d "$PLUGINS" ]; then

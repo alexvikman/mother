@@ -27,7 +27,10 @@ enum Headless {
         func play(_ duration: Double) {
             guard model.isSimulated else {
                 for _ in 0..<Int((duration / model.step).rounded(.up)) {
-                    Thread.sleep(forTimeInterval: model.step)
+                    // What is looked up in the background comes back through the run loop.
+                    let next = Date(timeIntervalSinceNow: model.step)
+                    RunLoop.main.run(until: next)
+                    Thread.sleep(until: next)
                     model.simulate(model.step)
                     model.rebuild()
                 }

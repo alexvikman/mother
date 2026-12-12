@@ -496,7 +496,7 @@ extension Monitor {
             ("Address", f.remoteAddress, Palette.primary),
             ("Local address", f.localAddress, Palette.primary),
             ("Protocol", f.protocolName, f.isCleartext ? Palette.amber : Palette.primary),
-            ("Encryption", f.encryption ?? "Not known", f.weakness != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
+            ("Encryption", f.encryptionNote ?? "Not known", f.weakness != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
             ("Interface", interfaces.title(of: c.stats.interface) ?? "Not known", Palette.primary),
             ("Owner", f.owner.isEmpty ? f.isNearby ? "On the local network" : "Not known" : f.owner, f.owner.isEmpty ? Palette.secondary : Palette.primary),
             ("Country", place, f.country.isEmpty ? Palette.secondary : Palette.primary),
@@ -507,6 +507,7 @@ extension Monitor {
         if !knowsCountries { facts.removeAll { $0.0 == "Country" } }
         if !knowsOwners { facts.removeAll { $0.0 == "Owner" } }
         if isSimulated { facts.removeAll { $0.0 == "Encryption" || $0.0 == "Interface" } }
+        if !isSimulated { facts.insert(contentsOf: programRows(f), at: 1) }
         for (i, fact) in facts.enumerated() {
             copyable(fact.1, Rect(x: area.x - 6, y: y + Float(i) * 20 - 2, w: half + 6, h: 20))
             canvas.text(fact.0, area.x, y + Float(i) * 20, Palette.secondary)
@@ -521,7 +522,7 @@ extension Monitor {
             ("Latency", Format.milliseconds(c.stats.roundTrip), Palette.primary),
             ("Resent / out of order", "\(Format.bytes(c.stats.resentBytes)) / \(Format.bytes(c.stats.outOfOrderBytes))", c.stats.isLossy ? Palette.amber : Palette.primary),
         ]
-        if !isSimulated, f.transport == .tcp { numbers.append(("Window", c.stats.window > 0 ? Format.bytes(c.stats.window) : "Not known", Palette.primary)) }
+        if !isSimulated, f.transport == .tcp { numbers.append(("Receiver has room for", c.isStalled(at: tracker.clock) ? "Nothing, it is full" : c.stats.window > 0 ? Format.bytes(c.stats.window) : "Not known", c.isStalled(at: tracker.clock) ? Palette.amber : Palette.primary)) }
         for (i, number) in numbers.enumerated() {
             let rowY = y + 76 + Float(i) * 20
             copyable(number.1, Rect(x: right.x - 6, y: rowY - 2, w: half + 12, h: 20))
@@ -540,6 +541,20 @@ extension Monitor {
         heading("All from \(f.app)", area.x, y, note: "\(siblings.count)")
         _ = toggle("History", showsHistory, right: area.right - 10, y, .toggleHistory)
         drawTable(siblings.map { .connection($0, nested: false) }, Rect(x: area.x, y: y + 26, w: area.w - 10, h: area.bottom - y - 26))
+    }
+
+    /// Where the program is, who vouches for it and what started it.
+    private func programRows(_ f: Flow) -> [(String, String, SIMD3<Float>)] {
+        guard !f.path.isEmpty else { return [("Program", "Ended before it could be looked up", Palette.secondary)] }
+        let home = NSHomeDirectory() + "/"
+        let place = ("Program", f.path.hasPrefix(home) ? "~/" + f.path.dropFirst(home.count) : f.path, Palette.primary)
+        guard let facts = facts(of: f) else { return [place, ("Signed by", "…", Palette.secondary), ("Started by", "…", Palette.secondary)] }
+        return [
+            place,
+            ("Signed by", facts.signature.description, facts.signature == .broken ? Palette.red : facts.signature.isTrusted ? Palette.primary : Palette.secondary),
+            ("Started by", !facts.isRunning ? "Not known, as it has ended" : facts.ancestors.isEmpty ? "Not known" : facts.ancestors.joined(separator: " < "),
+             facts.ancestors.isEmpty ? Palette.secondary : Palette.primary),
+        ]
     }
 
     // MARK: - 3 Activity

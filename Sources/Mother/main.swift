@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var model: Monitor?
     private var settings: SettingsWindow?
     private var menuBar: MenuBar?
+    private var updater: Updater?
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
@@ -74,6 +75,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
             // Left by a Mother that did not end as it should, unless there is another one open.
             if desk != nil { model.recorder.discard() }
+            let updater = Updater { [weak self] in
+                self?.showMother(nil)
+                return self?.window
+            } isBusy: { [weak model] in model?.recorder.isActive == true ? "Stop the recording first." : nil }
+            updater.onChange = { [weak self] in self?.menuBar?.update = self?.updater?.waiting }
+            self.updater = updater
+            if let version = Updater.justInstalled() { model.say("Mother has been updated to \(version).") }
+            updater.start()
         }
     }
 
@@ -182,9 +191,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             item.title = isActive ? "Stop Recording" : "Record Packets for Wireshark…"
             // Made-up traffic has no packets. One that has ended has to be saved first.
             return model != nil && (isActive || isFree) && model?.recorder.state != .asking && model?.recorder.state != .stopping
+        case #selector(lookForUpdates):
+            item.title = updater?.waiting.map { "Update to Mother \($0)…" } ?? "Check for Updates…"
+            switch updater?.state { case nil, .looking, .installing: return false; default: return Updater.canLook && isFree }
         default: return true
         }
     }
+
+    @objc func lookForUpdates(_ sender: Any?) { updater?.lookByHand() }
 
     // MARK: - Who may read the history
 
@@ -211,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func showSettings(_ sender: Any?) {
         if settings == nil {
-            let contents = SettingsModel(model, archive)
+            let contents = SettingsModel(model, archive, updater)
             contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
             settings = SettingsWindow(contents)
         }
@@ -231,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func updateMenuBar() {
         if !Preferences.showsInMenuBar { menuBar?.remove(); menuBar = nil }
         else if menuBar == nil, let model { menuBar = MenuBar(model) { [weak self] in self?.showMother(nil) } }
+        menuBar?.update = updater?.waiting
     }
 
     /// A click in the Dock brings the window back.
@@ -272,6 +287,7 @@ func makeMenu() -> NSMenu {
     hideOthers.keyEquivalentModifierMask = [.command, .option]
     main.addItem(menu("Mother", [
         NSMenuItem(title: "About Mother", action: #selector(AppDelegate.showAbout), keyEquivalent: ""),
+        NSMenuItem(title: "Check for Updates…", action: #selector(AppDelegate.lookForUpdates), keyEquivalent: ""),
         .separator(),
         NSMenuItem(title: "Settings…", action: #selector(AppDelegate.showSettings), keyEquivalent: ","),
         .separator(),

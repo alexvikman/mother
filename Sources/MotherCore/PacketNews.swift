@@ -17,8 +17,22 @@ public struct Security: Sendable, Equatable {
     public let version: UInt16, cipher: UInt16
     public init(version: UInt16, cipher: UInt16) { self.version = version; self.cipher = cipher }
 
-    /// Versions that should not be used any more.
-    public var isWeak: Bool { version < 0x0303 }
+    /// Versions and ciphers that should not be used any more.
+    public var isWeak: Bool { version < 0x0303 || flaw != nil }
+
+    /// What is wrong with the cipher. Nil for those that hold.
+    private var flaw: String? {
+        switch cipher {
+        case 0x0000...0x0002, 0x002c...0x002e, 0x003b, 0x00b0, 0x00b1, 0x00b4, 0x00b5, 0x00b8, 0x00b9, 0xc001, 0xc006, 0xc00b, 0xc010, 0xc015, 0xc039...0xc03b, 0xc0b4, 0xc0b5: "nothing is encrypted"
+        case 0x0003, 0x0006, 0x0008, 0x000b, 0x000e, 0x0011, 0x0014, 0x0017, 0x0019, 0x0026...0x002b: "weakened for export"
+        case 0x0018, 0x001a, 0x001b, 0x0034, 0x003a, 0x0046, 0x006c, 0x006d, 0x0089, 0x009b, 0x00a6, 0x00a7, 0x00bf, 0x00c5, 0xc016...0xc019: "nobody vouches for the server"
+        case 0x0004, 0x0005, 0x0020, 0x0024, 0x008a, 0x008e, 0x0092, 0xc002, 0xc007, 0xc00c, 0xc011, 0xc033: "RC4"
+        case 0x000a, 0x000d, 0x0010, 0x0013, 0x0016, 0x001f, 0x0023, 0x008b, 0x008f, 0x0093, 0xc003, 0xc008, 0xc00d, 0xc012, 0xc01a...0xc01c, 0xc034: "3DES"
+        case 0x0009, 0x000c, 0x000f, 0x0012, 0x0015, 0x001e, 0x0022: "DES"
+        case 0x0007, 0x0021, 0x0025: "IDEA"
+        default: nil
+        }
+    }
 
     public var description: String {
         let name = switch version {
@@ -35,7 +49,7 @@ public struct Security: Sendable, Equatable {
         case 0x1303, 0xcca8, 0xcca9: "ChaCha20"
         case 0xc009, 0xc013, 0xc023, 0xc027, 0x002f, 0x003c: "AES-128-CBC"
         case 0xc00a, 0xc014, 0xc024, 0xc028, 0x0035, 0x003d: "AES-256-CBC"
-        default: nil
+        default: flaw
         }
         return cipher.map { "\(name), \($0)" } ?? name
     }
@@ -48,6 +62,8 @@ public struct Shell: Sendable, Equatable {
     /// What should not be used any more.
     public let weak: [String]
     public init(cipher: String, weak: [String] = []) { self.cipher = cipher; self.weak = weak }
+    /// Nil when there is nothing to say.
+    var weakness: String? { weak.isEmpty ? nil : weak.map { $0 == "terrapin" ? "open to the Terrapin attack" : $0 }.joined(separator: ", ") }
     public var description: String { cipher.isEmpty ? "SSH 1" : "SSH, \(cipher.split(separator: "@").first.map(String.init) ?? cipher)" }
 }
 
@@ -64,6 +80,8 @@ public enum PacketNews: Sendable, Equatable {
     case noticed(Endpoints, Notice)
     case tunnel(Endpoints, AppProtocol, isAnswered: Bool)
     case conflict(Conflict)
+    /// What a device on the local network says that it is called.
+    case device(ip: String, name: String)
     /// Of the helper. Comes first.
     case version(Int)
     case reading([String])
@@ -95,6 +113,9 @@ public enum PacketNews: Sendable, Equatable {
         case "conflict":
             guard parts.count == 3 else { return nil }
             self = .conflict(Conflict(ip: parts[1], devices: parts[2].split(separator: ",").map(String.init)))
+        case "device":
+            guard parts.count == 3 else { return nil }
+            self = .device(ip: parts[1], name: parts[2])
         default:
             guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, parts[2], local, parts[4], remote)
@@ -120,6 +141,9 @@ public enum PacketNews: Sendable, Equatable {
             case "weberror":
                 guard parts.count == 7, let code = Int(parts[6]) else { return nil }
                 self = .noticed(ends, .webError(code))
+            case "undelivered":
+                guard parts.count == 7, let reason = Undelivered(rawValue: parts[6]) else { return nil }
+                self = .noticed(ends, .undelivered(reason))
             case "tunnel":
                 guard parts.count == 8, let proto = Self.protocols[parts[6]] else { return nil }
                 self = .tunnel(ends, proto, isAnswered: parts[7] == "ok")
@@ -137,6 +161,7 @@ public enum PacketNews: Sendable, Equatable {
 public struct Annotator: Sendable {
     private struct Known {
         let id: UInt64
+        var hasName: Bool
         var endedAt: Double?
     }
     private struct Early { var identity = Identity(); var isCut = false; var notices: [Notice] = []; var time: Double }
@@ -156,6 +181,8 @@ public struct Annotator: Sendable {
     private var strangers: [UInt16: (key: Endpoints, time: Double)] = [:]
 
     static let mostNames = 20_000
+    /// What strangers send should not be able to fill the memory.
+    static let mostEarly = 20_000
     private let place: @Sendable (String) -> Place
 
     /// `place` tells where an address is and who owns it.
@@ -164,7 +191,10 @@ public struct Annotator: Sendable {
     /// `time` is in seconds.
     public mutating func take(_ events: [FlowEvent], _ news: [PacketNews], time: Double) -> [FlowEvent] {
         var result: [FlowEvent] = []
-        for item in news { take(item, time, &result) }
+        for item in news {
+            if early.count >= Self.mostEarly { early.removeAll() }
+            take(item, time, &result)
+        }
         for event in events { take(event, time, &result) }
         // News is slightly late or early at most.
         for (key, known) in flows where known.endedAt.map({ time - $0 > 10 }) ?? false {
@@ -181,6 +211,7 @@ public struct Annotator: Sendable {
             if let id = connection(key) {
                 var identity = Identity()
                 change(&identity)
+                if identity.host != nil { flows[key]?.hasName = true }
                 result.append(.identified(id, identity))
             } else {
                 change(&early[key, default: Early(time: time)].identity)
@@ -197,6 +228,14 @@ public struct Annotator: Sendable {
         case .tunnel(let key, let proto, let isAnswered):
             identify(key) { $0.proto = proto }
             notice(key, .tunnel(isAnswered: isAnswered))
+        case .device(let ip, let name):
+            // A name that someone has looked up says more.
+            guard names[ip]?.hasSuffix(".local") ?? true else { return }
+            remember(name, for: ip)
+            for (key, known) in flows where key.remoteIP == ip && !known.hasName {
+                flows[key]?.hasName = true
+                result.append(.identified(known.id, Identity(host: name)))
+            }
         case .conflict(let conflict): result.append(.conflict(conflict))
         case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
         case .secure(let key, let security): identify(key) { $0.security = security }
@@ -216,8 +255,7 @@ public struct Annotator: Sendable {
                 result.append(.identified(id, Identity(host: item.seen.count == 1 ? names[key.remoteIP] : nil, peer: peer)))
             }
         case .dns(let answer):
-            if names.count >= Self.mostNames { names.removeAll(keepingCapacity: true) }
-            for address in answer.addresses { names[address] = answer.host }
+            for address in answer.addresses { remember(answer.host, for: address) }
             result.append(.dns(answer))
         case .version, .reading, .failed: break
         }
@@ -258,6 +296,11 @@ public struct Annotator: Sendable {
         }
     }
 
+    private mutating func remember(_ name: String, for address: String) {
+        if names.count >= Self.mostNames { names.removeAll(keepingCapacity: true) }
+        names[address] = name
+    }
+
     /// Which connection a packet belongs to. For UDP the kernel may only know the port, which is enough if one program has it.
     private func connection(_ key: Endpoints) -> UInt64? {
         if let known = flows[key] { return known.id }
@@ -268,7 +311,7 @@ public struct Annotator: Sendable {
     }
 
     private mutating func remember(_ flow: Flow, _ key: Endpoints) {
-        flows[key] = Known(id: flow.id)
+        flows[key] = Known(id: flow.id, hasName: flow.host != nil)
         ends[flow.id] = key
         if flow.transport == .udp, flow.ip.isEmpty { loose[flow.localPort, default: [:]][flow.id] = Loose(pid: flow.pid, localIP: flow.localIP) }
     }

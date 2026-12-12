@@ -4,7 +4,32 @@ A visual network monitor and firewall for macOS.
 
 **Status: it watches, but does not block yet.** Mother shows the real traffic of every app on this Mac, without administrator rights. With them, it also shows domain names, DNS and encryption. Rules and questions about unknown connections only work on simulated traffic so far: start with `--demo` to try them. The history is saved for 30 days, encrypted. Rules are not saved between launches.
 
-## Run
+## Install
+
+Needs macOS 15 and Apple silicon.
+
+1. Download `Mother-<version>.zip` from the [latest release](https://github.com/alexvikman/mother/releases/latest) and open it.
+2. Move Mother to the Applications folder, and open it there.
+3. macOS says that it cannot check Mother, as it is not signed with a Developer ID. Go to System Settings, Privacy & Security, and choose **Open Anyway**.
+
+### Updates
+
+Mother asks GitHub for newer versions when it starts and once a day. It sends nothing about you or the Mac, not even which version you have, but GitHub sees your IP address as with any download. Turn it off in Settings. **Check for Updates…** in the Mother menu asks at once.
+
+Nothing is installed until you say so. Mother then downloads the new version, checks it, takes its place and opens again. macOS asks if the new version may use the key to the history: choose Always Allow.
+
+Only releases signed with Mother's own key are offered. Each lists the checksums of its files in `SHA256SUMS`, with a signature in `SHA256SUMS.sig` that is checked against the public key in `Updates.swift`. The private key is a secret on GitHub, where each use needs the owner's approval. To check a download by hand, with the public key from `Updates.swift`:
+
+```bash
+echo "mother-release ssh-ed25519 AAAA…" > signers
+ssh-keygen -Y verify -f signers -I mother-release -n mother-release -s SHA256SUMS.sig < SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify Mother-*.zip -R alexvikman/mother   # how and from what it was built
+```
+
+[SECURITY.md](SECURITY.md) tells what Mother protects against and how to report a problem.
+
+## Build
 
 ```bash
 scripts/update-addresses.sh                     # once, to show countries and owners
@@ -35,6 +60,7 @@ The helper is `mother-engine`, written in Rust:
 
 - It lies in `/Library/PrivilegedHelperTools`, where only an administrator can change it. `launchd` starts it when Mother connects, and it ends when Mother does. Nothing runs in between.
 - It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
+- When it is installed, root checks that it is the one that Mother asked for, in case another program changes it while you type the password.
 - Only the user who installed it can connect. Mother gets names and facts about connections, never the packets.
 
 **Remove…** in Settings takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts. To remove the helper by hand:
@@ -53,6 +79,7 @@ Protocols are recognised by what is said, on any port: TLS, QUIC, HTTP, SSH, MyS
 - The name an app asks for in its first packet is certain. Without one, the latest DNS answer for the address is used, which is a good guess.
 - Apps that hide the name (Encrypted Client Hello) show the name of the outer server.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
+- Devices on the local network, such as printers, are called what they call themselves over Bonjour. Mother only listens and never asks, so it can take a while before a name is known.
 - Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
 
 ### Countries and owners
@@ -66,7 +93,9 @@ Large services use addresses registered in one country all over the world. When 
 ### What Health looks for
 
 - **Passwords** sent without encryption over HTTP, FTP, mail, Redis, MQTT or PostgreSQL. Change them, as anyone along the way could have read them.
-- **Old encryption**: TLS before 1.2, and SSH with algorithms that are no longer safe.
+- **Old encryption**: TLS before 1.2, TLS with broken ciphers such as RC4 and 3DES, and SSH with algorithms that are no longer safe or that is open to the Terrapin attack, which lets someone along the way remove messages from the start of a connection. Updating both ends usually helps.
+- **Undelivered**: the network answers that something cannot be delivered, because there is no way there, a firewall refuses or nobody listens on the port.
+- **Flow quality**: also receivers that are full, so that what is sent has to wait. Works without names.
 - **Web servers** that answer with errors. Only those without encryption can be read.
 - **VPN** handshakes that get no answer, for WireGuard and OpenVPN. Shown when there have been any.
 - **Unknown names**: at least 20 different names within a minute that do not exist. Malware guesses like that, but so can a wrong setting for search domains.
@@ -127,7 +156,7 @@ The server asks the Mother that is open. If none is open, it watches by itself f
 
 **Mother asks before anyone reads what is saved.** The first time a program wants the history, a question with its name and who signed it comes up in Mother's window. Until you allow it, answers only hold what has happened since Mother started. Your answer is remembered, encrypted like the rest, so that no program can say yes to itself. Change it in Settings. Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell never are, as anyone can change them. Questions and answers about what is saved are encrypted with the same key on their way between Mother's own processes, and a program that turns into another after it has asked is refused. Once you have allowed an assistant, whatever can make that assistant ask can also read the answer.
 
-**What you ask about leaves the Mac.** Mother itself sends nothing, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
+**What you ask about leaves the Mac.** Mother itself sends nothing about what it sees, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
 The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
 
@@ -136,10 +165,10 @@ The check looks for things that back doors tend to have in common: programs that
 | Key | View | Shows |
 |---|---|---|
 | `1` | Overview | Every connection, live, with system status and events beside it |
-| `2` | Details | One connection, and the others from the same app |
+| `2` | Details | One connection, the program behind it, who signed that and what started it, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
-| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old encryption, web errors, VPNs without answers and address conflicts |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old encryption, what could not be delivered, web errors, VPNs without answers and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
@@ -205,13 +234,24 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` for a picture of the settings with made-up contents, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
-- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs and answers MCP questions.
-- `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
-- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `ConsoleView` is the window's view.
+- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs, answers MCP questions, and fetches and checks updates.
+- `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` in its `main.rs` and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `Updater` asks about new versions, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 
 Simulated and real traffic arrive as the same `FlowEvent`s. The network filter will do the same.
+
+### Release
+
+`VERSION` holds the version. `scripts/release-key.sh` is run once by the owner, before the first release: it makes the key, gives the private half to GitHub and puts the public half in `Updates.swift`. Then, for each release:
+
+```bash
+echo 0.2.0 > VERSION && git commit -am "Release 0.2.0" && git push
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+GitHub tests and builds Mother, and waits for your approval before it signs and publishes. What has changed is taken from the commit messages, so write them for those who use Mother.
 
 ## License
 

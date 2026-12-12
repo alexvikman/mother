@@ -13,6 +13,19 @@ public struct Connection: Sendable, Identifiable {
     public internal(set) var openedOn = 0.0, endedOn: Double?
     /// Total rate, one sample per half second.
     public internal(set) var trend = Trend(capacity: 120)
+    /// The most the other side has had room for, in bytes, and since when it has had none while nothing got through.
+    private var mostRoom = 0.0, fullSince: Double?
+
+    /// Whether the other side has stopped receiving. What is sent has to wait until it has read what it already has.
+    public func isStalled(at clock: Double) -> Bool { status == .live && fullSince.map { clock - $0 >= 2 } ?? false }
+
+    /// `stats` are the newest numbers, and not yet those of the connection.
+    mutating func followRoom(_ stats: FlowStats, at clock: Double) {
+        mostRoom = max(mostRoom, stats.window)
+        // Seldom exactly zero: what is left may be too little for a packet.
+        let isFull = stats.state == .established && stats.window < 8192 && mostRoom >= 16 * max(stats.window, 1024)
+        fullSince = !isFull ? nil : stats.bytesOut != self.stats.bytesOut ? clock : fullSince ?? clock
+    }
 
     /// Made from what was saved, a moment `ago` by the tracker's clock.
     public init(restored flow: Flow, stats: FlowStats, status: Status, openedOn: Double, endedOn: Double, now: Double, clock: Double) {
@@ -263,6 +276,7 @@ public struct ConnectionTracker: Sendable {
             processes[item.flow.app]?.destinations[item.flow.destination]?.usage += used
             processes[item.flow.app]?.pids[item.flow.pid]? += used
             packets += stats.packetsIn - item.stats.packetsIn + stats.packetsOut - item.stats.packetsOut
+            if item.flow.transport == .tcp { item.followRoom(stats, at: clock) }
             item.stats = stats
             connections[id] = item
             time(item.flow, stats)

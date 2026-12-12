@@ -1,6 +1,7 @@
 //! Tells protocols apart by what is said, not by port. Says whether there was a password, never which.
 
-use crate::packet::{be16, be32};
+use crate::packet::{Transport, be16, be32};
+use std::net::{IpAddr, SocketAddr};
 
 /// The algorithms one end of an SSH connection offers, best first.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -64,6 +65,13 @@ pub fn ssh_agreement(client: &Offer, server: &Offer) -> Option<Agreement> {
     // These ciphers protect against changes by themselves.
     if !cipher.contains("gcm") && !cipher.contains("poly1305") {
         weak.extend(pick(&client.mac, &server.mac).filter(|n| n.contains("md5") || n.contains("sha1-96") || n == "none"));
+    }
+    // Terrapin: someone in between can remove the first messages, unless both ends have the remedy.
+    let has = |offer: &Offer, name: &str| offer.exchange.iter().any(|n| n == name);
+    let is_strict = has(client, "kex-strict-c-v00@openssh.com") && has(server, "kex-strict-s-v00@openssh.com");
+    let is_separate = cipher.contains("-cbc") && pick(&client.mac, &server.mac).is_some_and(|n| n.contains("-etm"));
+    if !is_strict && (cipher.starts_with("chacha20-poly1305") || is_separate) {
+        weak.push("terrapin".into());
     }
     Some(Agreement { cipher, weak })
 }
@@ -206,6 +214,48 @@ pub fn tunnel(b: &[u8], known: bool) -> Option<Step> {
     }
 }
 
+/// Why something that was sent did not arrive, and from and to where it was sent.
+#[derive(Debug, PartialEq)]
+pub struct Undelivered {
+    pub reason: &'static str,
+    pub transport: Transport,
+    pub from: SocketAddr,
+    pub to: SocketAddr,
+}
+
+/// Reads an ICMP message. It has the beginning of the packet it is about in it, which is enough for addresses and ports.
+pub fn undelivered(b: &[u8]) -> Option<Undelivered> {
+    let is_v6 = match (b.first()? >> 4, b.get(9)?, b[6]) {
+        (4, 1, _) => false,
+        (6, _, 58) => true,
+        _ => return None,
+    };
+    let message = if is_v6 { b.get(40..)? } else { b.get(usize::from(b[0] & 15) * 4..)? };
+    let reason = match (is_v6, message.first()?, message.get(1)?) {
+        (false, 3, 0 | 6) | (true, 1, 0) => "network",
+        (false, 3, 1 | 7) | (true, 1, 3) => "host",
+        (false, 3, 3) | (true, 1, 4) => "port",
+        (false, 3, 9 | 10 | 13) | (true, 1, 1 | 5 | 6) => "refused",
+        (false, 11, 0) | (true, 3, 0) => "lost",
+        // Such as that a packet was too large, which is part of finding the right size.
+        _ => return None,
+    };
+    let sent = message.get(8..)?;
+    let (protocol, from, to, ports): (u8, IpAddr, IpAddr, &[u8]) = if is_v6 {
+        let ip = |at: usize| Some(IpAddr::from(<[u8; 16]>::try_from(sent.get(at..at + 16)?).ok()?));
+        (*sent.get(6)?, ip(8)?, ip(24)?, sent.get(40..)?)
+    } else {
+        let ip = |at: usize| Some(IpAddr::from(<[u8; 4]>::try_from(sent.get(at..at + 4)?).ok()?));
+        (*sent.get(9)?, ip(12)?, ip(16)?, sent.get(usize::from(sent[0] & 15) * 4..)?)
+    };
+    let transport = match protocol {
+        6 => Transport::Tcp,
+        17 => Transport::Udp,
+        _ => return None,
+    };
+    Some(Undelivered { reason, transport, from: SocketAddr::new(from, be16(ports, 0)?), to: SocketAddr::new(to, be16(ports, 2)?) })
+}
+
 /// The device that an ARP packet says has an address.
 pub fn arp(b: &[u8]) -> Option<([u8; 4], [u8; 6])> {
     // For Ethernet and IPv4
@@ -240,7 +290,13 @@ pub mod tests {
     fn finds_old_ssh() {
         let modern = offer("curve25519-sha256,diffie-hellman-group14-sha1", "ssh-ed25519,ssh-rsa", "chacha20-poly1305@openssh.com,aes128-cbc", "hmac-sha2-256,hmac-md5");
         let old = offer("diffie-hellman-group14-sha1", "ssh-rsa", "aes128-cbc,3des-cbc", "hmac-md5");
-        assert_eq!(ssh_agreement(&modern, &modern), Some(Agreement { cipher: "chacha20-poly1305@openssh.com".into(), weak: vec![] }));
+        assert_eq!(ssh_agreement(&modern, &modern), Some(Agreement { cipher: "chacha20-poly1305@openssh.com".into(), weak: vec!["terrapin".into()] }));
+        let with = |name: &str, cipher: &str, mac: &str| offer(&format!("curve25519-sha256,{name}"), "ssh-ed25519", cipher, mac);
+        let weak = |client: &str, server: &str, cipher: &str, mac: &str| ssh_agreement(&with(client, cipher, mac), &with(server, cipher, mac)).unwrap().weak;
+        let (c, s, chacha) = ("kex-strict-c-v00@openssh.com", "kex-strict-s-v00@openssh.com", "chacha20-poly1305@openssh.com");
+        assert!(weak(c, s, chacha, "hmac-sha2-256").is_empty() && weak("x", "x", "aes128-ctr", "hmac-sha2-256-etm@openssh.com").is_empty());
+        assert_eq!(weak(c, "x", chacha, "hmac-sha2-256"), ["terrapin"]);
+        assert_eq!(weak("x", s, "aes128-cbc", "hmac-sha2-256-etm@openssh.com"), ["aes128-cbc", "terrapin"]);
         assert_eq!(ssh_agreement(&modern, &old).unwrap().weak, ["diffie-hellman-group14-sha1", "ssh-rsa", "aes128-cbc", "hmac-md5"]);
         assert_eq!(ssh_agreement(&offer("a", "b", "c", "d"), &old), None);
         assert_eq!(ssh_greeting(b"SSH-2.0-OpenSSH_9.9\r\nrest"), Some(("2.0", b"rest".as_slice())));
@@ -308,6 +364,22 @@ pub mod tests {
         assert_eq!(tunnel(&sized(&[0x38], 54, 7), false), None);
         assert_eq!(tunnel(&sized(&[0x38], 54, 7), true), Some(Step::Asks(Vpn::OpenVpn)));
         assert_eq!(tunnel(&[], true), None);
+    }
+
+    #[test]
+    fn reads_what_could_not_be_delivered() {
+        use crate::testing::{ip, udp};
+        for (v6, protocol, kind, code, reason) in [(false, 1, 3, 1, "host"), (false, 1, 3, 13, "refused"), (false, 1, 11, 0, "lost"), (true, 58, 1, 0, "network"), (true, 58, 1, 4, "port")] {
+            let sent = udp(v6, 50000, 9999, b"hello");
+            let whole = ip(v6, protocol, &[&[kind, code, 0, 0, 0, 0, 0, 0][..], &sent[..if v6 { 48 } else { 28 }]].concat(), true);
+            let u = undelivered(&whole).unwrap();
+            assert_eq!((u.reason, u.transport, u.from.port(), u.to.port()), (reason, Transport::Udp, 50000, 9999));
+            for end in 0..whole.len() {
+                assert_eq!(undelivered(&whole[..end]).is_some(), end + 4 >= whole.len(), "{end}");
+            }
+        }
+        // Too large to be sent on, which is not an error
+        assert_eq!(undelivered(&ip(false, 1, &[&[3, 4, 0, 0, 0, 0, 0, 0][..], &udp(false, 1, 2, b"")].concat(), true)), None);
     }
 
     #[test]

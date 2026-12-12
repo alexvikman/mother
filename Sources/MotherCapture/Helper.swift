@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// `mother-engine`, installed once so that macOS does not ask for a password each time Mother starts.
@@ -6,7 +7,7 @@ import Foundation
 /// open, and starts the helper when Mother connects.
 enum Helper {
     /// What this Mother understands. `VERSION` in `Engine/src/main.rs` has to be the same.
-    static let version = 2
+    static let version = 3
     static let label = "local.mother.engine"
     static let program = "/Library/PrivilegedHelperTools/\(label)"
     static let settings = "/Library/LaunchDaemons/\(label).plist"
@@ -49,12 +50,32 @@ enum Helper {
         return String(decoding: try PropertyListSerialization.data(fromPropertyList: all, format: .xml, options: 0), as: UTF8.self)
     }
 
-    /// Run as root. `$1` is the program to install and `$2` the description.
+    /// Tells the copy that is to be installed from any other file.
+    static func checksum(of file: URL) -> String? {
+        (try? Data(contentsOf: file)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    /// Ends the script if a copy is not the program that Mother asked to install. Any program of the user can change what
+    /// lies in Mother.app while the password is typed, but only root can change the copy.
+    static func check(_ copy: String, is checksum: String) -> String {
+        """
+        if [ "$(/usr/bin/env -i /usr/bin/shasum -a 256 < "\(copy)" | /usr/bin/cut -d' ' -f1)" != "\(checksum)" ]; then
+          /bin/rm -f "\(copy)"
+          echo "The helper in Mother.app was changed while the password was typed." >&2
+          exit 1
+        fi
+        """
+    }
+
+    /// Run as root. `$1` is the program to install, `$2` the description and `$3` the checksum of the program.
     static let install = """
         set -e
         umask 022
         /bin/mkdir -p /Library/PrivilegedHelperTools
         /usr/bin/install -o root -g wheel -m 755 "$1" "\(program).new"
+        \(check("\(program).new", is: "$3"))
+        # A Mother that was downloaded carries a mark that says so, and macOS does not start a helper that has it.
+        /usr/bin/xattr -c "\(program).new"
         /bin/mv -f "\(program).new" "\(program)"
         printf %s "$2" > "\(settings).new"
         /usr/sbin/chown root:wheel "\(settings).new"

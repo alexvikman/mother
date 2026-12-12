@@ -66,6 +66,7 @@ import Testing
             // It was told to end, and had time to finish the file.
             #expect(shell.terminationStatus == 0 && (how == "gone" || (try? String(contentsOf: file, encoding: .utf8)) == (how == "stuck" ? "packets\n" : "packets\nend\n")))
             #expect(kill(shell.processIdentifier, 0) != 0)
+            if how != "gone" { #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600, "Only for the user") }
         }
     }
 }

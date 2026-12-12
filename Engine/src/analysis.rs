@@ -53,6 +53,8 @@ pub struct Analysis {
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
+    /// What devices on the local network have said that they are called.
+    called: HashMap<IpAddr, String>,
     /// Addresses of this computer.
     own: HashSet<IpAddr>,
     pub lines: Vec<String>,
@@ -71,12 +73,17 @@ const PEER_INTERVAL: f64 = 5.0;
 impl Analysis {
     /// `time` is in seconds and only compared with itself.
     pub fn take(&mut self, bytes: &[u8], time: f64) {
+        if let Some(u) = protocols::undelivered(bytes) {
+            return self.undelivered(&u);
+        }
         let Some(p) = parse(bytes) else { return };
         match p.transport {
             Transport::Udp => {
                 self.peer(&p, time);
                 if p.from.port() == 53 || p.to.port() == 53 {
                     self.dns(&p, time);
+                } else if p.from.port() == 5353 {
+                    self.announcement(&p);
                 } else if !self.tunnel(&p, time) {
                     self.quic(&p, time);
                 }
@@ -122,6 +129,7 @@ impl Analysis {
     pub fn set_own(&mut self, own: HashSet<IpAddr>) {
         if own != self.own {
             self.devices.clear();
+            self.called.clear();
             self.own = own;
         }
     }
@@ -149,6 +157,41 @@ impl Analysis {
         }
     }
 
+    /// Whether the address belongs on a local network.
+    fn is_local(address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(a) => a.is_private() || a.is_link_local(),
+            IpAddr::V6(a) => a.is_unicast_link_local() || a.is_unique_local(),
+        }
+    }
+
+    /// Only devices on the local network are listened to, and only about addresses there. One cannot name the address of
+    /// another, except that nothing tells which IPv4 address and which IPv6 address belong to the same device.
+    fn announcement(&mut self, p: &Packet) {
+        if !Self::is_local(p.from.ip()) {
+            return;
+        }
+        for (name, address) in dns::announced(p.content) {
+            let is_other = address.is_ipv4() == p.from.is_ipv4() && address != p.from.ip();
+            if !Self::is_local(address) || is_other || self.own.contains(&address) || self.called.get(&address) == Some(&name) {
+                continue;
+            }
+            if self.called.len() >= MOST_WAITING {
+                self.called.clear();
+            }
+            self.lines.push(format!("device\t{address}\t{name}"));
+            self.called.insert(address, name);
+        }
+    }
+
+    /// Something along the way says that what was sent could not be delivered.
+    fn undelivered(&mut self, u: &protocols::Undelivered) {
+        // Only what this computer has sent. It says the same to strangers who knock on closed ports.
+        if self.own.contains(&u.from.ip()) {
+            self.line("undelivered", u.transport, u.from, u.to, &[u.reason]);
+        }
+    }
+
     /// This computer's end and the other. The one with the lower port is taken for the server when neither is known.
     fn ends(&self, p: &Packet) -> (SocketAddr, SocketAddr) {
         let is_from = if self.own.contains(&p.from.ip()) != self.own.contains(&p.to.ip()) { self.own.contains(&p.from.ip()) } else { p.from.port() >= p.to.port() };
@@ -158,13 +201,19 @@ impl Analysis {
     /// Says something about a connection unless it was just said.
     fn say(&mut self, p: &Packet, event: &str, what: &'static str, time: f64) {
         let (local, remote) = self.ends(p);
+        // Passwords and protocols have names that differ, so the name is enough to tell them apart.
+        if self.note(local, remote, what, time) {
+            self.line(event, p.transport, local, remote, &[what]);
+        }
+    }
+
+    /// Remembers something about a connection, and returns whether it is news. Everything remembered goes through here, as
+    /// strangers could otherwise fill the memory.
+    fn note(&mut self, from: SocketAddr, to: SocketAddr, what: &'static str, time: f64) -> bool {
         if self.said.len() >= MOST_WAITING {
             self.said.clear();
         }
-        // Passwords and protocols have names that differ, so the name is enough to tell them apart.
-        if self.said.insert((local, remote, what), time).is_none_or(|before| time - before >= 60.0) {
-            self.line(event, p.transport, local, remote, &[what]);
-        }
+        self.said.insert((from, to, what), time).is_none_or(|before| time - before >= 60.0)
     }
 
     /// `local` is the end that is this computer, as far as the packet can tell.
@@ -251,7 +300,7 @@ impl Analysis {
         }
         match protocols::text_line(p.to.port(), b) {
             Line::Anonymous => {
-                self.said.insert((p.from, p.to, "anonymous"), time);
+                self.note(p.from, p.to, "anonymous", time);
             }
             Line::Password(kind) if !self.said.contains_key(&(p.from, p.to, "anonymous")) => self.say(p, "password", kind, time),
             _ => {}
@@ -530,6 +579,54 @@ mod tests {
     }
 
     #[test]
+    fn strangers_cannot_fill_the_memory() {
+        let mut a = Analysis::default();
+        for i in 0..100_000u32 {
+            let mut p = tcp(false, i as u16, 21, 1, PUSH, b"USER anonymous\r\n");
+            p[12..16].copy_from_slice(&i.to_be_bytes());
+            a.take(&p, 1.0);
+        }
+        assert!(a.said.len() <= MOST_WAITING);
+    }
+
+    #[test]
+    fn devices_can_only_name_themselves() {
+        let announce = |address: [u8; 4], name: &str| {
+            let mut b = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, name.len() as u8];
+            b.extend(name.bytes());
+            b.extend(b"\x05local\0\0\x01\x80\x01\0\0\0\x78\0\x04");
+            b.extend(address);
+            udp(false, 5353, 5353, &b) // From 10.0.0.2
+        };
+        let mut a = Analysis::default();
+        for p in [announce([10, 0, 0, 2], "printer"), announce([10, 0, 0, 2], "printer"), announce([10, 0, 0, 9], "router"), announce([10, 0, 0, 2], "other")] {
+            a.take(&p, 0.0);
+        }
+        assert_eq!(a.lines, ["device\t10.0.0.2\tprinter.local", "device\t10.0.0.2\tother.local"]);
+        // Someone on the internet, about a device on the local network.
+        let mut p = udp(false, 5353, 5353, &dns_answer(0, "nas.local", 0, &["fd00::7".parse().unwrap()]));
+        let mut a = Analysis::default();
+        for sender in [[9, 9, 9, 9], [10, 0, 0, 2]] {
+            assert!(a.lines.is_empty());
+            p[12..16].copy_from_slice(&sender);
+            a.take(&p, 0.0);
+        }
+        assert_eq!(a.lines, ["device\tfd00::7\tnas.local"]);
+    }
+
+    #[test]
+    fn tells_what_could_not_be_delivered() {
+        let sent = udp(false, 50000, 9999, b"hello");
+        let mut a = Analysis::default();
+        let news = ip(false, 1, &[&[3, 1, 0, 0, 0, 0, 0, 0][..], &sent].concat(), true);
+        a.take(&news, 0.0);
+        assert!(a.lines.is_empty()); // Not known to be ours
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take(&news, 0.0);
+        assert_eq!(a.lines, ["undelivered\tudp\t10.0.0.2\t50000\t9.9.9.9\t9999\thost"]);
+    }
+
+    #[test]
     fn nonsense_is_harmless() {
         let mut x = 12345u64;
         let mut random = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
@@ -541,6 +638,7 @@ mod tests {
             tcp(false, 22, 5, 1, PUSH, &[b"SSH-2.0-x\r\n", ssh_packet(["a", "b", "c", "c", "d", "d"]).as_slice()].concat()),
             tcp(false, 5, 1883, 1, PUSH, b"\x10\x14\0\x04MQTT\x04\xc2\0\0"), tcp(false, 5, 6379, 1, PUSH, b"*2\r\n$4\r\nauth\r\n$1\r\na\r\n"),
             tcp(false, 3306, 5, 1, PUSH, &[&[0x0f, 0, 0, 0, 10][..], b"8.4.0\0", &[1; 8]].concat()), tcp(false, 5, 80, 1, PUSH, b"POST / HTTP/1.1\r\nHost: a\r\n\r\npassword=b"),
+            ip(false, 1, &[&[3, 1, 0, 0, 0, 0, 0, 0][..], &udp(false, 5, 6, b"hello")].concat(), true), udp(false, 5353, 5353, &dns_answer(0, "a.local", 0, &["10.0.0.2".parse().unwrap()])),
             udp(false, 1194, 1194, &[&[0x38; 9][..], &[0; 5]].concat()), tcp(false, 5, 5432, 1, PUSH, &[&[0, 0, 0, 16, 0, 3, 0, 0][..], b"user\0me\0"].concat()),
         ];
         let mut a = Analysis::default();

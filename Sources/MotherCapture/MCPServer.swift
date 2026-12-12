@@ -48,7 +48,7 @@ public final class MCPServer {
             return write(["id": id, "result": [
                 "protocolVersion": Self.versions.contains(asked) ? asked : Self.versions[0],
                 "capabilities": ["tools": [String: Any]()],
-                "serverInfo": ["name": "mother", "title": "Mother", "version": "0.1"],
+                "serverInfo": ["name": "mother", "title": "Mother", "version": Updates.current ?? "0"],
                 "instructions": Inquiry.instructions,
             ]])
         case "ping": return write(["id": id, "result": [String: Any]()])

@@ -5,7 +5,7 @@ extension ConnectionTracker {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
         let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
         guard seesPackets else { return common }
-        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, passwordFinding(since, name), webFinding(since, name), guessFinding(since, name),
+        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
                          conflictFinding(since, name)] + [tunnelFinding(since, name)].compactMap { $0 }
     }
 
@@ -30,9 +30,11 @@ extension ConnectionTracker {
     private var qualityFinding: Finding {
         let poor = openConnections.filter(\.stats.isLossy).sorted { $0.stats.resentBytes > $1.stats.resentBytes }
         let sent = openConnections.reduce(0) { $0 + $1.stats.bytesOut }, resent = openConnections.reduce(0) { $0 + $1.stats.resentBytes }
-        return Finding(title: "Flow quality", severity: poor.isEmpty ? .good : .warning, verdict: poor.isEmpty ? "Good" : "Lossy",
-                       summary: String(format: "%.1f%% of what was sent had to be sent again", sent > 0 ? resent / sent * 100 : 0), window: "open now",
-                       evidence: poor.map { .init(app: $0.flow.app, subject: $0.flow.endpoint,
+        let stalled = openConnections.filter { $0.isStalled(at: clock) }
+        return Finding(title: "Flow quality", severity: poor.isEmpty && stalled.isEmpty ? .good : .warning, verdict: !stalled.isEmpty ? "Stalled" : poor.isEmpty ? "Good" : "Lossy",
+                       summary: String(format: "%.1f%% of what was sent had to be sent again", sent > 0 ? resent / sent * 100 : 0)
+                           + (stalled.isEmpty ? "" : ", \(Self.count(stalled.count, "connection")) \(stalled.count == 1 ? "waits" : "wait") for a receiver that is full"), window: "open now",
+                       evidence: grouped(stalled.map { ($0.flow, "The receiver is full") }) + poor.map { .init(app: $0.flow.app, subject: $0.flow.endpoint,
                                                   detail: String(format: "%.0f%% resent", min($0.stats.resentBytes / max($0.stats.bytesOut, 1), 1) * 100), filter: Self.filter($0.flow)) })
     }
 
@@ -86,6 +88,17 @@ extension ConnectionTracker {
                        evidence: grouped(errors.map { ($0.0, "\($0.1)\(Self.webErrors[$0.1].map { " " + $0 } ?? "")") }), isOccasional: true)
     }
     private static let webErrors = [400: "Bad request", 401: "Not signed in", 403: "Forbidden", 404: "Not found", 429: "Too many requests", 500: "Server error", 502: "Bad gateway", 503: "Unavailable", 504: "Gateway timeout"]
+
+    /// A port where nobody listens is part of everyday life. The rest should not happen.
+    private func undeliveredFinding(_ since: Double, _ window: String) -> Finding {
+        let lost = notices.compactMap { item -> (Flow, Undelivered)? in
+            if item.time >= since, case .undelivered(let why) = item.notice { (item.flow, why) } else { nil }
+        }
+        let connections = Set(lost.map(\.0.id)).count, isGood = connections < 10 && !lost.contains { $0.1 != .port }
+        return Finding(title: "Undelivered", severity: isGood ? .good : .warning, verdict: lost.isEmpty ? "None" : isGood ? "A few" : "Seen",
+                       summary: lost.isEmpty ? "The network has not turned anything away" : "The network turned away what \(Self.count(connections, "connection")) sent", window: window,
+                       evidence: grouped(lost.map { ($0.0, $0.1.description) }), isOccasional: true)
+    }
 
     /// Nil when no tunnel has been opened, which is most of the time.
     private func tunnelFinding(_ since: Double, _ window: String) -> Finding? {

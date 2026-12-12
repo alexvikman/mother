@@ -10,7 +10,7 @@ pub const FINISH: u8 = 0x11;
 const A4: [u8; 4] = [10, 0, 0, 2];
 const B4: [u8; 4] = [9, 9, 9, 9];
 
-fn ip(v6: bool, protocol: u8, body: &[u8], back: bool) -> Vec<u8> {
+pub fn ip(v6: bool, protocol: u8, body: &[u8], back: bool) -> Vec<u8> {
     if v6 {
         let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
         (a[0], a[15], b[0], b[1], b[15]) = (0xfd, 2, 0x2a, 0, 9);

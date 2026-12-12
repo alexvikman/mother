@@ -72,11 +72,11 @@ public final class PacketEngine: Sendable {
     public func install() {
         let before = state
         guard before != .asking else { return }
-        guard let source = Helper.source, let description = try? Helper.description(owner: getuid()) else {
+        guard let source = Helper.source, let checksum = Helper.checksum(of: source), let description = try? Helper.description(owner: getuid()) else {
             return hangUp(.failed("mother-engine is missing. Build the app with scripts/bundle.sh."))
         }
         hangUp(.asking)
-        Helper.runAsRoot(Helper.install, [source.path, description],
+        Helper.runAsRoot(Helper.install, [source.path, description, checksum],
                          prompt: "Mother wants to install a helper that reads the names of the servers your apps connect to. Without it, Mother shows addresses instead.") { [weak self] outcome in
             switch outcome {
             case .done:

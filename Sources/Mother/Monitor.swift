@@ -126,6 +126,9 @@ final class Monitor {
     let step: Double
     private var heldSince = 0.0
 
+    private struct ProgramKey: Hashable { let path: String, pid: Int32 }
+    private var programs: [ProgramKey: ProgramFacts] = [:], lookedUp: Set<ProgramKey> = []
+
     // Navigation
     private(set) var tab = Tab.overview
     var mode = Mode.normal
@@ -294,6 +297,23 @@ final class Monitor {
 
     /// What the list shows, for saving to a file.
     var shown: [Connection] { listed(where: filter) }
+
+    /// What is known about the program behind a connection. Nil while it is being looked up, which takes a moment as its
+    /// signature is checked.
+    func facts(of flow: Flow) -> ProgramFacts? {
+        let key = ProgramKey(path: flow.path, pid: flow.pid)
+        if let known = programs[key] { return known }
+        guard lookedUp.insert(key).inserted else { return nil }
+        Task { [weak self] in
+            let facts = await ProgramDesk.shared.facts(key.path, key.pid)
+            guard let self else { return }
+            if programs.count >= 200 { programs.removeAll() }
+            programs[key] = facts
+            lookedUp.remove(key)
+            isDirty = true
+        }
+        return nil
+    }
 
     func readNames() { capture?.readPackets(); packets = capture?.packets ?? .off }
     func installHelper() { capture?.installHelper(); packets = capture?.packets ?? .off }

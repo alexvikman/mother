@@ -1,0 +1,292 @@
+import CryptoKit
+import Foundation
+import Security
+
+/// Newer versions of Mother, from its releases on GitHub.
+///
+/// GitHub is not trusted with what they contain. Every release lists the checksums of its files in `SHA256SUMS`, which is
+/// signed with a key that only the release workflow can use, once the owner has approved it. Nothing is shown or
+/// installed unless it is in a list with a signature from one of the keys below.
+public enum Updates {
+    /// Public keys, as in an OpenSSH `.pub` file. More than one allows changing keys. `scripts/release-key.sh` adds one.
+    static let keys: [String] = [
+    ]
+    /// What the signature is for, so that one made for something else does not count (`ssh-keygen -n`).
+    static let namespace = "mother-release"
+    static let repository = "alexvikman/mother"
+    /// How large the files may be, as they are read before anything vouches for them.
+    private static let mostText = 2_000_000, mostArchive = 200_000_000
+
+    public struct Problem: LocalizedError, Equatable {
+        public let text: String
+        public var errorDescription: String? { text }
+        init(_ text: String) { self.text = text }
+    }
+
+    public struct Release: Sendable, Equatable {
+        public let version: String
+        /// What has changed, in Markdown.
+        public let notes: String
+        let checksum: String
+    }
+
+    /// Fetches at most so many bytes, and tells how far it has come, from 0 to 1.
+    typealias Fetch = @Sendable (URL, Int, @escaping @Sendable (Double) -> Void) async throws -> Data
+
+    /// Nil in Mother without an app around it, such as while it is being tested.
+    public static var current: String? {
+        Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String : nil
+    }
+    /// Copies built before there was a key cannot tell a real release from a false one.
+    public static var canCheck: Bool { !keys.isEmpty }
+
+    static func archive(_ version: String) -> String { "Mother-\(version).zip" }
+    private static func file(_ name: String, of version: String) -> URL {
+        URL(string: "https://github.com/\(repository)/releases/download/v\(version)/\(name)")!
+    }
+    public static func page(_ version: String) -> URL { URL(string: "https://github.com/\(repository)/releases/tag/v\(version)")! }
+
+    // MARK: - Looking
+
+    /// The newest release, if it is newer than this Mother.
+    public static func look(current: String) async throws -> Release? { try await look(current: current, keys: keys, fetch: Download.fetch) }
+
+    static func look(current: String, keys: [String], fetch: Fetch) async throws -> Release? {
+        guard !keys.isEmpty else { throw Problem("This copy of Mother was built without a key to check releases with, so it cannot be updated from here.") }
+        struct Entry: Decodable { let tag_name: String, draft: Bool?, prerelease: Bool? }
+        let list = try await fetch(URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=50")!, mostText) { _ in }
+        guard let entries = try? JSONDecoder().decode([Entry].self, from: list) else { throw Problem("GitHub gave an answer that Mother does not understand.") }
+        let versions = entries.filter { $0.draft != true && $0.prerelease != true }.compactMap { version(of: $0.tag_name) }
+        guard let newest = versions.max(by: { isNewer($1, than: $0) }), isNewer(newest, than: current) else { return nil }
+
+        let sums = try await fetch(file("SHA256SUMS", of: newest), mostText) { _ in }
+        let signature = try await fetch(file("SHA256SUMS.sig", of: newest), mostText) { _ in }
+        guard SSHSignature.isValid(String(decoding: signature, as: UTF8.self), for: sums, namespace: namespace, keys: keys) else {
+            throw Problem("Mother \(newest) is not signed with Mother’s key, so it will not be installed.")
+        }
+        // An old list has a signature too. This one has to be about this very version.
+        let text = String(decoding: sums, as: UTF8.self)
+        guard let checksum = checksum(of: archive(newest), in: text) else { throw Problem("The release of Mother \(newest) is not complete. Try again later.") }
+        var notes = ""
+        if let wanted = self.checksum(of: "RELEASE_NOTES.md", in: text), let data = try? await fetch(file("RELEASE_NOTES.md", of: newest), mostText, { _ in }), hex(data) == wanted {
+            notes = String(decoding: data, as: UTF8.self)
+        }
+        return Release(version: newest, notes: notes, checksum: checksum)
+    }
+
+    /// `0.2.0` for the tag `v0.2.0`, and nil for anything else.
+    static func version(of tag: String) -> String? {
+        guard tag.hasPrefix("v"), parts(String(tag.dropFirst())) != nil else { return nil }
+        return String(tag.dropFirst())
+    }
+
+    private static func parts(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts.allSatisfy({ (1...9).contains($0.count) && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
+        return parts.compactMap { Int($0) }
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool { (parts(b) ?? []).lexicographicallyPrecedes(parts(a) ?? []) }
+
+    /// From lines such as `<checksum>  <name>`.
+    static func checksum(of name: String, in sums: String) -> String? {
+        for line in sums.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2, parts[0].count == 64, parts[1].drop(while: { $0 == " " || $0 == "*" }) == name { return parts[0].lowercased() }
+        }
+        return nil
+    }
+
+    static func hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+
+    // MARK: - Installing
+
+    /// Why this copy of the app cannot be replaced, if so.
+    public static func obstacle(_ app: URL) -> String? {
+        // macOS runs an app that was never moved from where it was downloaded from a place that cannot be changed.
+        if app.path.contains("/AppTranslocation/") { return "Move Mother to the Applications folder first, and open it from there." }
+        let folder = app.deletingLastPathComponent().path
+        return FileManager.default.isWritableFile(atPath: folder) ? nil : "Mother may not change what is in \(folder). Download the new version by hand instead."
+    }
+
+    /// Fetches a release, and puts it in the place of `app`. Mother then has to start again.
+    public static func install(_ release: Release, over app: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+        try await install(release, over: app, fetch: Download.fetch, progress: progress)
+    }
+
+    static func install(_ release: Release, over app: URL, fetch: Fetch, progress: @escaping @Sendable (Double) -> Void) async throws {
+        if let obstacle = obstacle(app) { throw Problem(obstacle) }
+        let data = try await fetch(file(archive(release.version), of: release.version), mostArchive, progress)
+        guard hex(data) == release.checksum else { throw Problem("What was downloaded is not what was released. Nothing has been changed.") }
+        try Task.checkCancellation()
+
+        // On the same volume, so that the apps can trade places in one step.
+        let files = FileManager.default, folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
+        defer { try? files.removeItem(at: folder) }
+        let zip = folder.appending(path: "Mother.zip"), unpacked = folder.appending(path: "new"), new = unpacked.appending(path: "Mother.app")
+        try data.write(to: zip)
+        let ditto = Process()
+        ditto.executableURL = URL(filePath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", zip.path, unpacked.path]
+        ditto.standardError = FileHandle.nullDevice
+        try ditto.run()
+        ditto.waitUntilExit()
+        guard ditto.terminationStatus == 0 else { throw Problem("The new version could not be unpacked. Nothing has been changed.") }
+        try check(new, is: release.version, like: app)
+        _ = try files.replaceItemAt(app, withItemAt: new, options: .usingNewMetadataOnly)
+    }
+
+    /// That the app is whole, and is the one it should be.
+    static func check(_ new: URL, is version: String, like old: URL) throws {
+        func describe(_ app: URL) -> [String: Any] {
+            (try? PropertyListSerialization.propertyList(from: Data(contentsOf: app.appending(path: "Contents/Info.plist")), format: nil)) as? [String: Any] ?? [:]
+        }
+        let facts = describe(new), before = identifier(describe(old))
+        var code: SecStaticCode?
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        guard SecStaticCodeCreateWithPath(new as CFURL, [], &code) == errSecSuccess, let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
+              facts["CFBundleShortVersionString"] as? String == version, let identifier = identifier(facts), identifier == before
+        else { throw Problem("The new version is damaged. Nothing has been changed.") }
+        if let needs = facts["LSMinimumSystemVersion"] as? String, needs.compare(system, options: .numeric) == .orderedDescending {
+            throw Problem("Mother \(version) needs macOS \(needs). This Mac has \(system).")
+        }
+    }
+
+    private static func identifier(_ facts: [String: Any]) -> String? { facts["CFBundleIdentifier"] as? String }
+    private static var system: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    /// Opens the app again once this Mother has ended.
+    public static func openAfterQuitting(_ app: URL) throws {
+        let shell = Process()
+        shell.executableURL = URL(filePath: "/bin/sh")
+        // Opening it while the old one is still there would only bring that one to the front.
+        shell.arguments = ["-c", "i=0; while /bin/kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 300 ]; do /bin/sleep 0.1; i=$((i + 1)); done; exec /usr/bin/open \"$2\"",
+                           "mother", "\(ProcessInfo.processInfo.processIdentifier)", app.path]
+        shell.standardInput = FileHandle.nullDevice
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+    }
+}
+
+/// Signatures as `ssh-keygen -Y sign` makes them with Ed25519 keys, described in OpenSSH's PROTOCOL.sshsig.
+enum SSHSignature {
+    private struct Reader {
+        var rest: Data
+        mutating func number() -> Int? {
+            guard rest.count >= 4 else { return nil }
+            defer { rest = rest.dropFirst(4) }
+            return rest.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        }
+        mutating func piece() -> Data? {
+            guard let length = number(), rest.count >= length else { return nil }
+            defer { rest = rest.dropFirst(length) }
+            return Data(rest.prefix(length))
+        }
+    }
+
+    private static func piece(_ data: Data) -> Data { withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) } + data }
+
+    /// The key itself, from how OpenSSH packs it.
+    private static func key(_ packed: Data) -> Data? {
+        var reader = Reader(rest: packed)
+        guard reader.piece() == Data("ssh-ed25519".utf8), let key = reader.piece(), key.count == 32 else { return nil }
+        return key
+    }
+
+    /// From a line such as `ssh-ed25519 AAAA… comment`.
+    static func key(line: String) -> Data? {
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2, parts[0] == "ssh-ed25519" else { return nil }
+        return Data(base64Encoded: String(parts[1])).flatMap(key)
+    }
+
+    static func isValid(_ armored: String, for message: Data, namespace: String, keys: [String]) -> Bool {
+        let text = armored.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
+        guard let all = Data(base64Encoded: text), all.starts(with: Data("SSHSIG".utf8)) else { return false }
+        var reader = Reader(rest: all.dropFirst(6))
+        guard reader.number() == 1, let signer = reader.piece().flatMap(key), let purpose = reader.piece(), let reserved = reader.piece(),
+              let method = reader.piece(), var inner = reader.piece().map(Reader.init), purpose == Data(namespace.utf8),
+              keys.contains(where: { key(line: $0) == signer }),
+              inner.piece() == Data("ssh-ed25519".utf8), let signature = inner.piece() else { return false }
+        let digest: Data
+        switch method {
+        case Data("sha512".utf8): digest = Data(SHA512.hash(data: message))
+        case Data("sha256".utf8): digest = Data(SHA256.hash(data: message))
+        default: return false
+        }
+        let signed = Data("SSHSIG".utf8) + piece(purpose) + piece(reserved) + piece(method) + piece(digest)
+        return (try? Curve25519.Signing.PublicKey(rawRepresentation: signer))?.isValidSignature(signature, for: signed) ?? false
+    }
+}
+
+/// Fetches one file, without cookies, caches or anything else that stays behind.
+final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    // All of it is only used on the session's queue, one thing at a time.
+    private var data = Data()
+    private var problem: Updates.Problem?
+    private var result: CheckedContinuation<Data, Error>?
+    private var expected = 0.0
+    private let most: Int, progress: @Sendable (Double) -> Void
+
+    private init(_ most: Int, _ progress: @escaping @Sendable (Double) -> Void) { self.most = most; self.progress = progress }
+
+    @Sendable static func fetch(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
+        let settings = URLSessionConfiguration.ephemeral
+        settings.timeoutIntervalForRequest = 30
+        // GitHub wants a name. Which version this is, is nobody's business.
+        settings.httpAdditionalHeaders = ["User-Agent": "Mother"]
+        let download = Download(most, progress), session = URLSession(configuration: settings, delegate: download, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: url)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { download.result = $0; task.resume() }
+        } onCancel: { task.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.url?.scheme == "https" ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let answer = response as? HTTPURLResponse
+        expected = Double(max(response.expectedContentLength, 0))
+        if let answer, let wait = Self.wait(answer.statusCode, answer.value(forHTTPHeaderField:), now: Date().timeIntervalSince1970) {
+            problem = Updates.Problem("GitHub does not answer more questions from this network right now. Try again in \(wait).")
+        } else if answer?.statusCode != 200 {
+            problem = Updates.Problem("GitHub did not have what Mother asked for. Try again later.")
+        } else if expected > Double(most) {
+            problem = Updates.Problem("The file is larger than it should be.")
+        }
+        completionHandler(problem == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive new: Data) {
+        guard data.count + new.count <= most else {
+            problem = Updates.Problem("The file is larger than it should be.")
+            return dataTask.cancel()
+        }
+        data.append(new)
+        if expected > 0 { progress(min(Double(data.count) / expected, 1)) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let answer: Result<Data, Error> = if let problem { .failure(problem) } else if let error { .failure(error) } else { .success(data) }
+        result?.resume(with: answer)
+        result = nil
+    }
+
+    /// How long to wait when GitHub has had enough: 60 questions an hour, shared by everyone behind the same address.
+    static func wait(_ status: Int, _ header: (String) -> String?, now: Double) -> String? {
+        guard status == 403 || status == 429 else { return nil }
+        let seconds: Double
+        if let after = header("retry-after").flatMap(Double.init) { seconds = after }
+        else if header("x-ratelimit-remaining") == "0", let reset = header("x-ratelimit-reset").flatMap(Double.init) { seconds = reset - now }
+        else { return nil }
+        let minutes = Int((min(max(seconds, 1), 86400) / 60).rounded(.up))
+        return minutes == 1 ? "a minute" : "\(minutes) minutes"
+    }
+}

@@ -106,7 +106,7 @@ public final class Inquiry {
         default: throw Mistake(description: "There is no tool named \(tool)")
         }
         result["watching"] = watching(w, past)
-        return String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
+        return String(decoding: try JSONSerialization.data(withJSONObject: Self.cleaned(result), options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
 
     // MARK: - Tools
@@ -206,7 +206,7 @@ public final class Inquiry {
             },
             "health": t.findings().map { f -> Object in
                 ["title": f.title, "verdict": f.verdict, "summary": f.summary, "period": f.window,
-                 "evidence": f.evidence.prefix(8).map { Self.clean("\($0.app.isEmpty ? "" : $0.app + " ")\($0.subject): \($0.detail)") }]
+                 "evidence": f.evidence.prefix(8).map { "\($0.app.isEmpty ? "" : $0.app + " ")\($0.subject): \($0.detail)" }]
             },
         ]
     }
@@ -250,8 +250,8 @@ public final class Inquiry {
         let known = Dictionary(programs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), usage = try reader.usage(from: period.lowerBound, to: period.upperBound)
         let used = Dictionary(usage.map { ($0.program, $0) }, uniquingKeysWith: { a, _ in a })
         func describe(_ p: ArchiveReader.Program) -> Object {
-            var o: Object = ["app": Self.clean(p.app), "path": p.path.isEmpty ? "not known" : short(p.path), "signed_by": p.signature.description, "first_seen": Self.time(p.first), "last_seen": Self.time(p.last)]
-            if p.process != p.app { o["process"] = Self.clean(p.process) }
+            var o: Object = ["app": p.app, "path": p.path.isEmpty ? "not known" : short(p.path), "signed_by": p.signature.description, "first_seen": Self.time(p.first), "last_seen": Self.time(p.last)]
+            if p.process != p.app { o["process"] = p.process }
             if !p.path.isEmpty, !FileManager.default.fileExists(atPath: p.path) { o["file_exists"] = false }
             if let u = used[p.id] { o["connections"] = u.connections; o["down"] = Self.size(u.down); o["up"] = Self.size(u.up) }
             return o
@@ -296,10 +296,10 @@ public final class Inquiry {
         }
         let places = Dictionary(grouping: connections, by: \.flow.destination).map { place, items -> (Double, Object) in
             let down = items.reduce(0) { $0 + $1.down }, up = items.reduce(0) { $0 + $1.up }, flow = items[0].flow
-            var o: Object = ["to": Self.clean(place), "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
+            var o: Object = ["to": place, "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
                              "down": Self.size(down), "up": Self.size(up), "first": Self.time(items.map(\.first).min() ?? 0), "last": Self.time(items.map(\.last).max() ?? 0)]
             if !flow.country.isEmpty { o["country"] = country(flow, w) }
-            if !flow.owner.isEmpty { o["owner"] = Self.clean(flow.owner) }
+            if !flow.owner.isEmpty { o["owner"] = flow.owner }
             if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
@@ -325,29 +325,30 @@ public final class Inquiry {
             }
             return ["from": Self.time(period.lowerBound), "to": Self.time(period.upperBound), "matching": matching, "latest": latest,
                     "kept": "Saved twice a minute, so the very latest may be missing. Apps that encrypt their lookups are not seen",
-                    "most_common": counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.prefix(limit).map { ["name": Self.clean($0.key), "lookups": $0.value] as Object }]
+                    "most_common": counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.prefix(limit).map { ["name": $0.key, "lookups": $0.value] as Object }]
         }
         let all = w.tracker.answers.filter { part.isEmpty || $0.host.lowercased().contains(part) }
         let common = Dictionary(grouping: all, by: \.host).mapValues(\.count).sorted { ($1.value, $0.key) < ($0.value, $1.key) }
         return ["kept": "The latest \(w.tracker.answers.count) lookups. Apps that encrypt their lookups are not seen",
                 "latest": all.suffix(limit).reversed().map(describe),
-                "most_common": common.prefix(limit).map { ["name": Self.clean($0.key), "lookups": $0.value] as Object }]
+                "most_common": common.prefix(limit).map { ["name": $0.key, "lookups": $0.value] as Object }]
     }
 
     // MARK: - Pieces
 
     private func describe(_ a: DNSAnswer) -> Object {
-        ["name": Self.clean(a.host), "type": a.kind, "outcome": a.outcome.rawValue, "addresses": a.addresses.prefix(4).map { $0 }, "server": a.server]
+        ["name": a.host, "type": a.kind, "outcome": a.outcome.rawValue, "addresses": a.addresses.prefix(4).map { $0 }, "server": a.server]
     }
 
     private func describe(_ c: Connection, _ w: Watch) -> Object {
         let f = c.flow
-        var o: Object = ["app": f.app, "pid": Int(f.pid), "to": Self.clean(f.endpoint), "protocol": f.protocolName, "state": c.stateName,
+        var o: Object = ["app": f.app, "pid": Int(f.pid), "to": f.endpoint, "protocol": f.protocolName, "state": c.stateName,
                          "opened": Self.time(c.openedOn), "down": Self.size(c.stats.bytesIn), "up": Self.size(c.stats.bytesOut)]
         if f.process != f.app { o["process"] = f.process }
         if f.host != nil { o["address"] = f.remoteAddress }
         if !f.country.isEmpty { o["country"] = country(f, w) }
-        if !f.owner.isEmpty { o["owner"] = Self.clean(f.owner) }
+        if !f.owner.isEmpty { o["owner"] = f.owner }
+        if c.isStalled(at: w.tracker.clock) { o["note"] = "Waits for a receiver that is full" }
         if let encryption = f.encryption { o["encryption"] = encryption }
         if let weakness = f.weakness { o["weak_encryption"] = weakness }
         if let ended = c.endedOn { o["ended"] = Self.time(ended) }
@@ -384,12 +385,22 @@ public final class Inquiry {
     }
 
     /// The name of the user is nobody's business.
-    private func short(_ text: String) -> String { Self.clean(text.replacingOccurrences(of: home + "/", with: "~/")) }
+    private func short(_ text: String) -> String { text.replacingOccurrences(of: home + "/", with: "~/") }
 
     /// What others have named should not be able to pass for anything but a name.
     static func clean(_ text: String) -> String {
         let safe = text.unicodeScalars.map { $0.properties.generalCategory == .control || $0.properties.generalCategory == .format ? "?" : Character($0) }
         return String(safe.prefix(400))
+    }
+
+    /// Everything in an answer, so that nothing can be forgotten: programs choose what they are called too.
+    static func cleaned(_ value: Any) -> Any {
+        switch value {
+        case let text as String: clean(text)
+        case let list as [Any]: list.map(cleaned)
+        case let object as Object: Object(object.map { (clean($0), cleaned($1)) }) { first, _ in first }
+        default: value
+        }
     }
 
     static func size(_ bytes: Double) -> String {

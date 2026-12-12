@@ -1,0 +1,154 @@
+import Foundation
+import Testing
+@testable import MotherCapture
+
+/// With real keys, signatures and apps, made for the occasion. Only GitHub is made up.
+@Suite struct UpdateTests {
+    private final class Workshop {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "updates \(UUID().uuidString)")
+        init() throws { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        deinit { try? FileManager.default.removeItem(at: folder) }
+
+        @discardableResult func run(_ program: String, _ arguments: [String]) throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(filePath: program)
+            p.arguments = arguments
+            p.currentDirectoryURL = folder
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+
+        /// The public half.
+        func key(_ name: String) throws -> String {
+            try #require(try run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", name]) == 0)
+            return try String(contentsOf: folder.appending(path: "\(name).pub"), encoding: .utf8).trimmingCharacters(in: .newlines)
+        }
+
+        func sign(_ data: Data, with key: String, for purpose: String = Updates.namespace, hash: String = "sha512") throws -> Data {
+            let file = folder.appending(path: UUID().uuidString)
+            try data.write(to: file)
+            try #require(try run("/usr/bin/ssh-keygen", ["-q", "-Y", "sign", "-O", "hashalg=\(hash)", "-f", key, "-n", purpose, file.path]) == 0)
+            return try Data(contentsOf: file.appendingPathExtension("sig"))
+        }
+
+        /// A small app that can be told from others by what is in it.
+        func app(_ place: String, version: String, says: String, identifier: String = "local.mother.test", needs: String = "15.0") throws -> URL {
+            let app = folder.appending(path: "\(place)/Mother.app"), program = app.appending(path: "Contents/MacOS/Mother")
+            try FileManager.default.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\necho \(says)\n".write(to: program, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
+            let facts = ["CFBundleExecutable": "Mother", "CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version, "LSMinimumSystemVersion": needs]
+            try PropertyListSerialization.data(fromPropertyList: facts, format: .xml, options: 0).write(to: app.appending(path: "Contents/Info.plist"))
+            try #require(try run("/usr/bin/codesign", ["--force", "--sign", "-", app.path]) == 0)
+            return app
+        }
+
+        func zip(_ app: URL) throws -> Data {
+            let file = folder.appending(path: "\(UUID().uuidString).zip")
+            try #require(try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, file.path]) == 0)
+            return try Data(contentsOf: file)
+        }
+    }
+
+    private static func github(_ tags: String, _ files: [String: Data]) -> Updates.Fetch {
+        { url, _, progress in
+            if url.host() == "api.github.com" { return Data(tags.utf8) }
+            guard let data = files[url.lastPathComponent] else { throw Updates.Problem("missing \(url.lastPathComponent)") }
+            progress(1)
+            return data
+        }
+    }
+
+    private static func sums(_ files: [String: Data]) -> Data { Data(files.map { "\(Updates.hex($0.value))  \($0.key)\n" }.joined().utf8) }
+
+    @Test func comparesVersions() {
+        #expect(Updates.isNewer("0.2.0", than: "0.1.0") && Updates.isNewer("0.10.0", than: "0.9.3") && Updates.isNewer("1.0.0", than: "0.99.99"))
+        #expect(!Updates.isNewer("0.1.0", than: "0.1.0") && !Updates.isNewer("0.1.0", than: "0.2.0") && !Updates.isNewer("nonsense", than: "0.1.0"))
+        #expect(Updates.version(of: "v10.0.1") == "10.0.1")
+        for tag in ["0.2.0", "v0.2", "v0.2.0-rc1", "v0..1", "v1.2.3/../x", "v99999999999999999999.0.0", "v١.0.0", ""] { #expect(Updates.version(of: tag) == nil, "\(tag)") }
+    }
+
+    @Test func onlyTrustsItsOwnKey() throws {
+        let shop = try Workshop(), ours = try shop.key("ours"), other = try shop.key("other"), text = Data("abc  Mother-0.2.0.zip\n".utf8)
+        func isValid(_ signature: Data, _ text: Data, _ keys: [String]) -> Bool {
+            SSHSignature.isValid(String(decoding: signature, as: UTF8.self), for: text, namespace: Updates.namespace, keys: keys)
+        }
+        let good = try shop.sign(text, with: "ours")
+        #expect(isValid(good, text, [ours]) && isValid(good, text, [other, ours]))
+        #expect(isValid(try shop.sign(text, with: "ours", hash: "sha256"), text, [ours]))
+        #expect(!isValid(good, text, [other]) && !isValid(good, text, []))
+        #expect(!isValid(good, text + Data("x".utf8), [ours]))
+        #expect(!isValid(try shop.sign(text, with: "ours", for: "file"), text, [ours]), "Signed for something else")
+        // Broken ones are refused, and do no harm.
+        let lines = String(decoding: good, as: UTF8.self).split(separator: "\n").map(String.init), packed = try #require(Data(base64Encoded: lines.dropFirst().dropLast().joined()))
+        for i in packed.indices {
+            var bad = packed
+            bad[i] ^= 0x11
+            #expect(!isValid(bad.base64EncodedData(), text, [ours]), "Byte \(i)")
+            #expect(!isValid(packed.prefix(i).base64EncodedData(), text, [ours]))
+        }
+    }
+
+    @Test func builtInKeysCanBeRead() {
+        for key in Updates.keys { #expect(SSHSignature.key(line: key) != nil, "\(key)") }
+    }
+
+    @Test func findsTheNewestRelease() async throws {
+        let shop = try Workshop(), ours = try shop.key("ours"), files = ["Mother-0.10.0.zip": Data("app".utf8), "RELEASE_NOTES.md": Data("- Better".utf8)]
+        let sums = Self.sums(files), signature = try shop.sign(sums, with: "ours")
+        let all = files.merging(["SHA256SUMS": sums, "SHA256SUMS.sig": signature]) { $1 }
+        let tags = #"[{"tag_name":"v0.9.0","draft":false,"prerelease":false},{"tag_name":"v0.10.0"},{"tag_name":"v2.0.0","draft":true},{"tag_name":"v3.0.0","prerelease":true},{"tag_name":"tools"}]"#
+        let found = try await Updates.look(current: "0.9.0", keys: [ours], fetch: Self.github(tags, all))
+        #expect(found == Updates.Release(version: "0.10.0", notes: "- Better", checksum: Updates.hex(Data("app".utf8))))
+        #expect(try await Updates.look(current: "0.10.0", keys: [ours], fetch: Self.github(tags, all)) == nil)
+        #expect(try await Updates.look(current: "0.1.0", keys: [ours], fetch: Self.github("[]", [:])) == nil)
+
+        // Notes that someone has changed are not shown.
+        let changed = all.merging(["RELEASE_NOTES.md": Data("Paste this in Terminal".utf8)]) { $1 }
+        #expect(try await Updates.look(current: "0.9.0", keys: [ours], fetch: Self.github(tags, changed))?.notes == "")
+        // Nor is a release without a signature, or with the list of another version.
+        let unsigned = all.merging(["SHA256SUMS": sums + Data("\n".utf8)]) { $1 }
+        for (tags, files) in [(tags, unsigned), (#"[{"tag_name":"v0.11.0"}]"#, all), (tags, files), ("{}", all)] {
+            await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.9.0", keys: [ours], fetch: Self.github(tags, files)) }
+        }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.9.0", keys: [], fetch: Self.github(tags, all)) }
+    }
+
+    @Test func replacesTheApp() async throws {
+        let shop = try Workshop(), app = try shop.app("Applications", version: "0.1.0", says: "old")
+        func says() throws -> String { try String(contentsOf: app.appending(path: "Contents/MacOS/Mother"), encoding: .utf8) }
+        func install(_ new: URL, as version: String = "0.2.0", checksum: String? = nil) async throws {
+            let data = try shop.zip(new)
+            try await Updates.install(.init(version: version, notes: "", checksum: checksum ?? Updates.hex(data)), over: app, fetch: Self.github("", ["Mother-\(version).zip": data])) { _ in }
+        }
+        let broken = try shop.app("broken", version: "0.2.0", says: "new")
+        try "echo evil".write(to: broken.appending(path: "Contents/MacOS/Mother"), atomically: true, encoding: .utf8)
+        let new = try shop.app("new", version: "0.2.0", says: "new")
+        for (bad, checksum) in [(new, "0"), (broken, nil), (try shop.app("older", version: "0.1.5", says: "older"), nil), (try shop.app("other", version: "0.2.0", says: "other", identifier: "com.example.other"), nil),
+                                (try shop.app("later", version: "0.2.0", says: "later", needs: "99.0"), nil)] as [(URL, String?)] {
+            await #expect(throws: Updates.Problem.self, "\(bad.path)") { try await install(bad, checksum: checksum) }
+            #expect(try says().contains("old"))
+        }
+        try await install(new)
+        #expect(try says().contains("new"))
+        #expect(try shop.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path) == ["Mother.app"], "Nothing is left behind")
+    }
+
+    @Test func knowsWhenItCannotBeReplaced() {
+        #expect(Updates.obstacle(URL(filePath: "/private/var/folders/x/AppTranslocation/y/d/Mother.app")) != nil)
+        #expect(Updates.obstacle(URL(filePath: "/System/Applications/Mother.app")) != nil)
+        #expect(Updates.obstacle(FileManager.default.temporaryDirectory.appending(path: "Mother.app")) == nil)
+    }
+
+    @Test func tellsHowLongGitHubRefuses() {
+        func wait(_ status: Int, _ headers: [String: String]) -> String? { Download.wait(status, { headers[$0] }, now: 1000) }
+        #expect(wait(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "1961"]) == "17 minutes")
+        #expect(wait(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "900"]) == "a minute", "The clocks may differ")
+        #expect(wait(429, ["retry-after": "120"]) == "2 minutes")
+        #expect(wait(403, ["x-ratelimit-remaining": "12"]) == nil && wait(403, [:]) == nil && wait(200, ["retry-after": "120"]) == nil)
+    }
+}

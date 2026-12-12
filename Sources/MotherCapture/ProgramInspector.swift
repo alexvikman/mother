@@ -151,3 +151,10 @@ public final class ProgramInspector {
         }
     }
 }
+
+/// Looks programs up without keeping anyone waiting.
+public actor ProgramDesk {
+    public static let shared = ProgramDesk()
+    private let inspector = ProgramInspector()
+    public func facts(_ path: String, _ pid: Int32) -> ProgramFacts { inspector.facts(path, pid) }
+}

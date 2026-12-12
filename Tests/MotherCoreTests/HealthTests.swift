@@ -45,6 +45,56 @@ import Testing
         #expect(finding(old, "Old encryption")?.evidence.first?.detail == "aes128-cbc")
     }
 
+    @Test func findsBrokenCiphers() {
+        func weakness(_ version: UInt16, _ cipher: UInt16) -> String? {
+            run([.opened(flow())], ["secure\t\(ends)\t\(String(version, radix: 16))\t\(String(cipher, radix: 16))"]).1.connection(1)?.flow.weakness
+        }
+        #expect(weakness(0x0303, 0x000a) == "TLS 1.2, 3DES" && weakness(0x0303, 0xc011) == "TLS 1.2, RC4" && weakness(0x0303, 0x003b) == "TLS 1.2, nothing is encrypted")
+        #expect(weakness(0x0301, 0xc013) == "TLS 1.0, AES-128-CBC")
+        for good: UInt16 in [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0x002f, 0x0035, 0x009c, 0xc013, 0xc014] { #expect(weakness(0x0303, good) == nil) }
+        let terrapin = run([.opened(flow())], ["shell\t\(ends)\tchacha20-poly1305@openssh.com\tterrapin"]).1.connection(1)?.flow
+        #expect(terrapin?.weakness == "open to the Terrapin attack" && terrapin?.encryptionNote == "SSH, chacha20-poly1305 (open to the Terrapin attack)")
+    }
+
+    @Test func tellsWhatWasTurnedAway() {
+        func found(_ reason: String) -> Finding? { finding(run([.opened(flow())], ["undelivered\t\(ends)\t\(reason)"]).1, "Undelivered") }
+        #expect(found("host")?.severity == .warning && found("host")?.evidence.first?.detail == "Cannot be reached")
+        #expect(found("port")?.severity == .good && found("port")?.verdict == "A few")
+        #expect(PacketNews(line: "undelivered\t\(ends)\tmagic") == nil)
+        #expect(finding(run([], []).1, "Undelivered")?.verdict == "None")
+    }
+
+    @Test func noticesFullReceivers() {
+        var t = ConnectionTracker(step: 1)
+        t.handle(.opened(flow()))
+        func hear(_ window: Double, sent: Double, state: ConnectionState = .established) {
+            var s = FlowStats()
+            (s.window, s.bytesOut, s.state) = (window, sent, state)
+            t.handle(.updated(1, s))
+        }
+        func isStalled() -> Bool { t.connection(1)!.isStalled(at: t.clock) }
+        hear(130_000, sent: 1000); t.advance(5)
+        #expect(!isStalled())
+        hear(0, sent: 90_000); t.advance(1)
+        #expect(!isStalled())
+        t.advance(1)   // Nothing new from the kernel, as nothing happens
+        #expect(isStalled() && finding(t, "Flow quality")?.verdict == "Stalled")
+        #expect(finding(t, "Flow quality")?.evidence.first?.detail == "The receiver is full")
+        hear(0, sent: 91_000)   // A little got through
+        #expect(!isStalled())
+        t.advance(3)
+        #expect(isStalled())
+        hear(130_000, sent: 91_000)
+        #expect(!isStalled() && finding(t, "Flow quality")?.verdict == "Good")
+        // Someone who never has much room
+        var small = ConnectionTracker(step: 1)
+        small.handle(.opened(flow()))
+        var s = FlowStats()
+        (s.window, s.state) = (2000, .established)
+        small.handle(.updated(1, s)); small.advance(10)
+        #expect(!small.connection(1)!.isStalled(at: small.clock))
+    }
+
     @Test func warnsAboutPasswords() {
         let far = run([.opened(flow())], ["password\t\(ends)\tFTP", "password\t\(ends)\tHTTP"]).1
         #expect(finding(far, "Passwords")?.severity == .bad && finding(far, "Passwords")?.evidence.count == 2)
@@ -77,6 +127,21 @@ import Testing
         #expect(finding(t, "VPN") == nil)
         for event in a.take([], ["peer\t\(udp)", "tunnel\t\(udp)\twireguard\ttimeout", "tunnel\t\(udp)\twireguard\tok"].map { PacketNews(line: $0)! }, time: 2) { t.handle(event) }
         #expect(finding(t, "VPN")?.severity == .warning && finding(t, "VPN")?.summary == "1 of 2 handshakes got no answer")
+    }
+
+    @Test func devicesSayWhatTheyAreCalled() {
+        func hosts(_ first: Flow, _ lines: [String]) -> [String?] {
+            var a = Annotator(), t = ConnectionTracker(step: 1)
+            for event in a.take([.opened(first)], [], time: 1) + a.take([], lines.map { PacketNews(line: $0)! }, time: 2) + a.take([.opened(flow(9, ip: "10.0.0.9"))], [], time: 3) { t.handle(event) }
+            return [t.connection(1)?.flow.host, t.connection(9)?.flow.host]
+        }
+        let device = "device\t10.0.0.9\tprinter.local", near = flow(ip: "10.0.0.9")
+        #expect(hosts(near, [device]) == ["printer.local", "printer.local"])
+        // What an app asked for is certain, and what someone has looked up says more.
+        var named = near
+        named.host = "nas.a.se"
+        #expect(hosts(named, [device]) == ["nas.a.se", "printer.local"])
+        #expect(hosts(near, ["dns\t1.1.1.1\tok\t1\tA\tnas.a.se\t10.0.0.9", device]) == [nil, "nas.a.se"])
     }
 
     @Test func noticesManyUnknownNames() {
