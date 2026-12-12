@@ -1,7 +1,6 @@
 //! Reads the few packets that tell what connections are about, and reports to Mother.
 //!
-//!     mother-engine listen <socket>   as the ordinary user, started by Mother
-//!     mother-engine grant <socket>    as root, for a moment
+//!     mother-engine serve <user id>   started by launchd when Mother connects
 
 mod analysis;
 mod capture;
@@ -13,19 +12,23 @@ mod quic;
 mod testing;
 mod tls;
 
+/// Goes up when Mother needs a newer helper than the one installed, as that takes the password again.
+/// `Helper.version` in Swift has to be the same.
+pub const VERSION: u32 = 1;
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["listen", path] => capture::listen(path),
-        ["grant", path] => capture::grant(path),
-        _ => {
-            eprintln!("This program is started by Mother.");
-            std::process::exit(2);
-        }
+    let owner = match &arguments[..] {
+        [verb, owner] if verb == "serve" => owner.parse().ok(),
+        _ => None,
     };
-    if let Err(error) = result {
-        println!("status\tfailed\t{error}");
-        eprintln!("{error}");
+    let Some(owner) = owner else {
+        eprintln!("This program is started by launchd for Mother.");
+        std::process::exit(2);
+    };
+    if let Err(error) = capture::serve(owner) {
+        // Mother may already have hung up.
+        let _ = capture::say(&format!("failed\t{error}"));
         std::process::exit(1);
     }
 }

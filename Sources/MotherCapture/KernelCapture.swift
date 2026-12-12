@@ -35,6 +35,9 @@ public struct KernelCapture {
     public mutating func readInterfaces() -> [InterfaceReading] { reader.read() }
 
     public var packets: PacketEngine.State { engine.state }
-    /// macOS asks for an administrator's password.
+    public var hasHelper: Bool { engine.isInstalled }
+    /// macOS asks for an administrator's password if the helper has to be installed.
     public func readPackets() { engine.start() }
+    public func installHelper() { engine.install() }
+    public func removeHelper() { engine.remove() }
 }

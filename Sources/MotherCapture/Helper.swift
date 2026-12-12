@@ -1,0 +1,88 @@
+import Foundation
+
+/// `mother-engine`, installed once so that macOS does not ask for a password each time Mother starts.
+///
+/// It lies where only an administrator can change it. launchd listens on a socket that only the user who installed it can
+/// open, and starts the helper when Mother connects.
+enum Helper {
+    /// What this Mother understands. `VERSION` in `Engine/src/main.rs` has to be the same.
+    static let version = 1
+    static let label = "local.mother.engine"
+    static let program = "/Library/PrivilegedHelperTools/\(label)"
+    static let settings = "/Library/LaunchDaemons/\(label).plist"
+    static let socket = "/var/run/\(label).sock"
+
+    static var isInstalled: Bool { FileManager.default.fileExists(atPath: settings) }
+
+    /// The copy to install, beside Mother in the app.
+    static var source: URL? {
+        let here = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent()
+        return here.map { $0.appending(path: "mother-engine") }.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// What launchd needs to know.
+    static func description(owner: uid_t) throws -> String {
+        let listener: [String: Any] = ["SockPathName": socket, "SockPathOwner": Int(owner), "SockPathMode": 0o600]
+        let all: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [program, "serve", "\(owner)"],
+            "Sockets": ["Listener": listener],
+            // One helper per connection, which ends when Mother hangs up. Nothing runs in between.
+            "inetdCompatibility": ["Wait": false],
+        ]
+        return String(decoding: try PropertyListSerialization.data(fromPropertyList: all, format: .xml, options: 0), as: UTF8.self)
+    }
+
+    /// Run as root. `$1` is the program to install and `$2` the description.
+    static let install = """
+        set -e
+        umask 022
+        /bin/mkdir -p /Library/PrivilegedHelperTools
+        /usr/bin/install -o root -g wheel -m 755 "$1" "\(program).new"
+        /bin/mv -f "\(program).new" "\(program)"
+        printf %s "$2" > "\(settings).new"
+        /usr/sbin/chown root:wheel "\(settings).new"
+        /bin/chmod 644 "\(settings).new"
+        /bin/mv -f "\(settings).new" "\(settings)"
+        /bin/launchctl bootout system/\(label) 2>/dev/null || true
+        /bin/launchctl enable system/\(label)
+        # The old one may need a moment to end.
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          if /bin/launchctl bootstrap system "\(settings)" 2>/dev/null; then exit 0; fi
+          /bin/sleep 0.3
+        done
+        /bin/launchctl bootstrap system "\(settings)"
+        """
+
+    static let remove = """
+        /bin/launchctl bootout system/\(label) 2>/dev/null
+        /bin/rm -f "\(program)" "\(settings)" "\(socket)"
+        """
+
+    enum Outcome { case done, declined, failed(String) }
+
+    /// Runs a script as root, after macOS has asked for an administrator's password.
+    static func runAsRoot(_ script: String, _ arguments: [String] = [], prompt: String, then: @escaping @Sendable (Outcome) -> Void) {
+        // Everything is passed as arguments and quoted by AppleScript, never put into the script.
+        let apple = """
+            on run parts
+              set theCommand to "/bin/sh -c"
+              repeat with part in rest of parts
+                set theCommand to theCommand & " " & quoted form of part
+              end repeat
+              do shell script theCommand with prompt (item 1 of parts) with administrator privileges
+            end run
+            """
+        let process = Process(), errors = Pipe()
+        process.executableURL = URL(filePath: "/usr/bin/osascript")
+        process.arguments = ["-e", apple, prompt, script, "mother"] + arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        process.terminationHandler = { process in
+            let reason = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            if process.terminationStatus == 0 { return then(.done) }
+            then(reason.contains("-128") ? .declined : .failed(reason.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        do { try process.run() } catch { then(.failed("macOS could not ask for the password.")) }
+    }
+}

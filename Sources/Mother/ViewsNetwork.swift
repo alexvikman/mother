@@ -150,6 +150,10 @@ extension Monitor {
         let t = tracker, resolvers = t.resolvers.values.sorted { ($1.count, $0.server) < ($0.count, $1.server) }
         let total = resolvers.reduce(0) { $0 + $1.count }
         heading("Name servers", area.x, area.y, note: "\(total) lookups since start")
+        if !isSimulated {
+            let left = hasHelper ? toggle("Remove helper…", false, right: area.right, area.y, .removeHelper) - 6 : area.right
+            if case .failed = packets { _ = toggle("Reconnect", false, right: left, area.y, .readPackets) }
+        }
         func problem(_ n: Int) -> Cell { n == 0 ? ("–", Palette.tertiary) : ("\(n)", Palette.amber) }
         let height = Float(min(max(resolvers.count, 1), 6)) * Self.rowHeight + 30
         drawList(Rect(x: area.x, y: area.y + 26, w: area.w, h: height),
@@ -191,15 +195,24 @@ extension Monitor {
 
     /// Why names need a password, and the button that asks for it.
     func drawOffer(_ x: Float, _ y: Float, _ w: Float) {
+        func explain(_ lines: String...) {
+            for (i, line) in lines.enumerated() { canvas.text(line, x, y + 36 + Float(i) * 18, Palette.tertiary) }
+        }
         switch packets {
+        case .starting: canvas.text("Connecting to the helper…", x, y + 4, Palette.secondary)
         case .asking: canvas.text("Waiting for the password…", x, y + 4, Palette.secondary)
+        case .outdated:
+            _ = button("Update the helper…", x, y, .readPackets)
+            explain("The helper installed is of another version than this Mother. macOS asks for an administrator's password.")
         case .failed(let reason):
             canvas.text(canvas.fit(reason, w), x, y, Palette.amber)
-            _ = button("Try again…", x, y + 24, .readPackets)
+            let next = button(hasHelper ? "Try again" : "Try again…", x, y + 24, .readPackets)
+            if hasHelper { _ = button("Remove helper…", button("Install again…", next, y + 24, .installHelper), y + 24, .removeHelper) }
         default:
             _ = button("Show names…", x, y, .readPackets)
-            canvas.text("macOS asks for an administrator's password, each time Mother starts.", x, y + 36, Palette.tertiary)
-            canvas.text("Only opening the network for reading runs with those rights. Nothing is installed.", x, y + 54, Palette.tertiary)
+            explain("Installs a small helper. macOS asks for an administrator's password, only this once.",
+                    "The helper gives up its rights as soon as it has opened the network for reading, and ends when Mother does.",
+                    "It can be removed again in this view.")
         }
     }
 }

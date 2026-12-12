@@ -18,6 +18,8 @@ import Testing
         #expect(PacketNews(line: "secure\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443\t0304\t1301") == .secure(key, Security(version: 0x304, cipher: 0x1301)))
         #expect(PacketNews(line: "reset\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443") == .reset(key))
         #expect(PacketNews(line: "status\treading\ten0,utun3") == .reading(["en0", "utun3"]))
+        #expect(PacketNews(line: "status\treading\t") == .reading([]))
+        #expect(PacketNews(line: "status\tversion\t3") == .version(3))
         #expect(PacketNews(line: "dns\t1.1.1.1\tmissing\t12.5\tA\tno.se\t") ==
             .dns(DNSAnswer(host: "no.se", kind: "A", outcome: .notFound, latency: 12.5, server: "1.1.1.1")))
         for bad in ["", "name", "name\ttcp\tx\t99999\ty\t1\tz\ttls", "dns\t1\tok\tx\tA\tb\t", "status\tother", "junk\t1\t2\t3\t4\t5"] {

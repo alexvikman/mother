@@ -49,7 +49,8 @@ public enum PacketNews: Sendable, Equatable {
     /// Someone uses a UDP port that is open to anyone.
     case peer(Endpoints)
     case dns(DNSAnswer)
-    case waiting
+    /// Of the helper. Comes first.
+    case version(Int)
     case reading([String])
     case failed(String)
 
@@ -59,7 +60,9 @@ public enum PacketNews: Sendable, Equatable {
         switch parts[0] {
         case "status":
             switch parts[1] {
-            case "waiting": self = .waiting
+            case "version":
+                guard parts.count == 3, let version = Int(parts[2]) else { return nil }
+                self = .version(version)
             case "reading": self = .reading(parts.count > 2 ? parts[2].split(separator: ",").map(String.init) : [])
             case "failed": self = .failed(parts.count > 2 ? parts[2] : "Unknown error")
             default: return nil
@@ -168,7 +171,7 @@ public struct Annotator: Sendable {
             if names.count >= Self.mostNames { names.removeAll(keepingCapacity: true) }
             for address in answer.addresses { names[address] = answer.host }
             result.append(.dns(answer))
-        case .waiting, .reading, .failed: break
+        case .version, .reading, .failed: break
         }
     }
 

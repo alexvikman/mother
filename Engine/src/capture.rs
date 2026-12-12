@@ -1,7 +1,7 @@
 //! Reading packets from the kernel through BPF.
 //!
-//! Only opening a BPF device needs administrator rights. `grant` does that and nothing else: it runs as root for a moment,
-//! hands the open devices to `listen` and exits. `listen` looks at what strangers send, so it runs as the ordinary user.
+//! Only opening a BPF device needs administrator rights. `serve` is started by launchd as root when Mother connects. It
+//! opens the devices, gives up its rights for good and only then looks at what strangers send.
 
 use crate::{analysis::Analysis, filter};
 use std::collections::BTreeSet;
@@ -10,9 +10,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Error, Write};
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
 /// Devices without an interface, for those that appear later, such as a VPN.
@@ -37,18 +36,45 @@ fn control<T>(device: &OwnedFd, request: c_ulong, value: &mut T) -> io::Result<(
     if result < 0 { Err(Error::last_os_error()) } else { Ok(()) }
 }
 
-// MARK: - As root
+/// Talks to Mother on stdin and stdout, which launchd has made the two ends of one connection. Only `owner` is let in.
+pub fn serve(owner: u32) -> io::Result<()> {
+    let (mut user, mut group) = (0, 0);
+    // SAFETY: both pointers are valid.
+    if unsafe { libc::getpeereid(0, &mut user, &mut group) } != 0 {
+        return Err(Error::other("This program is started by launchd."));
+    }
+    if user != owner {
+        return Err(Error::other("Names are only shown to the user who installed the helper."));
+    }
+    say(&format!("version\t{}", crate::VERSION))?;
 
-pub fn grant(path: &str) -> io::Result<()> {
-    let stream = UnixStream::connect(path)?;
+    let (mut opened, mut spares) = (vec![], vec![]);
     for name in interfaces() {
         let device = open_device()?;
         if attach(&device, &name).is_ok() {
-            send(&stream, &device, &name)?;
+            opened.push((device, name));
         }
     }
     for _ in 0..SPARES {
-        send(&stream, &open_device()?, "")?;
+        spares.push(open_device()?);
+    }
+    give_up_rights()?;
+
+    // Without a network there is nothing to read yet, but one may come.
+    run(opened.into_iter().filter_map(|(device, name)| prepare(device, name)).collect(), spares)
+}
+
+/// Becomes `nobody`, who owns nothing and whom the user's other programs cannot look into.
+fn give_up_rights() -> io::Result<()> {
+    const NOBODY: u32 = -2i32 as u32;
+    // SAFETY: plain calls. The group goes first, as changing it takes the rights that the user change gives up.
+    unsafe {
+        if libc::setgroups(1, &NOBODY) != 0 || libc::setgid(NOBODY) != 0 || libc::setuid(NOBODY) != 0 {
+            return Err(Error::last_os_error());
+        }
+        if libc::setuid(0) == 0 || libc::getuid() != NOBODY || libc::geteuid() != NOBODY || libc::getegid() != NOBODY {
+            return Err(Error::other("the administrator rights could not be given up"));
+        }
     }
     Ok(())
 }
@@ -69,101 +95,10 @@ fn open_device() -> io::Result<OwnedFd> {
     Err(last)
 }
 
-// MARK: - Handing over
-
-#[repr(C)]
-struct Envelope {
-    header: libc::cmsghdr,
-    device: c_int,
-}
-
-fn message(name: &mut [u8; 16], envelope: &mut Envelope, part: &mut libc::iovec) -> libc::msghdr {
-    part.iov_base = name.as_mut_ptr().cast();
-    part.iov_len = name.len();
-    // SAFETY: all zeroes is a valid msghdr.
-    let mut m: libc::msghdr = unsafe { zeroed() };
-    m.msg_iov = part;
-    m.msg_iovlen = 1;
-    m.msg_control = (envelope as *mut Envelope).cast();
-    m.msg_controllen = size_of::<Envelope>() as u32;
-    m
-}
-
-fn send(stream: &UnixStream, device: &OwnedFd, interface: &str) -> io::Result<()> {
-    let mut name = [0; 16];
-    name[..interface.len()].copy_from_slice(interface.as_bytes());
-    let mut envelope = Envelope {
-        header: libc::cmsghdr { cmsg_len: size_of::<Envelope>() as u32, cmsg_level: libc::SOL_SOCKET, cmsg_type: libc::SCM_RIGHTS },
-        device: device.as_raw_fd(),
-    };
-    let mut part = unsafe { zeroed() };
-    let m = message(&mut name, &mut envelope, &mut part);
-    // SAFETY: the message points at values that live until the call returns.
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &m, 0) };
-    if sent < 0 { Err(Error::last_os_error()) } else { Ok(()) }
-}
-
-/// `None` when the other side is done.
-fn receive(stream: &UnixStream) -> io::Result<Option<(OwnedFd, String)>> {
-    let mut name = [0; 16];
-    // SAFETY: plain data.
-    let mut envelope: Envelope = unsafe { zeroed() };
-    let mut part = unsafe { zeroed() };
-    let mut m = message(&mut name, &mut envelope, &mut part);
-    let length = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut m, libc::MSG_WAITALL) };
-    if length < 0 {
-        return Err(Error::last_os_error());
-    }
-    if length == 0 {
-        return Ok(None);
-    }
-    let is_device = m.msg_controllen as usize >= size_of::<Envelope>() && envelope.header.cmsg_type == libc::SCM_RIGHTS;
-    if length != 16 || !is_device {
-        return Err(Error::other("unexpected message"));
-    }
-    // SAFETY: the kernel has just made this descriptor for us.
-    let device = unsafe { OwnedFd::from_raw_fd(envelope.device) };
-    let text = CStr::from_bytes_until_nul(&name).ok().and_then(|n| n.to_str().ok()).unwrap_or("");
-    Ok(Some((device, text.to_owned())))
-}
-
-// MARK: - As the ordinary user
-
 struct Source {
     device: OwnedFd,
     interface: String,
     link: usize,
-}
-
-pub fn listen(path: &str) -> io::Result<()> {
-    let listener = UnixListener::bind(path)?;
-    say("waiting")?;
-    let stream = loop {
-        if !ready(&[listener.as_raw_fd()], None)?.contains(&listener.as_raw_fd()) {
-            continue;
-        }
-        let stream = listener.accept()?.0;
-        let (mut user, mut group) = (0, 0);
-        // SAFETY: both pointers are valid.
-        let known = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) } == 0;
-        // Only root can have something worth reading.
-        if known && user == 0 {
-            break stream;
-        }
-    };
-    let (mut sources, mut spares) = (vec![], vec![]);
-    while let Some((device, interface)) = receive(&stream)? {
-        if interface.is_empty() {
-            spares.push(device);
-        } else if let Some(source) = prepare(device, interface) {
-            sources.push(source);
-        }
-    }
-    let _ = std::fs::remove_file(path);
-    if sources.is_empty() {
-        return Err(Error::other("no network to listen to"));
-    }
-    run(sources, spares)
 }
 
 fn attach(device: &OwnedFd, interface: &str) -> io::Result<()> {
@@ -196,7 +131,7 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
     let start = Instant::now();
     let mut analysis = Analysis::default();
     let mut buffer = vec![0u8; BUFFER as usize];
-    let (mut names, mut checked) = (String::new(), f64::NEG_INFINITY);
+    let (mut names, mut checked) = (None, f64::NEG_INFINITY);
     // Kinds of networks we cannot read. Trying again would only use up the spares.
     let mut unknown: Vec<String> = vec![];
     loop {
@@ -222,9 +157,9 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
             }
         }
         let current = sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>().join(",");
-        if current != names {
+        if names.as_ref() != Some(&current) {
             say(&format!("reading\t{current}"))?;
-            names = current;
+            names = Some(current);
         }
 
         let devices: Vec<RawFd> = sources.iter().map(|s| s.device.as_raw_fd()).collect();
@@ -280,7 +215,7 @@ fn records(mut b: &[u8], mut each: impl FnMut(&[u8])) {
     }
 }
 
-/// Waits until something can be read. Ends the process when the app that started it is gone.
+/// Waits until something can be read. Ends the process when Mother has hung up.
 ///
 /// Uses `select`, as `poll` does not support devices on macOS.
 fn ready(devices: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<RawFd>> {
@@ -308,9 +243,10 @@ fn ready(devices: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<RawFd>>
     }
 }
 
-fn say(status: &str) -> io::Result<()> {
-    println!("status\t{status}");
-    io::stdout().flush()
+pub fn say(status: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(out, "status\t{status}")?;
+    out.flush()
 }
 
 /// Those that are up, have an address and lead somewhere else than to this computer.
@@ -391,18 +327,6 @@ mod tests {
         for end in 0..all.len() {
             records(&all[..end], |_| {});
         }
-    }
-
-    #[test]
-    fn hands_over_devices() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let file = std::fs::File::open("/dev/null").unwrap();
-        send(&a, &file.into(), "en0").unwrap();
-        send(&a, &std::fs::File::open("/dev/zero").unwrap().into(), "").unwrap();
-        drop(a);
-        assert_eq!(receive(&b).unwrap().unwrap().1, "en0");
-        assert_eq!(receive(&b).unwrap().unwrap().1, "");
-        assert!(receive(&b).unwrap().is_none());
     }
 
     #[test]

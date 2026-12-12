@@ -75,7 +75,7 @@ final class Monitor {
         case toggleGroups, toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
-        case readPackets, timeline(Int), window(Double), toggleAddresses
+        case readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
     static let maxInput = 80
@@ -101,6 +101,7 @@ final class Monitor {
     var rehearsal: [PacketNews] = []
     /// Whether names, DNS and resets are known.
     var seesPackets: Bool { live.seesPackets }
+    var hasHelper: Bool { capture?.hasHelper ?? false }
     var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
     private var simulator: TrafficSimulator?
     private var live: ConnectionTracker
@@ -215,10 +216,11 @@ final class Monitor {
         guard capture != nil else { return }
         let before = packets
         packets = capture!.packets
-        if case .reading = packets { live.seesPackets = true }
+        if case .reading = packets { live.seesPackets = true } else if packets == .off, before != .off { live.seesPackets = false }
         if packets != before, tab != .dns {
             switch packets {
-            case .reading: say("New connections now show names.", Palette.green)
+            // It goes without saying when the helper was there from the start.
+            case .reading where before == .asking: say("New connections now show names.", Palette.green)
             case .failed(let reason): say(reason, Palette.amber)
             default: break
             }
@@ -629,6 +631,8 @@ final class Monitor {
         case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
         case .finding(let title): toggleFinding(title)
         case .readPackets: capture?.readPackets(); packets = capture?.packets ?? .off
+        case .installHelper: capture?.installHelper(); packets = capture?.packets ?? .off
+        case .removeHelper: capture?.removeHelper()
         case .timeline(let index): timeline = index
         case .window(let seconds): window = seconds
         case .toggleAddresses: showsAddresses.toggle()

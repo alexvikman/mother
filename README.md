@@ -29,12 +29,22 @@ What follows from that:
 
 ### Names, DNS and encryption
 
-The kernel does not know names, so they are read from the packets themselves. Click **Show names…** and give an administrator's password, once per launch. Connections opened after that get names.
+The kernel does not know names, so they are read from the packets themselves, which takes administrator rights. Click **Show names…** and give an administrator's password once. That installs a helper, and from then on names are there from the start. Connections that were open before Mother started stay without names.
 
-`mother-engine`, written in Rust, does the reading in two parts:
+The helper is `mother-engine`, written in Rust:
 
-- `grant` runs as root for a moment. It opens the network for reading (`/dev/bpf*`), hands that over to `listen` and exits. It never looks at a packet.
-- `listen` is an ordinary process without rights. It reads what strangers send, and ends with Mother. Nothing is installed.
+- It lies in `/Library/PrivilegedHelperTools`, where only an administrator can change it. `launchd` starts it when Mother connects, and it ends when Mother does. Nothing runs in between.
+- It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
+- Only the user who installed it can connect. Mother gets names and facts about connections, never the packets.
+
+**Remove helper…** in the DNS view takes it away, which also needs the password. So does a Mother that needs a newer helper. By hand:
+
+```bash
+sudo launchctl bootout system/local.mother.engine
+sudo rm /Library/LaunchDaemons/local.mother.engine.plist /Library/PrivilegedHelperTools/local.mother.engine
+```
+
+Two things to know. Any program you run can connect to the helper and see which names your apps ask for, as it cannot tell Mother from others without a Developer ID signature. And the helper is copied from `Mother.app` when it is installed, so install it only from a copy you trust.
 
 A filter in the kernel lets through only what can tell something: the first packets of TLS, QUIC and HTTP connections, DNS, resets and a sample of other UDP. The rest, such as a large download, is never copied to Mother.
 
@@ -42,8 +52,6 @@ A filter in the kernel lets through only what can tell something: the first pack
 - Apps that hide the name (Encrypted Client Hello) show the name of the outer server.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
 - Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
-
-As `grant` is run from inside `Mother.app`, anyone who can change that file can have their own code run as root the next time you type the password. An installed and signed helper takes that away, but needs a Developer ID.
 
 ### Countries
 
@@ -118,11 +126,11 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 .build/release/Mother --snapshot out.png --size 1512x945 --seconds 70 --keys "n /safari enter b"
 ```
 
-Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without a password. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
+Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
 - `Sources/MotherCapture`: reads real traffic from the kernel, and runs the packet engine.
-- `Engine`: `mother-engine`, which reads packets.
+- `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
 - `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
