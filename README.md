@@ -128,3 +128,7 @@ Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 
 Simulated and real traffic arrive as the same `FlowEvent`s. The network filter will do the same.
+
+## License
+
+[MIT](LICENSE)
