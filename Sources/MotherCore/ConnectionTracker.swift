@@ -14,6 +14,24 @@ public struct Connection: Sendable, Identifiable {
     /// Total rate, one sample per half second.
     public internal(set) var trend = Trend(capacity: 120)
 
+    /// Made from what was saved, a moment `ago` by the tracker's clock.
+    public init(restored flow: Flow, stats: FlowStats, status: Status, openedOn: Double, endedOn: Double, now: Double, clock: Double) {
+        self.flow = flow
+        self.stats = stats
+        self.status = status
+        self.openedOn = openedOn
+        self.endedOn = endedOn
+        openedAt = clock - (now - openedOn)
+        endedAt = clock - (now - endedOn)
+    }
+    init(flow: Flow, status: Status, openedAt: Double, openedOn: Double) {
+        self.flow = flow; self.status = status; self.openedAt = openedAt; self.openedOn = openedOn
+    }
+
+    /// Where the numbers of restored connections begin, far above what is given to new ones.
+    public static let restoredIDs: UInt64 = 1 << 48
+    public var isRestored: Bool { flow.id >= Self.restoredIDs }
+
     public var id: UInt64 { flow.id }
     public var isOpen: Bool { status == .live || status == .held }
 
@@ -200,6 +218,16 @@ public struct ConnectionTracker: Sendable {
         new.trimmed = trimmed + 1
         self = new
     }
+
+    /// Shows ended connections from earlier times in the history. They are not counted in anything else.
+    public mutating func restore(_ past: [Connection]) {
+        let room = max(Self.historyLimit - history.count, 0)
+        history = past.suffix(room) + history
+        trimmed += 1
+    }
+
+    /// Everything seen since watching started, without what was restored.
+    public var watched: [Connection] { Array(connections.values) + history.filter { !$0.isRestored } }
 
     public var openConnections: some Sequence<Connection> { connections.values.lazy.filter(\.isOpen) }
 

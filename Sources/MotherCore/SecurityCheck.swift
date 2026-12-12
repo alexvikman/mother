@@ -22,6 +22,35 @@ public enum Signature: Sendable, Equatable {
         switch self { case .apple, .appStore, .developer: true; default: false }
     }
 
+    /// For keeping what was found, as the program may be gone the next time.
+    public var code: String {
+        switch self {
+        case .apple: "apple"
+        case .appStore(let name): "store:\(name)"
+        case .developer(let name, let notarized): (notarized ? "notarized:" : "developer:") + name
+        case .other(let name): "other:\(name)"
+        case .adHoc: "adhoc"
+        case .none: "none"
+        case .broken: "broken"
+        case .unknown: "unknown"
+        }
+    }
+
+    public init(code: String) {
+        let parts = code.split(separator: ":", maxSplits: 1).map(String.init), name = parts.count > 1 ? parts[1] : ""
+        self = switch parts.first {
+        case "apple": .apple
+        case "store": .appStore(name)
+        case "notarized": .developer(name, notarized: true)
+        case "developer": .developer(name, notarized: false)
+        case "other": .other(name)
+        case "adhoc": .adHoc
+        case "none": .none
+        case "broken": .broken
+        default: .unknown
+        }
+    }
+
     public var description: String {
         switch self {
         case .apple: "Apple"
@@ -58,6 +87,41 @@ public struct ProgramFacts: Sendable, Equatable {
     public init(path: String = "", signature: Signature = .unknown) { self.path = path; self.signature = signature }
 }
 
+/// One or more connections from a program to the same place.
+public struct Contact: Sendable {
+    /// One of them, standing in for the rest.
+    public var flow: Flow
+    public var count = 1, open = 0
+    public var down = 0.0, up = 0.0
+    /// When they were opened, in seconds since 1970. Only the latest ones, when there are very many.
+    public var times: [Double]
+    public var first: Double, last: Double
+    /// Whether a name would have been known, had there been one.
+    public var couldBeNamed = false
+
+    public init(flow: Flow, count: Int, down: Double, up: Double, times: [Double], first: Double, last: Double, couldBeNamed: Bool) {
+        self.flow = flow; self.count = count; self.down = down; self.up = up
+        self.times = times; self.first = first; self.last = last; self.couldBeNamed = couldBeNamed
+    }
+
+    /// Puts together what went to the same place.
+    public mutating func add(_ other: Contact) {
+        count += other.count; open += other.open; down += other.down; up += other.up
+        times += other.times
+        first = min(first, other.first); last = max(last, other.last)
+        couldBeNamed = couldBeNamed && other.couldBeNamed
+    }
+
+    public init(_ c: Connection, in tracker: ConnectionTracker) {
+        flow = c.flow
+        open = c.isOpen ? 1 : 0
+        down = c.stats.bytesIn; up = c.stats.bytesOut
+        times = [c.openedOn]; first = c.openedOn; last = c.openedOn
+        // Names are only known for what was opened while packets were read.
+        couldBeNamed = tracker.seesPackets && c.openedOn > tracker.since + 5
+    }
+}
+
 /// Something that macOS starts by itself, at login or when the Mac starts.
 public struct StartupItem: Sendable, Equatable {
     public let label: String, file: String, program: String
@@ -90,11 +154,13 @@ public struct SecurityCheck {
     public let tracker: ConnectionTracker
     public let listeners: [Listener]
     public let startup: [StartupItem]
+    /// From before watching started.
+    public let past: [Contact]
     /// By path and process id. The id is 0 for what is not running.
     public let facts: (String, Int32) -> ProgramFacts
 
-    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], facts: @escaping (String, Int32) -> ProgramFacts) {
-        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.facts = facts
+    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], past: [Contact] = [], facts: @escaping (String, Int32) -> ProgramFacts) {
+        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.past = past; self.facts = facts
     }
 
     // MARK: - Kinds of programs
@@ -155,19 +221,19 @@ public struct SecurityCheck {
     private struct Program {
         let app: String, process: String, path: String
         var pids: Set<Int32> = []
-        var connections: [Connection] = []
+        var contacts: [Contact] = []
         var listeners: [Listener] = []
         /// Reached out of the local network.
-        var outside: [Connection] { connections.filter { !$0.flow.ip.isEmpty && !$0.flow.isNearby } }
+        var outside: [Contact] { contacts.filter { !$0.flow.ip.isEmpty && !$0.flow.isNearby } }
     }
 
     /// The most serious first.
     public func run() -> [Sign] {
         var programs: [String: Program] = [:]
         func key(_ path: String, _ process: String) -> String { path.isEmpty ? "?" + process : path }
-        for c in Array(tracker.connections.values) + tracker.history {
+        for c in tracker.watched.map({ Contact($0, in: tracker) }) + past {
             let f = c.flow
-            programs[key(f.path, f.process), default: Program(app: f.app, process: f.process, path: f.path)].connections.append(c)
+            programs[key(f.path, f.process), default: Program(app: f.app, process: f.process, path: f.path)].contacts.append(c)
             programs[key(f.path, f.process)]!.pids.insert(f.pid)
         }
         for l in listeners {
@@ -186,7 +252,8 @@ public struct SecurityCheck {
         func add(_ level: Sign.Level, _ title: String, _ evidence: [String], _ meaning: String) {
             signs.append(Sign(level: level, title: title, app: p.app, path: p.path, evidence: evidence, meaning: meaning))
         }
-        let all = p.pids.sorted().map { facts(p.path, $0) }, f = all.first { $0.isRunning } ?? all.first ?? ProgramFacts()
+        // Programs that run often have had many numbers. Only the latest can be running still.
+        let all = p.pids.sorted().suffix(200).map { facts(p.path, $0) }, f = all.first { $0.isRunning } ?? all.first ?? ProgramFacts()
         let outside = p.outside, kind = Self.kind(p.process), isTrusted = f.signature.isTrusted
         let isShell = Self.shells.contains(kind), isInterpreter = Self.interpreters.contains(kind)
         let places = Self.summary(outside)
@@ -221,17 +288,16 @@ public struct SecurityCheck {
             add(isTrusted ? .low : .high, "Connects to a port that is common for remote control", Self.summary(odd) + origin, "Tools for taking over computers, Tor and IRC use these ports. So do some games and development servers.")
         }
         for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) where f.signature != .apple {
-            guard let rhythm = Self.interval(of: contacts.map(\.openedOn)) else { continue }
+            guard let rhythm = Self.interval(of: contacts.flatMap(\.times)) else { continue }
             add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, every \(Self.duration(rhythm.seconds))"] + origin,
                 "Back doors call home on a schedule to ask for orders. So do update checks, monitoring and apps that fetch news.")
         }
-        // Names are only known for what was opened while packets were read.
-        let nameless = outside.filter { $0.flow.host == nil && $0.flow.transport == .tcp && $0.openedOn > tracker.since + 5 && $0.stats.bytesIn > 0 }
-        if tracker.seesPackets, !isTrusted, !nameless.isEmpty {
+        let nameless = outside.filter { $0.flow.host == nil && $0.flow.transport == .tcp && $0.couldBeNamed && $0.down > 0 }
+        if !isTrusted, !nameless.isEmpty {
             add(.medium, "Connects to bare addresses, without a name", Self.summary(nameless) + origin, "Ordinary services have names. Malware often skips them, but so do file sharing, VPNs and some developer tools.")
         }
         for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) {
-            let up = contacts.reduce(0) { $0 + $1.stats.bytesOut }, down = contacts.reduce(0) { $0 + $1.stats.bytesIn }
+            let up = contacts.reduce(0) { $0 + $1.up }, down = contacts.reduce(0) { $0 + $1.down }
             guard up > 50_000_000, up > down * 5 else { continue }
             add(isTrusted ? .low : .medium, "Has sent far more than it has received", ["\(place): \(Self.megabytes(up)) sent, \(Self.megabytes(down)) received"] + origin,
                 "Stolen files leave this way. So do backups, synced folders, video calls and uploads you have made yourself.")
@@ -239,7 +305,7 @@ public struct SecurityCheck {
 
         // Who can reach it
         let open = p.listeners.filter { $0.reach != .thisMac }, ports = Set(open.filter { $0.transport == .tcp }.map(\.port))
-        let visitors = outside.filter { $0.flow.transport == .tcp && ports.contains($0.flow.localPort) && $0.stats.bytesIn > 0 }
+        let visitors = outside.filter { $0.flow.transport == .tcp && ports.contains($0.flow.localPort) && $0.down > 0 }
         if !visitors.isEmpty {
             add(.high, "Someone on the internet has connected to this Mac", visitors.prefix(8).map { "\($0.flow.remoteAddress) \($0.flow.country) to port \($0.flow.localPort)" } + origin,
                 "This is only right if you run a server that others are meant to reach.")
@@ -313,12 +379,14 @@ public struct SecurityCheck {
     // MARK: - Words
 
     /// The places that have been used most, one line each.
-    static func summary(_ connections: [Connection]) -> [String] {
-        let places = Dictionary(grouping: connections) { "\($0.flow.endpoint)\($0.flow.country.isEmpty ? "" : " (\($0.flow.country))")" }
-            .sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+    static func summary(_ contacts: [Contact]) -> [String] {
+        func count(_ items: [Contact]) -> Int { items.reduce(0) { $0 + $1.count } }
+        let places = Dictionary(grouping: contacts) { "\($0.flow.endpoint)\($0.flow.country.isEmpty ? "" : " (\($0.flow.country))")" }
+            .sorted { (count($1.value), $0.key) < (count($0.value), $1.key) }
         return places.prefix(6).map { place, items in
-            let open = items.filter(\.isOpen).count
-            return "\(place): \(items.count) connection\(items.count == 1 ? "" : "s"), \(open) open"
+            let open = items.reduce(0) { $0 + $1.open }, all = count(items)
+            let last = open > 0 ? "\(open) open" : "last " + Date(timeIntervalSince1970: items.map(\.last).max() ?? 0).formatted(.iso8601.year().month().day().dateSeparator(.dash))
+            return "\(place): \(all) connection\(all == 1 ? "" : "s"), \(last)"
         } + (places.count > 6 ? ["and \(places.count - 6) more places"] : [])
     }
 

@@ -75,7 +75,7 @@ final class Monitor {
         case toggleGroups, toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
-        case readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
+        case savedHistory, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
     static let maxInput = 80
@@ -89,6 +89,7 @@ final class Monitor {
     /// Called when there is something new to draw.
     var onChange: (() -> Void)?
     var onCopy: ((String) -> Void)?
+    var onSavedHistory: (() -> Void)?
 
     // Traffic
     /// One of these is running: real traffic, which cannot be blocked yet, or made-up traffic, which can.
@@ -96,6 +97,10 @@ final class Monitor {
     private(set) var listeners: [Listener] = []
     private(set) var interfaces = InterfaceTracker(step: 1)
     private var sinceInterfaces = 0.0
+    /// Where real traffic is saved. Nil when trying things out.
+    private var archive: Archive?
+    private var sinceSaved = 0.0, saves = 0
+    private(set) var archiveTrouble: String?
     private(set) var packets = PacketEngine.State.off
     /// Stands in for the packet engine when trying things out.
     var rehearsal: [PacketNews] = []
@@ -206,9 +211,49 @@ final class Monitor {
         rehearsal.removeAll()
         readNetwork(sinceSimulation)
         live.advance(sinceSimulation)
+        save(sinceSimulation)
         if let held, held.id != before { heldSince = live.clock }
         sinceSimulation = 0
         if let message, message.until < live.clock { self.message = nil }
+        isDirty = true
+    }
+
+    /// Saves from now on, and fetches what was saved before into the history.
+    func keep(in archive: Archive) {
+        self.archive = archive
+        archive.latest(ConnectionTracker.historyLimit, clock: live.clock) { [weak self] past in Task { @MainActor in self?.restore(past) } }
+    }
+
+    private func restore(_ past: [Connection]) {
+        live.restore(past)
+        isDirty = true
+    }
+
+    private func save(_ dt: Double) {
+        guard let archive else { return }
+        sinceSaved += dt
+        // Soon after the start as well, so that little is lost if it ends abruptly.
+        if sinceSaved >= 30 {
+            sinceSaved = 0
+            archive.save(live, open: saves % 10 == 0)
+            saves += 1
+        }
+        let before = archiveTrouble
+        archiveTrouble = archive.trouble
+        if let archiveTrouble, archiveTrouble != before { say(archiveTrouble, Palette.amber) }
+    }
+
+    /// The last thing that happens.
+    func saveEverything() {
+        archive?.save(live, open: true)
+        archive?.finish()
+    }
+
+    /// Takes away what was restored, after the file has been erased.
+    func forgetHistory() {
+        snapshot = nil
+        live.clear()
+        historyCache = HistoryCache()
         isDirty = true
     }
 
@@ -253,6 +298,7 @@ final class Monitor {
     private func receive(_ events: [FlowEvent], quiet: Bool) {
         for event in events {
             live.handle(event)
+            if case .dns(let answer) = event { archive?.add(answer, at: live.date) }
             guard !quiet else { continue }
             switch event {
             case .opened(let flow): record("Opened", flow, Palette.tertiary)
@@ -530,6 +576,7 @@ final class Monitor {
     /// Counts from now on. Open connections, rules and settings stay.
     private func clear() {
         snapshot = nil
+        archive?.saveAndRestart(live)
         live.clear()
         interfaces.clear()
         historyCache = HistoryCache()
@@ -639,6 +686,7 @@ final class Monitor {
         case .interface(let name): interface = name; followSelection = true
         case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
         case .finding(let title): toggleFinding(title)
+        case .savedHistory: onSavedHistory?()
         case .readPackets: capture?.readPackets(); packets = capture?.packets ?? .off
         case .installHelper: capture?.installHelper(); packets = capture?.packets ?? .off
         case .removeHelper: capture?.removeHelper()

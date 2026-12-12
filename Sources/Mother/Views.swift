@@ -211,7 +211,8 @@ extension Monitor {
         let table = Rect(x: area.x, y: area.y + 26, w: area.w - side - 40, h: area.h - 26)
         let x = toggle("History", showsHistory, right: table.right, area.y, .toggleHistory)
         let left = toggle("Group by app", isGrouped, right: x - 6, area.y, .toggleGroups)
-        if !isSimulated, !seesPackets { _ = toggle("Show names…", false, right: left - 6, area.y, .readPackets) }
+        let names = !isSimulated && !seesPackets ? toggle("Show names…", false, right: left - 6, area.y, .readPackets) : left
+        if !isSimulated, showsHistory { _ = toggle(archiveTrouble == nil ? "Saved…" : "Not saved…", false, right: names - 6, area.y, .savedHistory) }
         drawTable(isGrouped ? grouped(list) : list.map { .connection($0, nested: false) }, table)
         canvas.fill(Rect(x: area.right - side - 20, y: area.y, w: 1, h: area.h), Palette.line)
         drawSystem(Rect(x: area.right - side, y: area.y, w: side, h: area.h))

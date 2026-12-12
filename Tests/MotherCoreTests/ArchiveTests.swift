@@ -1,0 +1,293 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import MotherCapture
+@testable import MotherCore
+
+@Suite struct ArchiveTests {
+    private final class Keys: @unchecked Sendable {
+        var key: SymmetricKey?, isRefused = false
+        var store: KeyStore {
+            KeyStore {
+                if self.isRefused { throw KeyStore.Refused() }
+                return self.key
+            } make: { self.key = SymmetricKey(size: .bits256); return self.key! }
+        }
+    }
+    private let folder = NSTemporaryDirectory() + "mother-\(UUID().uuidString)", keys = Keys()
+    private var path: String { folder + "/history.sqlite" }
+    private let now = Date().timeIntervalSince1970
+
+    private func archive(session: Int64 = 1, _ signature: Signature = .adHoc) -> Archive { Archive(path: path, keys: keys.store, session: session) { _ in signature } }
+    private func reader() throws -> ArchiveReader { try openReader() }
+    private func openReader() throws -> ArchiveReader {
+        let key = try #require(keys.key), reader = try ArchiveReader(path, Sealer(key))
+        return try #require(reader)
+    }
+    private func tracker(at date: Double) -> ConnectionTracker {
+        var t = ConnectionTracker(step: 1, seesPackets: true)
+        t.date = date
+        return t
+    }
+    private func flow(_ id: UInt64, _ host: String? = "secret-site.example", app: String = "Hush", pid: Int32 = 7, ip: String = "9.8.7.6", port: UInt16 = 443, localPort: UInt16 = 50_000) -> Flow {
+        Flow(id: id, app: app, process: app + "Helper", pid: pid, transport: .tcp, proto: .https, host: host, ip: ip, port: port, localPort: localPort, country: "SE",
+             path: "/opt/hidden/\(app)", security: Security(version: 0x0304, cipher: 0x1302))
+    }
+    private func all(_ r: ArchiveReader) throws -> [Connection] {
+        var all: [Connection] = []
+        try r.connections(from: 0, to: .greatestFiniteMagnitude, now: now) { all.append($0); return true }
+        return all
+    }
+    private func clean() { try? FileManager.default.removeItem(atPath: folder) }
+
+    @Test func savesAndGivesBack() throws {
+        defer { clean() }
+        let a = archive()
+        var t = tracker(at: now - 100)
+        t.handle(.opened(flow(1))); t.handle(.opened(flow(2, "open.example", localPort: 50_001)))
+        var stats = FlowStats(); stats.bytesIn = 1234; stats.bytesOut = 56
+        t.handle(.updated(1, stats)); t.handle(.closed(1, .reset))
+        for _ in 0..<15 { t.date += 1; t.advance(1) }
+        #expect(t.archived == 1)
+        a.add(DNSAnswer(host: "asked.example", outcome: .notFound, latency: 3, server: "1.1.1.1", addresses: ["4.4.4.4"]), at: now)
+        a.save(t, open: true); a.save(t, open: true)
+        #expect(a.finish(seconds: 10) && a.trouble == nil)
+        let saved = try all(reader())
+        #expect(saved.count == 2, "Saving twice does not make two")
+        let first = try #require(saved.first { $0.flow.host == "secret-site.example" })
+        #expect(first.flow.app == "Hush" && first.flow.process == "HushHelper" && first.flow.path == "/opt/hidden/Hush" && first.flow.ip == "9.8.7.6" && first.flow.country == "SE")
+        #expect(first.status == .closed(.reset) && first.stats.bytesIn == 1234 && first.stats.bytesOut == 56 && first.flow.security == flow(1).security && first.isRestored)
+        #expect(abs(first.openedOn - (now - 100)) < 0.01)
+        var names: [String] = []
+        try reader().lookups(from: 0, to: .greatestFiniteMagnitude) { time, answer in names.append("\(answer.host) \(answer.outcome.rawValue) \(answer.addresses)"); return true }
+        #expect(names == ["asked.example No such name [\"4.4.4.4\"]"])
+        #expect(try reader().programs().map(\.signature) == [.adHoc])
+    }
+
+    @Test func nobodyElseCanReadNames() throws {
+        defer { clean() }
+        let a = archive()
+        var t = tracker(at: now)
+        t.handle(.opened(flow(1)))
+        a.add(DNSAnswer(host: "asked.example", outcome: .ok, latency: 3, server: "1.1.1.1", addresses: ["4.4.4.4"]), at: now)
+        a.save(t, open: true)
+        a.remember(Asker(identity: "team:X:claude", name: "claude", signature: ""), mayRead: true)
+        #expect(a.finish(seconds: 10))
+        for file in try FileManager.default.contentsOfDirectory(atPath: folder) {
+            let data = try Data(contentsOf: URL(filePath: folder + "/" + file))
+            for secret in ["secret-site", "Hush", "hidden", "9.8.7.6", "asked.example", "4.4.4.4", "claude"] { #expect(data.range(of: Data(secret.utf8)) == nil, "\(secret) can be read in \(file)") }
+            #expect(try FileManager.default.attributesOfItem(atPath: folder + "/" + file)[.posixPermissions] as? Int == 0o600)
+        }
+        let stranger = try #require(try ArchiveReader(path, Sealer(SymmetricKey(size: .bits256))))
+        #expect(try all(stranger).allSatisfy { $0.flow.host == nil && $0.flow.app.isEmpty && $0.flow.ip.isEmpty })
+    }
+
+    @Test func canBeReadWhenMotherIsClosed() throws {
+        defer { clean() }
+        do {
+            let a = archive()
+            var t = tracker(at: now)
+            t.handle(.opened(flow(1)))
+            a.save(t, open: true)
+            #expect(a.finish(seconds: 10))
+        }
+        // The extra files may be left behind or not.
+        for end in ["", "-shm"] {
+            if !end.isEmpty { try? FileManager.default.removeItem(atPath: path + end) }
+            let r = try reader()
+            try r.leaveOut([], session: 0)
+            #expect(try all(r).map(\.flow.host) == ["secret-site.example"])
+        }
+    }
+
+    @Test func survivesARestart() throws {
+        defer { clean() }
+        var t = tracker(at: now - 100)
+        t.handle(.opened(flow(1))); t.handle(.opened(flow(2, "gone.example", localPort: 50_001)))
+        let first = archive(session: 1)
+        first.save(t, open: true)
+        #expect(first.finish(seconds: 10))
+        // Mother starts again. One is still open, with another number. The other ended in between.
+        var u = tracker(at: now)
+        u.handle(.existing(flow(9), FlowStats(), age: 100))
+        let second = archive(session: Int64(now * 1000))
+        let r = try reader()
+        try r.leaveOut(u.watched, session: second.session)
+        #expect(try all(r).map(\.flow.host) == ["gone.example"], "Not again what is being watched")
+        second.save(u, open: true)
+        #expect(second.finish(seconds: 10))
+        #expect(try all(reader()).count == 2)
+        u.restore(try reader().latest(5000, before: second.session, clock: u.clock))
+        #expect(u.history.contains { $0.flow.host == "gone.example" } && !u.watched.contains { $0.isRestored } && u.processes["Hush"]?.connections == 1)
+        // Restored ones are not saved as new.
+        let before = try all(reader()).count
+        second.save(u, open: true)
+        #expect(second.finish(seconds: 10))
+        #expect(try all(reader()).count == before)
+    }
+
+    @Test func forgetsAfterThirtyDays() throws {
+        defer { clean() }
+        let a = archive()
+        var old = tracker(at: now - 31 * 86400)
+        old.handle(.opened(flow(1, app: "Old"))); old.handle(.closed(1, .finished))
+        a.add(DNSAnswer(host: "old.example", outcome: .ok, latency: 1), at: now - 31 * 86400)
+        a.save(old, open: true)
+        var new = tracker(at: now)
+        new.handle(.opened(flow(2, app: "New")))
+        a.save(new, open: true)
+        #expect(a.finish(seconds: 10))
+        #expect(try all(reader()).map(\.flow.app) == ["New"])
+        #expect(try reader().programs().map(\.app) == ["New"])
+        var lookups = 0
+        try reader().lookups(from: 0, to: .greatestFiniteMagnitude) { _, _ in lookups += 1; return true }
+        #expect(lookups == 0)
+    }
+
+    @Test func erasesForGood() throws {
+        defer { clean() }
+        let a = archive()
+        var t = tracker(at: now)
+        t.handle(.opened(flow(1)))
+        a.save(t, open: true)
+        a.remember(Asker(identity: "x", name: "x", signature: ""), mayRead: true)
+        #expect(a.finish(seconds: 10))
+        let old = try #require(keys.key)
+        a.erase()
+        #expect(a.finish(seconds: 10) && a.trouble == nil)
+        #expect(keys.key != old)
+        #expect(try all(reader()).isEmpty)
+        #expect(try reader().allowed.isEmpty)
+        t.clear()
+        a.save(t, open: true)
+        #expect(a.finish(seconds: 10))
+        #expect(try all(reader()).count == 1, "Goes on saving")
+    }
+
+    @Test func startsOverWithoutItsKey() throws {
+        defer { clean() }
+        var t = tracker(at: now)
+        t.handle(.opened(flow(1)))
+        for change in [{ keys.key = nil }, { keys.key = SymmetricKey(size: .bits256) }] {
+            let a = archive()
+            a.save(t, open: true)
+            #expect(a.finish(seconds: 10))
+            change()
+            let b = archive()
+            #expect(b.finish(seconds: 10) && b.trouble == nil)
+            #expect(try all(reader()).isEmpty)
+        }
+    }
+
+    @Test func aNoLosesNothing() throws {
+        defer { clean() }
+        var t = tracker(at: now)
+        t.handle(.opened(flow(1)))
+        let a = archive()
+        a.save(t, open: true)
+        #expect(a.finish(seconds: 10))
+        keys.isRefused = true
+        let b = archive(session: 2)
+        b.save(t, open: true)
+        #expect(b.finish(seconds: 10) && b.trouble != nil && b.reader() == nil)
+        keys.isRefused = false
+        b.tryAgain()
+        #expect(b.finish(seconds: 10) && b.trouble == nil)
+        #expect(try all(reader()).count == 1)
+    }
+
+    @Test func onlyThoseAllowedMayRead() throws {
+        defer { clean() }
+        let a = archive(), claude = Asker(identity: "team:X:claude", name: "claude", signature: ""), other = Asker(identity: "file:1234", name: "claude", signature: "")
+        a.remember(claude, mayRead: true)
+        #expect(a.finish(seconds: 10))
+        #expect(try reader().mayRead(claude) == true)
+        #expect(try reader().mayRead(other) == nil, "A name is not enough")
+        a.remember(claude, mayRead: false)
+        #expect(a.finish(seconds: 10))
+        #expect(try reader().mayRead(claude) == false)
+        // Someone who writes yes without the key gets nowhere.
+        let forger = Sealer(SymmetricKey(size: .bits256)), file = try Database(path)
+        try file.run("INSERT INTO askers VALUES(?, ?)", [.data(Sealer(keys.key!).mark([other.identity], "askers")), .data(forger.close([other.identity, "claude", "yes"], "askers"))])
+        #expect(try reader().mayRead(other) == nil)
+        a.forgetAskers()
+        #expect(a.finish(seconds: 10))
+        #expect(try reader().mayRead(claude) == nil)
+    }
+
+    @Test func knowsWhoIsAsking() throws {
+        // Run straight from a shell: the one who asks is told by its signature, and a shell is never enough.
+        let sleep = Process()
+        sleep.executableURL = URL(filePath: "/bin/sleep"); sleep.arguments = ["20"]
+        try sleep.run()
+        defer { sleep.terminate() }
+        usleep(200_000)
+        let asker = try #require(Asker.of(sleep.processIdentifier))
+        #expect(asker.identity == "apple:com.apple.sleep" && asker.name == "sleep" && asker.signature == "Apple")
+        let shell = Process()
+        shell.executableURL = URL(filePath: "/bin/sh"); shell.arguments = ["-c", "sleep 20; true"]
+        try shell.run()
+        defer { shell.terminate() }
+        usleep(200_000)
+        #expect(Asker.of(shell.processIdentifier) == nil)
+        #expect(Asker.of(1) == nil)
+    }
+
+    @Test func asksTheUserFirst() throws {
+        defer { clean() }
+        let a = archive(), socket = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))/ask.sock"
+        var past = tracker(at: now - 86400)
+        past.handle(.opened(flow(1, "yesterday.example"))); past.handle(.closed(1, .finished))
+        a.save(past, open: true)
+        #expect(a.finish(seconds: 10))
+        var t = tracker(at: now)
+        t.handle(.opened(flow(5, "today.example", localPort: 50_009)))
+        let w = Watch(tracker: t, listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
+        final class Asked: @unchecked Sendable { var all: [Asker] = [] }
+        let asked = Asked()
+        let desk = try #require(InquiryDesk(path: socket, inquiry: Inquiry { [] }, archive: a, wantsToRead: { asked.all.append($0) }) { w })
+        defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (socket as NSString).deletingLastPathComponent) } }
+        func ask(_ tool: String, _ arguments: [String: Any] = [:]) throws -> String { try #require(InquiryDesk.ask(socket, tool, arguments)).get() }
+        let earlier: [String: Any] = ["from": "2020-01-01"]
+        #expect(try ask("network_overview").contains("today.example") == false && asked.all.isEmpty, "Only asks when it matters")
+        let before = try ask("list_connections", earlier)
+        #expect(before.contains("today.example") && !before.contains("yesterday.example") && before.contains("asking the user"))
+        a.remember(try #require(asked.all.first), mayRead: false)
+        #expect(a.finish(seconds: 10))
+        #expect(try !ask("list_connections", earlier).contains("yesterday.example"))
+        #expect(throws: Inquiry.Mistake.self) { try ask("history") }
+        a.remember(asked.all[0], mayRead: true)
+        #expect(a.finish(seconds: 10))
+        let after = try ask("list_connections", earlier)
+        #expect(after.contains("today.example") && after.contains("yesterday.example") && asked.all.count == 1)
+        #expect(try ask("list_connections", ["from": "2020-01-01", "to": "2020-01-02"]).contains("\"matching\":0"))
+        #expect(try ask("inspect_program", ["name": "hush"]).contains("yesterday.example"))
+        #expect(try ask("history", ["from": "2020-01-01"]).contains("\"first_seen_in_period_count\":1"))
+        #expect(throws: Inquiry.Mistake.self) { try ask("history", ["from": "last tuesday"]) }
+    }
+
+    @Test func findsABackDoorThatHasGone() throws {
+        defer { clean() }
+        let a = archive()
+        var t = tracker(at: now - 20 * 86400)
+        // Every six hours, and then it deleted itself.
+        for i in 0..<40 {
+            t.handle(.opened(flow(UInt64(i + 1), "home.example", app: "updater", pid: Int32(100 + i), localPort: UInt16(50_000 + i))))
+            t.handle(.closed(UInt64(i + 1), .finished))
+            t.date += 6 * 3600; t.advance(20)
+        }
+        a.save(t, open: true)
+        #expect(a.finish(seconds: 10))
+        let quiet = Watch(tracker: tracker(at: now), listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
+        let text = try Inquiry { [] }.answer("security_check", [:], quiet, past: .open(reader()))
+        #expect(text.contains("Calls the same place at a steady interval") && text.contains("40 times, every 360 min") && text.contains("Nobody vouches"))
+        #expect(try !Inquiry { [] }.answer("security_check", [:], quiet).contains("home.example"))
+    }
+
+    @Test func readsTimes() throws {
+        let day = try #require(Inquiry.date("2026-01-31", isEnd: false))
+        #expect(Inquiry.date("2026-01-31", isEnd: true) == day + 86400 && Inquiry.date("2026-01-31T22:00", isEnd: false) == day + 22 * 3600)
+        #expect(Inquiry.date("2026-01-31T12:00:00Z", isEnd: false) == 1_769_860_800)
+        #expect(Inquiry.date("yesterday", isEnd: false) == nil)
+    }
+}

@@ -15,6 +15,15 @@ public struct Watch: Sendable {
     }
 }
 
+/// What was saved before watching started, if the one asking may have it.
+enum Past {
+    case open(ArchiveReader)
+    /// Why not.
+    case closed(String)
+    case none
+    var reader: ArchiveReader? { if case .open(let reader) = self { reader } else { nil } }
+}
+
 /// Answers questions about the traffic in JSON, for AI assistants. It can only look, never change anything.
 public final class Inquiry {
     public struct Mistake: Error, CustomStringConvertible { public let description: String }
@@ -29,6 +38,8 @@ public final class Inquiry {
     static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: pid:. "
         + "Every term has to match, ! leaves out, quotes hold spaces and /.../ is a regular expression. Example: process:safari !country:us"
 
+    static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
+
     static let tools = [
         Tool(name: "security_check", title: "Look for signs of intrusion",
              description: "Looks for signs of back doors, malware and unwanted remote access on this Mac: who signed each program that uses the network, where it runs from, "
@@ -37,17 +48,20 @@ public final class Inquiry {
         Tool(name: "network_overview", title: "Overview of the network",
              description: "What is going on right now and since watching started: busiest apps, countries, network interfaces and health."),
         Tool(name: "list_connections", title: "List connections",
-             description: "Connections of apps on this Mac, open and ended, with destination, country, encryption and traffic.",
+             description: "Connections of apps on this Mac, open and ended, with destination, country, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
              parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
-                          ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")]),
+                          ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
+        Tool(name: "history", title: "Look back",
+             description: "Summary of a period up to 30 days back: traffic per day, programs that were seen for the first time, and those that used the network most. "
+                + "For questions such as \"what is new this week?\" and \"what happened last night?\". The last 7 days unless told otherwise.", parameters: periodHelp),
         Tool(name: "inspect_program", title: "Inspect a program",
-             description: "Everything known about one app or process: file, signature, what started it, whether it starts by itself, where it connects and how regularly, and its open ports.",
+             description: "Everything known about one app or process: file, signature, what started it, whether it starts by itself, where it connects and how regularly, and its open ports. Looks at all that is saved, also for programs that have been deleted.",
              parameters: [("name", "string", "Name of the app or process, or part of it."), ("pid", "integer", "Process id, instead of a name.")]),
         Tool(name: "list_open_ports", title: "List open ports",
              description: "Ports that programs on this Mac have open, who can reach them and who signed the program."),
         Tool(name: "dns_lookups", title: "List DNS lookups",
-             description: "Names that have been looked up: the latest, the most common and those that failed. It is not known which app asked. Needs Mother's helper.",
-             parameters: [("contains", "string", "Only names with this in them."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")]),
+             description: "Names that have been looked up: the latest, the most common and those that failed. It is not known which app asked. The last 24 hours unless told otherwise, and up to 30 days back. Needs Mother's helper.",
+             parameters: [("contains", "string", "Only names with this in them."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
     ]
 
     /// How to use the tools, given to the assistant when it connects.
@@ -56,6 +70,8 @@ public final class Inquiry {
         For questions about hacking, back doors or malware, call security_check, then inspect_program and list_connections for whatever stands out. \
         Say what was found, how likely an innocent explanation is and what to check next. Never say that the Mac is clean: say that no signs were seen, \
         for how long Mother has watched and what it cannot see. If Mother has only watched for a short time, say so and suggest leaving it open.
+        Mother saves what it sees for 30 days. Under watching, history says how far back the answer goes, or why what is saved is not part of it. \
+        If Mother is asking the user for permission, tell them to answer in Mother's window, and then ask again.
         Keep apart what was observed, what it may mean and what is only unfamiliar. Let the answer be as calm or as serious as the evidence, and begin with the conclusion.
         - An address or country you do not recognise is not a sign. Large services move between addresses all the time, and your knowledge of who has which is old. \
         Before calling a destination wrong, verify it, for example that its certificate is valid for the name. If you cannot, say that it is unverified, not that it is suspicious.
@@ -74,36 +90,83 @@ public final class Inquiry {
     init(startup: @escaping () -> [StartupItem]) { self.startup = startup }
 
     /// The answer as JSON.
-    public func answer(_ tool: String, _ arguments: [String: Any], _ w: Watch) throws -> String {
+    public func answer(_ tool: String, _ arguments: [String: Any], _ w: Watch) throws -> String { try answer(tool, arguments, w, past: .none) }
+
+    static func usesHistory(_ tool: String) -> Bool { !["network_overview", "list_open_ports"].contains(tool) }
+
+    func answer(_ tool: String, _ arguments: [String: Any], _ w: Watch, past: Past) throws -> String {
         var result: Object = switch tool {
-        case "security_check": check(w)
+        case "security_check": try check(w, past.reader)
         case "network_overview": overview(w)
-        case "list_connections": try connections(w, arguments)
-        case "inspect_program": try inspect(w, arguments)
+        case "list_connections": try connections(w, arguments, past.reader)
+        case "history": try history(w, arguments, past)
+        case "inspect_program": try inspect(w, arguments, past.reader)
         case "list_open_ports": ["ports": ports(w.listeners)]
-        case "dns_lookups": try lookups(w, arguments)
+        case "dns_lookups": try lookups(w, arguments, past.reader)
         default: throw Mistake(description: "There is no tool named \(tool)")
         }
-        result["watching"] = watching(w)
+        result["watching"] = watching(w, past)
         return String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
 
     // MARK: - Tools
 
-    private func watching(_ w: Watch) -> Object {
+    private func watching(_ w: Watch, _ past: Past) -> Object {
         let names = switch w.engine {
         case .reading: "Names, DNS and encryption are known for connections opened since then"
         default: "Mother's helper is not running, so domain names, DNS and encryption are not known. Open Mother and choose Show names… to turn it on"
         }
-        return ["by": w.source, "since": Self.time(w.tracker.since), "seconds": Int(w.tracker.date - w.tracker.since), "names": names]
+        var o: Object = ["by": w.source, "since": Self.time(w.tracker.since), "seconds": Int(w.tracker.date - w.tracker.since), "names": names]
+        switch past {
+        case .open(let reader): o["history"] = reader.since.map { "Also what was saved earlier, from \(Self.time($0)). Only while Mother was open" } ?? "Nothing has been saved yet"
+        case .closed(let reason): o["history"] = reason
+        case .none: break
+        }
+        return o
     }
 
-    private func check(_ w: Watch) -> Object {
-        let items = startup()
-        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, facts: inspector.facts).run()
-        let programs = Set((Array(w.tracker.connections.values) + w.tracker.history).map(\.flow.path)).union(w.listeners.map(\.path))
+    /// The period asked for, in seconds since 1970.
+    private func period(_ arguments: [String: Any], _ w: Watch, days: Double) throws -> ClosedRange<Double> {
+        func read(_ name: String, isEnd: Bool) throws -> Double? {
+            guard let text = arguments[name] as? String, !text.isEmpty else { return nil }
+            guard let time = Self.date(text, isEnd: isEnd) else { throw Mistake(description: "\(name) has to be a date or a time, such as 2026-01-31 or 2026-01-31T22:00") }
+            return time
+        }
+        let to = try read("to", isEnd: true) ?? max(w.tracker.date, w.tracker.since), from = try read("from", isEnd: false) ?? to - days * 86400
+        guard from <= to else { throw Mistake(description: "from has to be before to") }
+        return from...to
+    }
+
+    /// Local time, unless it says otherwise. A day alone lasts until midnight when it is the end.
+    static func date(_ text: String, isEnd: Bool) -> Double? {
+        if let exact = try? Date(text, strategy: .iso8601) { return exact.timeIntervalSince1970 }
+        let reader = DateFormatter()
+        reader.locale = Locale(identifier: "en_US_POSIX")
+        for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+            reader.dateFormat = format
+            if let time = reader.date(from: text) { return time.timeIntervalSince1970 }
+        }
+        reader.dateFormat = "yyyy-MM-dd"
+        guard let day = reader.date(from: text) else { return nil }
+        return (isEnd ? Calendar.current.date(byAdding: .day, value: 1, to: day) ?? day : day).timeIntervalSince1970
+    }
+
+    /// The same as the inspector knows, and for programs that are gone, who had signed them.
+    private func facts(_ reader: ArchiveReader?) throws -> (String, Int32) -> ProgramFacts {
+        let saved = Dictionary(try reader?.programs().map { ($0.path, $0.signature) } ?? [], uniquingKeysWith: { a, _ in a }), inspector = inspector
+        return { path, pid in
+            var f = inspector.facts(path, pid)
+            if !f.fileExists, let signature = saved[path] { f.signature = signature }
+            return f
+        }
+    }
+
+    private func check(_ w: Watch, _ reader: ArchiveReader?) throws -> Object {
+        let items = startup(), past = try reader?.contacts() ?? [], watched = w.tracker.watched
+        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, facts: try facts(reader)).run()
+        let programs = Set(watched.map(\.flow.path) + past.map(\.flow.path)).union(w.listeners.map(\.path))
         var cannot = [
-            "Anything before watching started, and anything that happened while neither Mother nor this server was running",
+            (reader == nil ? "Anything before watching started, and anything" : "Anything older than what is saved, and anything") + " that happened while Mother was not open",
             "Programs that do not use the network and do not start by themselves",
             "Login items, cron jobs, configuration profiles and browser extensions",
             "The contents of encrypted traffic, such as what a trusted app like a browser sends",
@@ -117,7 +180,7 @@ public final class Inquiry {
                 if !s.path.isEmpty { o["path"] = short(s.path) }
                 return o
             },
-            "examined": ["programs_on_the_network": programs.count, "connections": w.tracker.connections.count + w.tracker.history.count,
+            "examined": ["programs_on_the_network": programs.count, "connections": watched.count + past.reduce(0) { $0 + $1.count },
                          "open_ports": w.listeners.count, "startup_items": items.count],
             "cannot_see": cannot,
         ]
@@ -145,40 +208,80 @@ public final class Inquiry {
         ]
     }
 
-    private func connections(_ w: Watch, _ arguments: [String: Any]) throws -> Object {
+    private func connections(_ w: Watch, _ arguments: [String: Any], _ reader: ArchiveReader?) throws -> Object {
         let filter = ConnectionFilter(arguments["filter"] as? String ?? ""), limit = try Self.limit(arguments)
         if let issue = filter.issue { throw Mistake(description: issue) }
-        var all = Array(w.tracker.connections.values)
-        if arguments["include_ended"] as? Bool ?? true { all += w.tracker.history } else { all.removeAll { !$0.isOpen } }
-        all = all.filter(filter.matches)
+        let order: (Connection, Connection) -> Bool
         switch arguments["sort"] as? String ?? "newest" {
-        case "newest": all.sort { ($0.openedOn, $0.id) > ($1.openedOn, $1.id) }
-        case "traffic": all.sort { ($0.stats.bytes, $0.id) > ($1.stats.bytes, $1.id) }
-        case "app": all.sort { ($0.flow.app, $0.id) < ($1.flow.app, $1.id) }
+        case "newest": order = { ($0.openedOn, $0.id) > ($1.openedOn, $1.id) }
+        case "traffic": order = { ($0.stats.bytes, $0.id) > ($1.stats.bytes, $1.id) }
+        case "app": order = { ($0.flow.app, $0.id) < ($1.flow.app, $1.id) }
         default: throw Mistake(description: "sort has to be newest, traffic or app")
         }
-        return ["matching": all.count, "connections": all.prefix(limit).map { describe($0, w) }]
+        // Without history there is so little that all of it is shown unless asked otherwise.
+        let period = try period(arguments, w, days: reader == nil ? 10_000 : 1), wantsEnded = arguments["include_ended"] as? Bool ?? true
+        var all = w.tracker.watched.filter { c in
+            (wantsEnded || c.isOpen) && c.openedOn <= period.upperBound && (c.endedOn ?? .infinity) >= period.lowerBound && filter.matches(c)
+        }
+        var matching = all.count
+        if wantsEnded {
+            try reader?.connections(from: period.lowerBound, to: period.upperBound, now: w.tracker.date) { c in
+                guard filter.matches(c) else { return true }
+                matching += 1
+                all.append(c)
+                // A month can be more than a million. Only the first are needed in the end.
+                if all.count >= 20_000 { all.sort(by: order); all.removeLast(all.count - limit) }
+                return true
+            }
+        }
+        all.sort(by: order)
+        return ["matching": matching, "from": Self.time(max(period.lowerBound, 0)), "to": Self.time(period.upperBound), "connections": all.prefix(limit).map { describe($0, w) }]
     }
 
-    private func inspect(_ w: Watch, _ arguments: [String: Any]) throws -> Object {
+    private func history(_ w: Watch, _ arguments: [String: Any], _ past: Past) throws -> Object {
+        guard let reader = past.reader else {
+            if case .closed(let reason) = past { throw Mistake(description: "The history is not available. \(reason)") }
+            throw Mistake(description: "Nothing has been saved")
+        }
+        let period = try period(arguments, w, days: 7), programs = try reader.programs(), since = reader.since ?? w.tracker.since
+        let known = Dictionary(programs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), usage = try reader.usage(from: period.lowerBound, to: period.upperBound)
+        let used = Dictionary(usage.map { ($0.program, $0) }, uniquingKeysWith: { a, _ in a })
+        func describe(_ p: ArchiveReader.Program) -> Object {
+            var o: Object = ["app": Self.clean(p.app), "path": p.path.isEmpty ? "not known" : short(p.path), "signed_by": p.signature.description, "first_seen": Self.time(p.first), "last_seen": Self.time(p.last)]
+            if p.process != p.app { o["process"] = Self.clean(p.process) }
+            if !p.path.isEmpty, !FileManager.default.fileExists(atPath: p.path) { o["file_exists"] = false }
+            if let u = used[p.id] { o["connections"] = u.connections; o["down"] = Self.size(u.down); o["up"] = Self.size(u.up) }
+            return o
+        }
+        let new = programs.filter { period.contains($0.first) }
+        return ["from": Self.time(period.lowerBound), "to": Self.time(period.upperBound), "saved_since": Self.time(since),
+                "days": try reader.days(from: period.lowerBound, to: period.upperBound).map { ["day": $0.name, "connections": $0.connections, "down": Self.size($0.down), "up": Self.size($0.up)] as Object },
+                "first_seen_in_period": new.prefix(60).map(describe), "first_seen_in_period_count": new.count,
+                "first_seen_note": "Every program was new to Mother on the first day it saved anything. An app that has been updated or moved can also show up as new",
+                "busiest": usage.prefix(20).compactMap { known[$0.program].map(describe) }]
+    }
+
+    private func inspect(_ w: Watch, _ arguments: [String: Any], _ reader: ArchiveReader?) throws -> Object {
         let pid = (arguments["pid"] as? NSNumber)?.int32Value, name = (arguments["name"] as? String ?? "").lowercased()
         guard pid != nil || !name.isEmpty else { throw Mistake(description: "Give a name or a pid") }
         func fits(_ app: String, _ process: String, _ number: Int32) -> Bool {
             pid.map { $0 == number } ?? (app.lowercased().contains(name) || process.lowercased().contains(name))
         }
-        let connections = (Array(w.tracker.connections.values) + w.tracker.history).filter { fits($0.flow.app, $0.flow.process, $0.flow.pid) }
+        let saved = try reader?.contacts(where: { p in pid != nil || fits(p.app, p.process, 0) }, pid: pid) ?? [], facts = try facts(reader)
+        let connections = w.tracker.watched.filter { fits($0.flow.app, $0.flow.process, $0.flow.pid) }.map { Contact($0, in: w.tracker) } + saved
         let listeners = w.listeners.filter { fits($0.app, $0.process, $0.pid) }
         let paths = Set(connections.map(\.flow.path) + listeners.map(\.path))
         let items = startup().filter { !$0.program.isEmpty && paths.contains($0.program) || pid == nil && ($0.label.lowercased().contains(name) || $0.program.lowercased().contains(name)) }
         guard !connections.isEmpty || !listeners.isEmpty || !items.isEmpty else {
-            throw Mistake(description: "No program like that has used the network since watching started, or starts by itself")
+            throw Mistake(description: "No program like that has used the network while Mother has watched, or starts by itself")
         }
         var programs: [Object] = []
         for path in paths.sorted().prefix(12) {
             let pids = Set(connections.filter { $0.flow.path == path }.map(\.flow.pid) + listeners.filter { $0.path == path }.map(\.pid)).sorted()
-            var o = describe(inspector.facts(path, 0))
-            o["processes"] = pids.prefix(12).map { number -> Object in
-                let f = inspector.facts(path, number)
+            var o = describe(facts(path, 0))
+            let processes = pids.suffix(200).map { ($0, facts(path, $0)) }
+            // Those that run say the most.
+            o["processes"] = (processes.filter(\.1.isRunning) + processes.filter { !$0.1.isRunning }).prefix(12).map { number, f -> Object in
                 var p: Object = ["pid": Int(number), "running": f.isRunning]
                 if let started = f.startedOn { p["started"] = Self.time(started) }
                 if !f.user.isEmpty { p["user"] = f.user == NSUserName() ? "the one using this Mac" : f.user }
@@ -189,11 +292,11 @@ public final class Inquiry {
             programs.append(o)
         }
         let places = Dictionary(grouping: connections, by: \.flow.destination).map { place, items -> (Double, Object) in
-            let down = items.reduce(0) { $0 + $1.stats.bytesIn }, up = items.reduce(0) { $0 + $1.stats.bytesOut }, flow = items[0].flow
-            var o: Object = ["to": Self.clean(place), "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.count, "open": items.filter(\.isOpen).count,
-                             "down": Self.size(down), "up": Self.size(up), "first": Self.time(items.map(\.openedOn).min() ?? 0), "last": Self.time(items.map(\.openedOn).max() ?? 0)]
+            let down = items.reduce(0) { $0 + $1.down }, up = items.reduce(0) { $0 + $1.up }, flow = items[0].flow
+            var o: Object = ["to": Self.clean(place), "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
+                             "down": Self.size(down), "up": Self.size(up), "first": Self.time(items.map(\.first).min() ?? 0), "last": Self.time(items.map(\.last).max() ?? 0)]
             if !flow.country.isEmpty { o["country"] = country(flow, w) }
-            if let rhythm = SecurityCheck.interval(of: items.map(\.openedOn)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
+            if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
         return ["programs": programs, "destinations": places.prefix(40).map(\.1), "destinations_in_all": places.count, "open_ports": ports(listeners),
@@ -204,18 +307,34 @@ public final class Inquiry {
                 }]
     }
 
-    private func lookups(_ w: Watch, _ arguments: [String: Any]) throws -> Object {
+    private func lookups(_ w: Watch, _ arguments: [String: Any], _ reader: ArchiveReader?) throws -> Object {
         let part = (arguments["contains"] as? String ?? "").lowercased(), limit = try Self.limit(arguments)
+        if let reader {
+            let period = try period(arguments, w, days: 1)
+            var latest: [Object] = [], counts: [String: Int] = [:], matching = 0
+            try reader.lookups(from: period.lowerBound, to: period.upperBound) { time, a in
+                guard part.isEmpty || a.host.lowercased().contains(part) else { return true }
+                matching += 1
+                counts[a.host, default: 0] += 1
+                if latest.count < limit { latest.append(describe(a).merging(["time": Self.time(time)]) { $1 }) }
+                return true
+            }
+            return ["from": Self.time(period.lowerBound), "to": Self.time(period.upperBound), "matching": matching, "latest": latest,
+                    "kept": "Saved twice a minute, so the very latest may be missing. Apps that encrypt their lookups are not seen",
+                    "most_common": counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.prefix(limit).map { ["name": Self.clean($0.key), "lookups": $0.value] as Object }]
+        }
         let all = w.tracker.answers.filter { part.isEmpty || $0.host.lowercased().contains(part) }
         let common = Dictionary(grouping: all, by: \.host).mapValues(\.count).sorted { ($1.value, $0.key) < ($0.value, $1.key) }
         return ["kept": "The latest \(w.tracker.answers.count) lookups. Apps that encrypt their lookups are not seen",
-                "latest": all.suffix(limit).reversed().map { a -> Object in
-                    ["name": Self.clean(a.host), "type": a.kind, "outcome": a.outcome.rawValue, "addresses": a.addresses.prefix(4).map { $0 }, "server": a.server]
-                },
+                "latest": all.suffix(limit).reversed().map(describe),
                 "most_common": common.prefix(limit).map { ["name": Self.clean($0.key), "lookups": $0.value] as Object }]
     }
 
     // MARK: - Pieces
+
+    private func describe(_ a: DNSAnswer) -> Object {
+        ["name": Self.clean(a.host), "type": a.kind, "outcome": a.outcome.rawValue, "addresses": a.addresses.prefix(4).map { $0 }, "server": a.server]
+    }
 
     private func describe(_ c: Connection, _ w: Watch) -> Object {
         let f = c.flow

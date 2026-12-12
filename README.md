@@ -2,7 +2,7 @@
 
 A visual network monitor and firewall for macOS.
 
-**Status: it watches, but does not block yet.** Mother shows the real traffic of every app on this Mac, without administrator rights. With them, it also shows domain names, DNS and encryption. Rules and questions about unknown connections only work on simulated traffic so far: start with `--demo` to try them. Rules are not saved between launches.
+**Status: it watches, but does not block yet.** Mother shows the real traffic of every app on this Mac, without administrator rights. With them, it also shows domain names, DNS and encryption. Rules and questions about unknown connections only work on simulated traffic so far: start with `--demo` to try them. The history is saved for 30 days, encrypted. Rules are not saved between launches.
 
 ## Run
 
@@ -59,6 +59,23 @@ A filter in the kernel lets through only what can tell something: the first pack
 
 Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
 
+## History
+
+Mother saves what it sees for 30 days, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
+
+A list of where someone has been should not lie around for anyone to read:
+
+- Names of apps, sites, addresses and DNS lookups are encrypted (AES-GCM). A program that reads the file sees times, amounts, ports and process numbers, but not whose they are.
+- The key is in your keychain. macOS gives it to Mother, told by its signature, and asks you about every other program.
+- Mother is signed with the hardened runtime, so that other programs cannot put their code into it to get at the key.
+- The file belongs to your user only, is left out of Time Machine and never leaves the Mac. Without its key it cannot be read by anyone.
+
+**macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
+
+**Saved…**, next to History, shows how much there is and who may read it, and erases all of it together with the key.
+
+This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, has administrator rights, or can control your screen and keyboard.
+
 ## Ask Claude about the traffic
 
 Mother has an MCP server, so that Claude and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of Claude or any other program. For Claude Code:
@@ -76,17 +93,20 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 | Tool | Answers |
 |---|---|
 | `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
+| `history` | A period up to 30 days back: traffic per day, programs seen for the first time, and the busiest |
 | `network_overview` | What is going on: busiest apps, countries, interfaces and health |
 | `list_connections` | Connections, open and ended, with the same filter as in the app |
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
 | `list_open_ports` | Who can be reached, by whom |
 | `dns_lookups` | Names that have been looked up |
 
-The server asks the Mother that is open, which remembers what has happened since it started. If none is open, the server watches by itself from the first question, so leave Mother open for answers that go further back. The tools can only read. They cannot block, change or start anything.
+The server asks the Mother that is open. If none is open, it watches by itself from the first question. Nothing is saved while Mother is closed, so leave it open. The tools can only read. They cannot block, change or start anything.
+
+**Mother asks before anyone reads what is saved.** The first time a program wants the history, a question with its name and who signed it comes up in Mother's window. Until you allow it, answers only hold what has happened since Mother started. Your answer is remembered, encrypted like the rest, so that no program can say yes to itself. Scripts run by Python, Node or a shell are never let in, as anyone can change them. Once you have allowed an assistant, whatever can make that assistant ask can also read the answer.
 
 **What you ask about leaves the Mac.** Mother itself sends nothing, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
-The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened before it started watching, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
+The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
 
 ## Views
 
@@ -102,7 +122,7 @@ The check looks for things that back doors tend to have in common: programs that
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
 | `9` | Rules | What is blocked and allowed |
 
-Closed and blocked connections stay in the table for 12 seconds. After that they are found under History, which keeps the latest 5,000 until Mother quits. Unknown connections wait at the top until you answer.
+Closed and blocked connections stay in the table for 12 seconds. After that they are found under History, which shows the latest 5,000, also from before Mother was started. Unknown connections wait at the top until you answer.
 
 Colour is only used where it means something: green for download, blue for upload, amber for what needs a look, red for blocked.
 
@@ -125,7 +145,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `i` | Names or addresses |
 | `w` | In Graphs and Health: how far back to look |
 | `space`, `enter` | In Health: show all of a finding, show its connections |
-| `x` | Clear the statistics |
+| `x` | Clear the statistics. What is saved stays |
 | `p` | Pause the display |
 | `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
 | `?` | Help |
@@ -158,7 +178,7 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
-- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, inspects programs and answers MCP questions.
+- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, inspects programs and answers MCP questions.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
 - `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `ConsoleView` is the window's view.
 

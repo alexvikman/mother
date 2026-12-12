@@ -83,6 +83,14 @@ public struct Flow: Sendable, Identifiable, Equatable {
         self.country = country
     }
 
+    /// The same, with what was learned about it later.
+    public init(id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
+                localPort: UInt16, country: String, path: String, security: Security?) {
+        self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
+                  localPort: localPort, country: country, path: path)
+        self.security = security
+    }
+
     mutating func apply(_ identity: Identity) {
         if let host = identity.host { self.host = host }
         if let proto = identity.proto { self.proto = proto }

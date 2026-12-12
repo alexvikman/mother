@@ -65,15 +65,22 @@ public final class InquiryDesk: @unchecked Sendable {
 
     private let listener: FileHandle
     private let inquiry: Inquiry
+    private let archive: Archive?
+    private let wantsToRead: @Sendable (Asker) -> Void
 
-    /// `watch` is asked for on any thread. Nil when it is not possible to listen.
-    public convenience init?(watch: @escaping @Sendable () async -> Watch) { self.init(path: Self.standard, inquiry: Inquiry(), watch: watch) }
+    /// `watch` is asked for on any thread. `wantsToRead` is called when a program asks for the history and the user has not said whether it may have it.
+    /// Nil when it is not possible to listen.
+    public convenience init?(archive: Archive?, wantsToRead: @escaping @Sendable (Asker) -> Void, watch: @escaping @Sendable () async -> Watch) {
+        self.init(path: Self.standard, inquiry: Inquiry(), archive: archive, wantsToRead: wantsToRead, watch: watch)
+    }
 
-    init?(path: String, inquiry: Inquiry, watch: @escaping @Sendable () async -> Watch) {
+    init?(path: String, inquiry: Inquiry, archive: Archive? = nil, wantsToRead: @escaping @Sendable (Asker) -> Void = { _ in }, watch: @escaping @Sendable () async -> Watch) {
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let listener = LocalSocket.listen(path) else { return nil }
         self.listener = listener
         self.inquiry = inquiry
+        self.archive = archive
+        self.wantsToRead = wantsToRead
         let thread = Thread { [weak self] in
             while true {
                 guard let client = LocalSocket.accept(listener) else {
@@ -107,8 +114,22 @@ public final class InquiryDesk: @unchecked Sendable {
         guard let end = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<end]) as? [String: Any],
               let tool = asked["tool"] as? String else { return }
         let reply: [String: Any]
-        do { reply = ["answer": try inquiry.answer(tool, asked["arguments"] as? [String: Any] ?? [:], watch)] } catch { reply = ["mistake": "\(error)"] }
+        do { reply = ["answer": try inquiry.answer(tool, asked["arguments"] as? [String: Any] ?? [:], watch, past: Inquiry.usesHistory(tool) ? past(client, watch) : .none)] } catch { reply = ["mistake": "\(error)"] }
         if let data = try? JSONSerialization.data(withJSONObject: reply) { try? client.write(contentsOf: data) }
+    }
+
+    private func past(_ client: FileHandle, _ watch: Watch) -> Past {
+        guard let archive, let reader = archive.reader() else { return .closed(archive?.trouble ?? "Nothing has been saved yet") }
+        guard let asker = Asker.at(client) else { return .closed("Not included, as Mother cannot be sure which program is asking. Scripts, such as those run by Python or Node, cannot be let in") }
+        switch reader.mayRead(asker) {
+        case true?: break
+        case false?: return .closed("Not included, as the user has told Mother not to let \(asker.name) read it. They can change this under Saved… in Mother")
+        case nil:
+            wantsToRead(asker)
+            return .closed("Not included yet. Mother is asking the user right now, in its window, whether \(asker.name) may read it. Tell the user, and ask again once they have answered")
+        }
+        do { try reader.leaveOut(watch.tracker.watched, session: archive.session) } catch { return .closed("Could not be read: \(error)") }
+        return .open(reader)
     }
 
     /// Nil when no Mother is open.

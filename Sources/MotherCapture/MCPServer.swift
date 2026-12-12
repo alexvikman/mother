@@ -86,6 +86,8 @@ private final class Watcher: @unchecked Sendable {
     private var tracker: ConnectionTracker
     private var interfaces = InterfaceTracker(step: 1)
     private let inquiry = Inquiry()
+    /// Read once, as nobody can change it while no Mother is open.
+    private let sealer = (try? KeyStore.keychain(mayAsk: false).find()).map(Sealer.init)
     private var timer: DispatchSourceTimer?
 
     init() throws {
@@ -118,8 +120,16 @@ private final class Watcher: @unchecked Sendable {
     func answer(_ tool: String, _ arguments: [String: Any]) throws -> String {
         let watch = lock.withLock {
             Watch(tracker: tracker, listeners: capture.listeners, interfaces: interfaces.all, engine: capture.packets,
-                  source: "this MCP server, as Mother is not open. It only goes back to the first question. Leave Mother open to see further back")
+                  source: "this MCP server, as Mother is not open. It only goes back to the first question")
         }
-        return try inquiry.answer(tool, arguments, watch)
+        return try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past(watch) : .none)
+    }
+
+    /// Only the Mother with a window can ask the user, and only it can write down the answer.
+    private func past(_ watch: Watch) -> Past {
+        guard let sealer, let reader = try? ArchiveReader(Archive.standard, sealer) else { return .closed("Not included, as nothing is saved or this build of Mother has no key to it yet. Open Mother") }
+        guard let asker = Asker.of(getppid()), reader.mayRead(asker) == true else { return .closed("Not included, as the user has not let this program read it. Open Mother and ask again") }
+        do { try reader.leaveOut(watch.tracker.watched, session: 0) } catch { return .closed("Could not be read: \(error)") }
+        return .open(reader)
     }
 }

@@ -7,6 +7,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let stats = Stats()
     private var activity: NSObjectProtocol?
     private var desk: InquiryDesk?
+    private var archive: Archive?
+    private var model: Monitor?
+    /// Programs the user is being asked about.
+    private var waiting: [Asker] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Otherwise macOS slows the app down when it is hidden, and the graphs get holes.
@@ -57,7 +61,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.window = window
         if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
             model.offerHelper()
-            desk = InquiryDesk { await MainActor.run { model.watch } }
+            let archive = Archive()
+            self.archive = archive
+            self.model = model
+            model.keep(in: archive)
+            model.onSavedHistory = { [weak self] in self?.showSavedHistory() }
+            desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { model?.saveEverything() }
+
+    // MARK: - Saved history
+
+    /// Whether a program, such as Claude, may read what is saved.
+    private func ask(about asker: Asker) {
+        guard let window, let archive, !waiting.contains(asker) else { return }
+        waiting.append(asker)
+        let alert = NSAlert()
+        alert.messageText = "Let “\(asker.name)” read your network history?"
+        alert.informativeText = "It wants to see which apps have used the network during the last 30 days, and which sites and services they have contacted. "
+            + "If it is an AI assistant, what it reads is sent to the company behind it.\n\nSigned by: \(asker.signature)\n\nMother remembers your answer. Change it under History, Saved…"
+        // Return should not say yes to something this private.
+        alert.addButton(withTitle: "Don’t Allow")
+        alert.addButton(withTitle: "Allow")
+        NSApp.requestUserAttention(.informationalRequest)
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            archive.remember(asker, mayRead: answer == .alertSecondButtonReturn)
+            self?.waiting.removeAll { $0 == asker }
+        }
+    }
+
+    private func showSavedHistory() {
+        guard let window, let archive, let model else { return }
+        let alert = NSAlert(), trouble = archive.trouble
+        alert.messageText = trouble == nil ? "Mother saves 30 days of history" : "Nothing is being saved"
+        var lines = trouble.map { ["\($0).", "If macOS asks about a key named “Mother history”, choose Always Allow."] } ?? []
+        if trouble == nil {
+            let summary = archive.summary()
+            if let since = summary.since {
+                lines.append("Saved since \(Date(timeIntervalSince1970: since).formatted(date: .abbreviated, time: .shortened)), \(Int64(summary.bytes).formatted(.byteCount(style: .file))).")
+            }
+            lines.append("The file never leaves this Mac. Names of apps, sites and addresses in it are encrypted, with a key that macOS only gives to Mother.")
+            lines.append(summary.readers.isEmpty ? "No other program may read it." : "May also read it: \(summary.readers.joined(separator: ", ")).")
+        }
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: "Done")
+        alert.addButton(withTitle: trouble == nil ? "Ask Again Who May Read" : "Try Again")
+        alert.addButton(withTitle: "Erase All History…").hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            switch answer {
+            case .alertSecondButtonReturn: if trouble == nil { archive.forgetAskers() } else { archive.tryAgain() }
+            case .alertThirdButtonReturn: self?.confirmErasing(window, archive, model)
+            default: break
+            }
+        }
+    }
+
+    private func confirmErasing(_ window: NSWindow, _ archive: Archive, _ model: Monitor) {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Erase all history?"
+        alert.informativeText = "This cannot be undone. Mother starts over, and saves what happens from now on."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Erase").hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { answer in
+            guard answer == .alertSecondButtonReturn else { return }
+            archive.erase()
+            model.forgetHistory()
+            model.say("All history has been erased.")
         }
     }
 

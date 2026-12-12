@@ -106,6 +106,8 @@ public final class ProgramInspector {
         return Running(name: name, parent: info.kp_eproc.e_ppid, startedOn: Double(start.tv_sec), user: getpwuid(uid).map { String(cString: $0.pointee.pw_name) } ?? "\(uid)")
     }
 
+    static func parent(of pid: Int32) -> Int32? { process(pid)?.parent }
+
     /// Which file an interpreter runs. Nothing else from the command line is ever passed on, as it can hold passwords.
     static func script(of pid: Int32, _ path: String) -> String {
         let kind = SecurityCheck.kind(of: path)
@@ -124,7 +126,7 @@ public final class ProgramInspector {
         let arguments = rest.split(separator: 0, omittingEmptySubsequences: false).prefix(max(min(count, 64), 0)).dropFirst()
         for argument in arguments {
             let text = String(decoding: argument, as: UTF8.self)
-            if ["-c", "-e", "-m", "--eval", "-r"].contains(text) { return "code or a module given on the command line" }
+            if ["-", "-c", "-e", "-m", "--eval", "-r"].contains(text) { return "code or a module given on the command line" }
             if !text.hasPrefix("-") { return text.count < 400 && (text.contains("/") || text.contains(".")) ? text : "" }
         }
         return ""

@@ -52,7 +52,7 @@ import Testing
     }
 
     @Test func answersQuestions() throws {
-        for tool in Inquiry.tools where tool.name != "inspect_program" { #expect(try ask(tool.name)["watching"] != nil, "\(tool.name)") }
+        for tool in Inquiry.tools where !["inspect_program", "history"].contains(tool.name) { #expect(try ask(tool.name)["watching"] != nil, "\(tool.name)") }
         func apps(_ arguments: [String: Any]) throws -> [String] { try #require(try ask("list_connections", arguments)["connections"] as? [[String: Any]]).compactMap { $0["app"] as? String } }
         #expect(try apps(["sort": "app"]) == ["Mail", "Safari"])
         #expect(try apps(["include_ended": false]) == ["Safari"])

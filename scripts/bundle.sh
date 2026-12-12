@@ -32,5 +32,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+# The hardened runtime keeps other programs from putting their code into Mother, and so from getting at the key to the history.
+codesign --force --sign - --options runtime "$APP"
 echo "Done: $APP"
