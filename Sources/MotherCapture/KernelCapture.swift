@@ -1,0 +1,40 @@
+import Foundation
+import MotherCore
+
+/// The real traffic on this Mac, as events. It can watch but not block.
+public struct KernelCapture {
+    /// Seconds between readings. Short connections are reported by the kernel anyway, so this only decides how fresh numbers are.
+    public static let step = 0.5
+
+    private let statistics: KernelStatistics
+    private let engine = PacketEngine()
+    private var assembler: FlowAssembler
+    private var annotator: Annotator
+    /// When the database of countries was made. Nil when there is none.
+    public let countriesFrom: Date?
+    /// Milliseconds by country, see `Distances`.
+    public let leastLatency: [String: Double]
+    private var reader = InterfaceReader()
+
+    public init() throws {
+        assembler = FlowAssembler(start: KernelStatistics.now)
+        let book = CountryBook.standard()
+        countriesFrom = book?.built
+        leastLatency = book == nil ? [:] : Distances.leastLatency()
+        annotator = Annotator { book?.country(of: $0) }
+        statistics = try KernelStatistics()
+    }
+
+    /// `news` is added to what the packet engine says, for trying things out without it.
+    public mutating func poll(adding news: [PacketNews] = []) -> [FlowEvent] {
+        let sockets = statistics.poll()
+        return annotator.take(assembler.take(sockets.readings, removed: sockets.removed), engine.drain() + news, time: KernelStatistics.now)
+    }
+
+    public var listeners: [Listener] { Array(assembler.listeners.values) }
+    public mutating func readInterfaces() -> [InterfaceReading] { reader.read() }
+
+    public var packets: PacketEngine.State { engine.state }
+    /// macOS asks for an administrator's password.
+    public func readPackets() { engine.start() }
+}

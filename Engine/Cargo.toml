@@ -1,0 +1,17 @@
+[package]
+name = "mother-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+hkdf = "0.13"
+libc = "0.2"
+sha2 = "0.11"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

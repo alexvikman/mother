@@ -1,0 +1,130 @@
+# Mother
+
+A visual network monitor and firewall for macOS.
+
+**Status: it watches, but does not block yet.** Mother shows the real traffic of every app on this Mac, without administrator rights. With them, it also shows domain names, DNS and encryption. Rules and questions about unknown connections only work on simulated traffic so far: start with `--demo` to try them. Rules are not saved between launches.
+
+## Run
+
+```bash
+scripts/update-countries.sh                     # once, to show countries
+scripts/bundle.sh && open build/Mother.app
+open -n build/Mother.app --args --demo          # simulated traffic
+```
+
+Needs macOS 15, the Swift 6 command line tools and Rust. Full Xcode is not needed yet, but will be for the network filter.
+
+## Where the numbers come from
+
+The kernel keeps counters for every socket: process, addresses, state, bytes, packets, latency and what had to be sent again. Mother reads them twice a second through `NetworkStatistics`, as Activity Monitor and `nettop` do. Nothing is paid per packet, and connections too short to be read in between are still reported with their final numbers.
+
+What follows from that:
+
+- Destinations are addresses until names are turned on, see below.
+- Protocols are guessed from the port until names are turned on.
+- A connection that was never answered is "Timed out" after three seconds and "Not connected" before that, as apps often try several addresses and drop the slower ones. Refused and reset connections can only be told apart with names turned on.
+- Traffic within the Mac itself is left out.
+- Traffic through a VPN app shows up twice: once for the app that sends it and once for the VPN.
+- `NetworkStatistics` is a private framework. It may change with macOS, and rules out the App Store.
+
+### Names, DNS and encryption
+
+The kernel does not know names, so they are read from the packets themselves. Click **Show names…** and give an administrator's password, once per launch. Connections opened after that get names.
+
+`mother-engine`, written in Rust, does the reading in two parts:
+
+- `grant` runs as root for a moment. It opens the network for reading (`/dev/bpf*`), hands that over to `listen` and exits. It never looks at a packet.
+- `listen` is an ordinary process without rights. It reads what strangers send, and ends with Mother. Nothing is installed.
+
+A filter in the kernel lets through only what can tell something: the first packets of TLS, QUIC and HTTP connections, DNS, resets and a sample of other UDP. The rest, such as a large download, is never copied to Mother.
+
+- The name an app asks for in its first packet is certain. Without one, the latest DNS answer for the address is used, which is a good guess.
+- Apps that hide the name (Encrypted Client Hello) show the name of the outer server.
+- Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
+- Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
+
+As `grant` is run from inside `Mother.app`, anyone who can change that file can have their own code run as root the next time you type the password. An installed and signed helper takes that away, but needs a Developer ID.
+
+### Countries
+
+`scripts/update-countries.sh` fetches a database of which country each address is registered in (`server-country` from [ip-location-db](https://github.com/sapics/ip-location-db), public domain, about 7 MB) and checks it against its checksum. `scripts/bundle.sh` puts it in the app. Lookups are made on this Mac and nothing is sent anywhere. Run the script again now and then to update it. Without the file, Mother works but shows no countries.
+
+Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
+
+## Views
+
+| Key | View | Shows |
+|---|---|---|
+| `1` | Overview | Every connection, live, with system status and events beside it |
+| `2` | Details | One connection, and the others from the same app |
+| `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
+| `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures and old encryption |
+| `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
+| `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed |
+| `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
+| `9` | Rules | What is blocked and allowed |
+
+Closed and blocked connections stay in the table for 12 seconds. After that they are found under History, which keeps the latest 5,000 until Mother quits. Unknown connections wait at the top until you answer.
+
+Colour is only used where it means something: green for download, blue for upload, amber for what needs a look, red for blocked.
+
+## Keys
+
+| Key | Effect |
+|---|---|
+| `↑` `↓`, `j` `k` | Select |
+| `enter`, `esc` | Open, step back |
+| `b` | Block the selected connection or app, or change its rule |
+| `a` | Group by app. `space` or `←` `→` opens and closes an app |
+| `t` | Show or hide the history |
+| `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
+| `y` / `Y` | Allow a waiting connection once / always |
+| `n` / `N` | Block a waiting connection once / always |
+| `/` | Filter, for example `process:safari port:443 !country:us` |
+| `s` / `r` | Next sort column / reverse |
+| `d` | In Activity: switch between down and up |
+| `space`, `d` | In Rules: switch between block and allow, delete |
+| `i` | Names or addresses |
+| `w` | In Graphs and Health: how far back to look |
+| `space`, `enter` | In Health: show all of a finding, show its connections |
+| `x` | Clear the statistics |
+| `p` | Pause the display |
+| `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
+| `?` | Help |
+
+When several rules match, the narrowest one wins.
+
+## Filter
+
+Words are searched for everywhere. These fields narrow it down, and every term has to match:
+
+| Field | Matches |
+|---|---|
+| `process:` | App name, part of it is enough |
+| `host:` | Domain or address, part of it is enough |
+| `port:`, `sport:`, `dport:` | Either port, local port, remote port |
+| `src:` | Local address |
+| `proto:`, `state:` | For example `quic`, `reset` |
+| `country:`, `pid:` | Country code, process id |
+
+`!` in front leaves out what matches, quotes hold values with spaces (`process:"microsoft teams"`) and slashes hold a regular expression (`host:/^api\./`).
+
+## Development
+
+```bash
+scripts/test.sh                                 # core logic and packet engine
+build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every second
+.build/release/Mother --snapshot out.png --size 1512x945 --seconds 70 --keys "n /safari enter b"
+```
+
+Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without a password. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
+
+- `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
+- `Sources/MotherCapture`: reads real traffic from the kernel, and runs the packet engine.
+- `Engine`: `mother-engine`, which reads packets.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `ConsoleView` is the window's view.
+
+The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
+
+Simulated and real traffic arrive as the same `FlowEvent`s. The network filter will do the same.

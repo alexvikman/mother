@@ -1,0 +1,205 @@
+import Foundation
+import MotherCore
+import simd
+
+/// Ports, interfaces and DNS.
+extension Monitor {
+    struct Column {
+        let title: String
+        /// 0 takes what is left.
+        var width: Float = 0
+        var right = false
+    }
+    typealias Cell = (text: String, color: SIMD3<Float>)
+
+    /// A plain table. `cells` gives the texts of a row.
+    func drawList(_ r: Rect, _ columns: [Column], count: Int, selected: Int? = nil, isMain: Bool = true, hit: (Int) -> Hit?,
+                  cells: (Int) -> [Cell]) {
+        let gap: Float = 16, inset: Float = 8
+        let rest = r.w - 2 * inset - columns.reduce(-gap) { $0 + $1.width + gap }
+        var starts: [(x: Float, w: Float)] = []
+        var x = r.x + inset
+        for column in columns {
+            let w = column.width == 0 ? max(rest, 40) : column.width
+            starts.append((x, w))
+            canvas.text(column.title, column.right ? x + w : x, r.y, Palette.tertiary, align: column.right ? .right : .left)
+            x += w + gap
+        }
+        divider(r.x, r.y + 20, r.w)
+        let top = r.y + 25, fits = max(Int((r.bottom - top) / Self.rowHeight), 0)
+        let range = isMain ? visibleRange(fits, selected: selected) : 0..<min(fits, count)
+        for index in range {
+            let row = Rect(x: r.x, y: top + Float(index - range.lowerBound) * Self.rowHeight, w: r.w, h: Self.rowHeight)
+            if let hit = hit(index) {
+                drawRowBackground(row, selected: index == selected)
+                hits.append((row, hit))
+            }
+            for (i, cell) in cells(index).enumerated() where i < columns.count {
+                let (x, w) = starts[i]
+                canvas.text(canvas.fit(cell.text, w), columns[i].right ? x + w : x, row.y + 2, cell.color, align: columns[i].right ? .right : .left)
+            }
+        }
+        if isMain { drawScrollbar(r, top, count: count, range) }
+    }
+
+    private func drawOnlyLive(_ title: String, _ area: Rect) {
+        heading(title, area.x, area.y)
+        canvas.text("Only with real traffic. Start Mother without --demo.", area.x, area.y + 28, Palette.secondary)
+    }
+
+    // MARK: - Sockets
+
+    func drawSockets(_ area: Rect) {
+        guard !isSimulated else { return drawOnlyLive("Open ports", area) }
+        // Ports that others can reach first.
+        // The same port is often opened twice, for IPv4 and for IPv6.
+        struct Same: Hashable { let pid: Int32, port: UInt16, transport: Transport, reach: Listener.Reach }
+        var seen: Set<Same> = []
+        let list = listeners.sorted { a, b in
+            let x = a.reach == .thisMac ? 1 : 0, y = b.reach == .thisMac ? 1 : 0
+            return (x, a.port, a.transport.rawValue, a.app, a.id) < (y, b.port, b.transport.rawValue, b.app, b.id)
+        }.filter { seen.insert(Same(pid: $0.pid, port: $0.port, transport: $0.transport, reach: $0.reach)).inserted }
+        rows = list.map { .listener($0.id) }
+        let open = list.filter { $0.reach != .thisMac }.count
+        heading("Open ports", area.x, area.y, note: "\(open) open to the network unless a firewall stops it, \(list.count - open) only to this Mac")
+        var users: [String: Int] = [:]
+        for c in tracker.openConnections { users["\(c.flow.pid) \(c.flow.transport) \(c.flow.localPort)", default: 0] += 1 }
+        let columns = [Column(title: "Port", width: 50, right: true), Column(title: "Protocol", width: 120), Column(title: "App", width: 150),
+                       Column(title: "Process", width: 170), Column(title: "PID", width: 50, right: true), Column(title: "Open to"),
+                       Column(title: "In use", width: 50, right: true), Column(title: "Open for", width: 90, right: true)]
+        drawList(Rect(x: area.x, y: area.y + 26, w: area.w - 10, h: area.h - 26), columns, count: list.count, selected: selectedRow,
+                 hit: { .listener(list[$0].id) }) { i in
+            let l = list[i], isLocal = l.reach == .thisMac, main = isLocal ? Palette.secondary : Palette.primary
+            let guess = AppProtocol(guessedFrom: l.port, l.transport)
+            let reach: Cell = switch l.reach {
+            case .everyone: ("The network", Palette.primary)
+            case .thisMac: ("This Mac only", Palette.tertiary)
+            case .address(let ip): ("The network, on \(ip)", Palette.primary)
+            }
+            let count = users["\(l.pid) \(l.transport) \(l.port)"] ?? 0
+            return [("\(l.port)", main), (guess == .unknown ? l.transport.rawValue : "\(l.transport.rawValue) · \(guess.rawValue)", Palette.secondary),
+                    (l.app, main), (l.process == l.app ? "" : l.process, Palette.tertiary), ("\(l.pid)", Palette.secondary), reach,
+                    (count == 0 ? "–" : "\(count)", count == 0 ? Palette.tertiary : Palette.green), (Format.duration(l.age), Palette.secondary)]
+        }
+    }
+
+    // MARK: - Interfaces
+
+    func drawInterfaces(_ area: Rect) {
+        guard !isSimulated else { return drawOnlyLive("Interfaces", area) }
+        let list = interfaces.all
+        rows = list.map { .interface($0.id) }
+        if interface == nil || !list.contains(where: { $0.id == interface }) {
+            interface = list.max { $0.total.sum < $1.total.sum }?.id
+        }
+        heading("Interfaces", area.x, area.y, note: "\(list.filter(\.latest.isUp).count) up")
+        let columns = [Column(title: "Interface", width: 170), Column(title: "Name", width: 64), Column(title: "State", width: 44), Column(title: "Address"),
+                       Column(title: "Down", width: 76, right: true), Column(title: "Up", width: 76, right: true),
+                       Column(title: "Received", width: 72, right: true), Column(title: "Sent", width: 72, right: true),
+                       Column(title: "Errors", width: 46, right: true), Column(title: "Dropped", width: 54, right: true)]
+        let height = min(Float(list.count) * Self.rowHeight + 30, area.h * 0.5)
+        drawList(Rect(x: area.x, y: area.y + 26, w: area.w - 10, h: height), columns, count: list.count, selected: selectedRow,
+                 hit: { .interface(list[$0].id) }) { i in
+            let s = list[i], r = s.latest
+            func rate(_ value: Double, _ color: SIMD3<Float>) -> Cell { value < 1 ? ("–", Palette.tertiary) : (Format.rate(value), color) }
+            func problems(_ value: Double) -> Cell { value == 0 ? ("–", Palette.tertiary) : ("\(Int(value))", Palette.amber) }
+            return [(r.title, r.isUp ? Palette.primary : Palette.tertiary), (r.name, Palette.secondary),
+                    (r.isUp ? "Up" : "Down", r.isUp ? Palette.secondary : Palette.tertiary), (r.addresses.first ?? "–", Palette.secondary),
+                    rate(s.rate.down, Palette.green), rate(s.rate.up, Palette.blue),
+                    (Format.bytes(s.total.down), Palette.primary), (Format.bytes(s.total.up), Palette.primary),
+                    problems(s.errors.sum), problems(s.dropped)]
+        }
+
+        guard let s = list.first(where: { $0.id == interface }) else { return }
+        var y = area.y + 26 + height + 22
+        let half = ((area.w - 40) / 2).rounded(), right = Rect(x: area.x + half + 40, y: y, w: half, h: 0)
+        heading(s.latest.title, area.x, y, note: s.id)
+        heading("Traffic", right.x, y, note: "last minute")
+        y += 26
+        let others = s.latest.addresses.dropFirst()
+        let facts: [(String, String)] = [
+            ("Address", s.latest.addresses.first ?? "None"), ("Also", others.isEmpty ? "–" : others.joined(separator: ", ")),
+            ("Link speed", s.latest.speed > 0 ? Format.bits(s.latest.speed) : "Not known"), ("Largest packet", "\(s.latest.mtu) B"),
+            ("Packets per second", "\(Int(s.packetRate.down)) in, \(Int(s.packetRate.up)) out"),
+            ("Peak", "\(Format.rate(s.peak.down)) down, \(Format.rate(s.peak.up)) up"),
+            ("Since the Mac started", "\(Format.bytes(s.latest.bytes.down)) received, \(Format.bytes(s.latest.bytes.up)) sent"),
+        ]
+        for (i, fact) in facts.enumerated() where y + Float(i) * 20 + 18 < area.bottom {
+            let rowY = y + Float(i) * 20
+            copyable(fact.1, Rect(x: area.x - 6, y: rowY - 2, w: half + 6, h: 20))
+            canvas.text(fact.0, area.x, rowY, Palette.secondary)
+            canvas.text(canvas.fit(fact.1, half - 160), area.x + 160, rowY, Palette.primary)
+        }
+        let h = min(max(area.bottom - y, 0), 150)
+        guard h > 40 else { return }
+        let middle = (y + h * 0.62).rounded()
+        canvas.graph(s.trendIn, Rect(x: right.x, y: y, w: half, h: middle - y), Palette.green)
+        divider(right.x, middle, half)
+        canvas.graph(s.trendOut, Rect(x: right.x, y: middle + 1, w: half, h: y + h - middle - 1), Palette.blue, hanging: true)
+    }
+
+    // MARK: - DNS
+
+    func drawDNS(_ area: Rect) {
+        guard seesPackets else {
+            heading("DNS", area.x, area.y)
+            canvas.text("Shows which names your apps look up, who answers and how fast.", area.x, area.y + 28, Palette.secondary)
+            drawOffer(area.x, area.y + 60, area.w)
+            return
+        }
+        let t = tracker, resolvers = t.resolvers.values.sorted { ($1.count, $0.server) < ($0.count, $1.server) }
+        let total = resolvers.reduce(0) { $0 + $1.count }
+        heading("Name servers", area.x, area.y, note: "\(total) lookups since start")
+        func problem(_ n: Int) -> Cell { n == 0 ? ("–", Palette.tertiary) : ("\(n)", Palette.amber) }
+        let height = Float(min(max(resolvers.count, 1), 6)) * Self.rowHeight + 30
+        drawList(Rect(x: area.x, y: area.y + 26, w: area.w, h: height),
+                 [Column(title: "Server"), Column(title: "Lookups", width: 60, right: true), Column(title: "Median", width: 60, right: true),
+                  Column(title: "95% within", width: 72, right: true), Column(title: "No such name", width: 90, right: true),
+                  Column(title: "Failed", width: 50, right: true), Column(title: "Timed out", width: 64, right: true)],
+                 count: resolvers.count, isMain: false, hit: { .copy(resolvers[$0].server) }) { i in
+            let r = resolvers[i]
+            return [(r.server, Palette.primary), ("\(r.count)", Palette.primary), (Format.milliseconds(r.latency(0.5)), Palette.secondary),
+                    (Format.milliseconds(r.latency(0.95)), Palette.secondary),
+                    (r.missing == 0 ? "–" : "\(r.missing)", r.missing == 0 ? Palette.tertiary : Palette.secondary), problem(r.failed), problem(r.timedOut)]
+        }
+        if resolvers.isEmpty {
+            canvas.text("Nothing looked up yet. Apps that encrypt their lookups are not seen here, but their connections still get names.",
+                        area.x + 8, area.y + 56, Palette.secondary)
+        }
+
+        let y = area.y + 26 + height + 22, gap: Float = 40, w = ((area.w - gap) * 0.64).rounded()
+        let latest = Array(t.answers.suffix(200).reversed())
+        heading("Latest", area.x, y)
+        drawList(Rect(x: area.x, y: y + 26, w: w, h: area.bottom - y - 26),
+                 [Column(title: "Name"), Column(title: "Type", width: 50), Column(title: "Answer", width: 190), Column(title: "Time", width: 56, right: true)],
+                 count: latest.count, isMain: false, hit: { .copy(latest[$0].host) }) { i in
+            let a = latest[i]
+            let answer = a.outcome != .ok ? a.outcome.rawValue
+                : a.addresses.isEmpty ? "OK" : a.addresses[0] + (a.addresses.count > 1 ? " +\(a.addresses.count - 1)" : "")
+            let color = a.outcome == .ok ? Palette.secondary : a.outcome == .notFound ? Palette.tertiary : Palette.amber
+            return [(a.host, Palette.primary), (a.kind, Palette.tertiary), (answer, color),
+                    (a.outcome == .timeout ? "–" : Format.milliseconds(a.latency), Palette.secondary)]
+        }
+        var counts: [String: Int] = [:]
+        for a in t.answers { counts[a.host, default: 0] += 1 }
+        let names = counts.sorted { ($1.value, $0.key) < ($0.value, $1.key) }
+        heading("Asked for most", area.x + w + gap, y)
+        drawList(Rect(x: area.x + w + gap, y: y + 26, w: area.w - w - gap, h: area.bottom - y - 26),
+                 [Column(title: "Name"), Column(title: "Lookups", width: 56, right: true)],
+                 count: names.count, isMain: false, hit: { .copy(names[$0].key) }) { [(names[$0].key, Palette.primary), ("\(names[$0].value)", Palette.secondary)] }
+    }
+
+    /// Why names need a password, and the button that asks for it.
+    func drawOffer(_ x: Float, _ y: Float, _ w: Float) {
+        switch packets {
+        case .asking: canvas.text("Waiting for the password…", x, y + 4, Palette.secondary)
+        case .failed(let reason):
+            canvas.text(canvas.fit(reason, w), x, y, Palette.amber)
+            _ = button("Try again…", x, y + 24, .readPackets)
+        default:
+            _ = button("Show names…", x, y, .readPackets)
+            canvas.text("macOS asks for an administrator's password, each time Mother starts.", x, y + 36, Palette.tertiary)
+            canvas.text("Only opening the network for reading runs with those rights. Nothing is installed.", x, y + 54, Palette.tertiary)
+        }
+    }
+}

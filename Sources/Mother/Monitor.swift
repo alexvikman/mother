@@ -1,0 +1,789 @@
+import Foundation
+import MotherCapture
+import MotherCore
+import simd
+
+enum Tab: Int, CaseIterable {
+    case overview = 1, details, activity, graphs, health, sockets, interfaces, dns, rules
+    var title: String { self == .dns ? "DNS" : "\(self)".capitalized }
+}
+
+enum Key: Equatable {
+    case character(Character)
+    case up, down, left, right, pageUp, pageDown, home, end, enter, escape, backspace, tab, backTab
+}
+
+/// A change the user can pick for the selected connection.
+struct RuleChoice {
+    enum Change { case set(RuleTarget, RuleAction), remove(RuleTarget) }
+    let title: String
+    let detail: String
+    let change: Change
+    var blocks: Bool { if case .set(_, .block) = change { true } else { false } }
+}
+
+/// Column the apps in Activity are sorted by.
+enum ActivityColumn: CaseIterable { case name, share, now, peak, total, connections, blocked, destinations }
+
+/// One line in the table of connections.
+enum TableLine {
+    case group(ConnectionGroup), connection(Connection, nested: Bool)
+}
+
+/// The connections of one app, folded into a line.
+struct ConnectionGroup {
+    let app: String
+    var members: [Connection] = []
+    var rate = Usage()
+    var open = 0, tcp = 0, blocked = 0
+    var resent = 0.0
+    var isHeld = false
+
+    mutating func add(_ c: Connection) {
+        members.append(c)
+        rate += Usage(down: c.stats.rateIn, up: c.stats.rateOut)
+        resent += c.stats.resentBytes
+        if c.isOpen { open += 1 }
+        if c.flow.transport == .tcp { tcp += 1 }
+        if c.status == .blocked { blocked += 1 }
+        if c.status == .held { isHeld = true }
+    }
+
+    /// The open connections added together.
+    var trend: Trend {
+        let open = members.filter(\.isOpen), count = open.map(\.trend.count).max() ?? 0
+        var sums = [Float](repeating: 0, count: count)
+        for c in open {
+            // Counted from the newest, as they started at different times.
+            for i in 0..<c.trend.count { sums[count - c.trend.count + i] += c.trend[i] }
+        }
+        var trend = Trend(capacity: 120)
+        sums.forEach { trend.append($0) }
+        return trend
+    }
+}
+
+/// The whole state behind the screen: traffic, rules, navigation and what the renderer should draw.
+/// Has no knowledge of windows or Metal, so it can also run headless.
+@MainActor
+final class Monitor {
+    enum Mode { case normal, filter, command, help, choose(app: String, host: String?, [RuleChoice]) }
+    enum Hit {
+        case tab(Tab), connection(UInt64), process(String), rule(RuleTarget), sort(SortKey)
+        case hold(RuleAction, remember: Bool), choice(Int), chooseRule, filterProcess(String), dismiss
+        case filterField, clearFilter, pause
+        case toggleGroups, toggleHistory, group(String), copy(String)
+        case direction(Direction), activitySort(ActivityColumn)
+        case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
+        case readPackets, timeline(Int), window(Double), toggleAddresses
+    }
+
+    static let maxInput = 80
+    var isTyping: Bool {
+        switch mode { case .filter, .command: true; default: false }
+    }
+
+    // Read by the renderer
+    private(set) var size: SIMD2<Float>
+    var canvas: Canvas
+    /// Called when there is something new to draw.
+    var onChange: (() -> Void)?
+    var onCopy: ((String) -> Void)?
+
+    // Traffic
+    /// One of these is running: real traffic, which cannot be blocked yet, or made-up traffic, which can.
+    private var capture: KernelCapture?
+    private(set) var listeners: [Listener] = []
+    private(set) var interfaces = InterfaceTracker(step: 1)
+    private var sinceInterfaces = 0.0
+    private(set) var packets = PacketEngine.State.off
+    /// Stands in for the packet engine when trying things out.
+    var rehearsal: [PacketNews] = []
+    /// Whether names, DNS and resets are known.
+    var seesPackets: Bool { live.seesPackets }
+    var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
+    private var simulator: TrafficSimulator?
+    private var live: ConnectionTracker
+    private var snapshot: ConnectionTracker?
+    private var sinceSimulation = 0.0
+    var tracker: ConnectionTracker { snapshot ?? live }
+    var isPaused: Bool { snapshot != nil }
+    var isSimulated: Bool { simulator != nil }
+    var rules: RuleStore { simulator?.rules ?? RuleStore() }
+    var held: Flow? { simulator?.pending }
+    /// Seconds between readings of the traffic.
+    let step: Double
+    private var heldSince = 0.0
+
+    // Navigation
+    private(set) var tab = Tab.overview
+    var mode = Mode.normal
+    var connection: UInt64?
+    /// Remembered so the details stay readable after the connection is gone.
+    var subject: Connection?
+    var selectedIndex = 0
+    private(set) var isGrouped = false
+    private(set) var showsHistory = false
+    private(set) var expanded: Set<String> = []
+    /// App whose line is selected, instead of a connection.
+    var group: String?
+    private var historyCache = HistoryCache()
+    private(set) var direction = Direction.down
+    private(set) var activitySort = ActivityColumn.share
+    private(set) var activityDescending = true
+    var process: String?
+    var listener: UInt64?
+    var interface: String?
+    /// In Health: what is selected, and which findings show all they have.
+    var evidence: Finding.Evidence?
+    private(set) var unfolded: Set<String> = []
+    /// How far back Health looks, in seconds.
+    private(set) var window = 300.0
+    /// Which of the tracker's timelines Graphs shows.
+    private(set) var timeline = 0
+    /// Addresses instead of names.
+    private(set) var showsAddresses = false
+    var rule: RuleTarget?
+    private(set) var sortKey = SortKey.process
+    private(set) var sortDescending = false
+    private(set) var filterText = ""
+    var filter = ConnectionFilter()
+    var input = ""
+    private var pastCommands: [String] = []
+    private var recallIndex: Int?
+    var pointer: SIMD2<Float>?
+
+    // Filled in while drawing, used by the keyboard and mouse
+    enum Row: Equatable { case connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence) }
+    var rows: [Row] = []
+    var hits: [(rect: Rect, hit: Hit)] = []
+    var scroll = 0
+    var visibleRows = 1
+    /// Lines that can be scrolled in the current view.
+    var lineCount = 0
+    var followSelection = true
+
+    /// Why there is nothing to show.
+    private(set) var failure: String?
+    private(set) var log: [(verb: String, flow: Flow, color: SIMD3<Float>)] = []
+    private(set) var message: (text: String, color: SIMD3<Float>, until: Double)?
+    /// Something changed that the canvas does not show yet.
+    private(set) var isDirty = true { didSet { if isDirty { onChange?() } } }
+
+    init(size: SIMD2<Float>, fonts: [FontMetrics], simulated: Bool, seed: UInt64 = 1999) {
+        self.size = size
+        step = simulated ? 0.1 : KernelCapture.step
+        live = ConnectionTracker(step: step, seesPackets: simulated)
+        canvas = Canvas(fonts: fonts)
+        if simulated {
+            simulator = TrafficSimulator(seed: seed)
+            receive(simulator!.prefill(), quiet: true)
+            say("Simulated traffic. Your real network is not touched.")
+        } else {
+            do { capture = try KernelCapture() } catch { failure = "This Mac's traffic cannot be read: \(error)" }
+            live.leastLatency = capture?.leastLatency ?? [:]
+        }
+        rebuild()
+    }
+
+    func resize(_ newSize: SIMD2<Float>) {
+        guard newSize != size, newSize.x > 0, newSize.y > 0 else { return }
+        size = newSize
+        isDirty = true
+    }
+
+    // MARK: - Time
+
+    /// Runs traffic. Called from a timer even when the window is hidden.
+    func simulate(_ dt: Double) {
+        sinceSimulation += dt
+        // Timers are never exact.
+        guard sinceSimulation >= step * 0.9 else { return }
+        let before = held?.id
+        receive(simulator?.tick(sinceSimulation) ?? capture?.poll(adding: rehearsal) ?? [], quiet: false)
+        rehearsal.removeAll()
+        readNetwork(sinceSimulation)
+        live.advance(sinceSimulation)
+        if let held, held.id != before { heldSince = live.clock }
+        sinceSimulation = 0
+        if let message, message.until < live.clock { self.message = nil }
+        isDirty = true
+    }
+
+    /// Everything about the Mac's network that is not connections.
+    private func readNetwork(_ dt: Double) {
+        guard capture != nil else { return }
+        let before = packets
+        packets = capture!.packets
+        if case .reading = packets { live.seesPackets = true }
+        if packets != before, tab != .dns {
+            switch packets {
+            case .reading: say("New connections now show names.", Palette.green)
+            case .failed(let reason): say(reason, Palette.amber)
+            default: break
+            }
+        }
+        sinceInterfaces += dt
+        // A paused picture stands still.
+        guard !isPaused else { return }
+        listeners = capture!.listeners
+        // Costs more than all connections together, and once a second is plenty.
+        guard sinceInterfaces >= 0.95 || interfaces.all.isEmpty else { return }
+        interfaces.take(capture!.readInterfaces(), sinceInterfaces)
+        sinceInterfaces = 0
+    }
+
+    /// Starts as if the packet engine was running, for trying things out.
+    func rehearse(_ news: [PacketNews]) {
+        live.seesPackets = true
+        rehearsal += news
+    }
+
+    private func receive(_ events: [FlowEvent], quiet: Bool) {
+        for event in events {
+            live.handle(event)
+            guard !quiet else { continue }
+            switch event {
+            case .opened(let flow): record("Opened", flow, Palette.tertiary)
+            case .blocked(let flow): record("Blocked", flow, Palette.red)
+            case .undecided(let flow):
+                record("Waiting", flow, Palette.amber)
+                snapshot = nil   // A question must never hide behind a paused picture
+            case .closed(let id, let reason) where reason.isFailure:
+                if let flow = live.connections[id]?.flow { record(reason.rawValue, flow, Palette.amber) }
+            default: break
+            }
+        }
+    }
+
+    private func record(_ verb: String, _ flow: Flow, _ color: SIMD3<Float>) {
+        log.append((verb, flow, color))
+        if log.count > 40 { log.removeFirst(log.count - 40) }
+    }
+
+    func say(_ text: String, _ color: SIMD3<Float> = Palette.secondary) {
+        message = (text, color, live.clock + 6)
+        isDirty = true
+    }
+
+    /// Rebuilds the canvas. Returns false when the picture is already up to date.
+    @discardableResult
+    func rebuild() -> Bool {
+        guard isDirty else { return false }
+        isDirty = false
+        draw()
+        return true
+    }
+
+    // MARK: - Navigation
+
+    func show(_ next: Tab) {
+        guard next != tab else { return }
+        tab = next
+        scroll = 0
+        followSelection = true
+        isDirty = true
+    }
+
+    var selectedRow: Int? {
+        rows.firstIndex {
+            switch $0 {
+            case .connection(let id): id == connection
+            case .group(let app): app == group
+            case .process(let name): name == process
+            case .rule(let target): target == rule
+            case .listener(let id): id == listener
+            case .interface(let name): name == interface
+            case .evidence(let item): item == evidence
+            }
+        }
+    }
+
+    private func select(_ index: Int) {
+        guard !rows.isEmpty else { return }
+        switch rows[min(max(index, 0), rows.count - 1)] {
+        case .connection(let id): connection = id; group = nil
+        case .group(let app): group = app; connection = nil
+        case .process(let name): process = name
+        case .rule(let target): rule = target
+        case .listener(let id): listener = id
+        case .interface(let name): interface = name
+        case .evidence(let item): evidence = item
+        }
+        followSelection = true
+        isDirty = true
+    }
+
+    func scroll(by lines: Int) {
+        scroll = min(max(scroll + lines, 0), max(lineCount - visibleRows, 0))
+        followSelection = false
+        isDirty = true
+    }
+
+    func sort(by key: SortKey) {
+        if key == sortKey { sortDescending.toggle() } else {
+            sortKey = key
+            sortDescending = key.startsDescending
+        }
+        isDirty = true
+    }
+
+    func setFilter(_ text: String) {
+        filterText = text
+        filter = ConnectionFilter(text)
+        scroll = 0
+        isDirty = true
+    }
+
+    // MARK: - Groups and history
+
+    /// The connections to show, in order.
+    func listed(where filter: ConnectionFilter) -> [Connection] {
+        showsHistory
+            ? tracker.sortedWithHistory(by: sortKey, descending: sortDescending, where: filter, cache: &historyCache)
+            : tracker.sorted(by: sortKey, descending: sortDescending, where: filter)
+    }
+
+    /// Folds the list by app. Sorting by traffic puts the busiest app first, everything else goes by name.
+    func grouped(_ list: [Connection]) -> [TableLine] {
+        var groups: [String: ConnectionGroup] = [:]
+        for c in list { groups[c.flow.app, default: ConnectionGroup(app: c.flow.app)].add(c) }
+        let direction: Direction? = sortKey == .down ? .down : sortKey == .up ? .up : nil
+        let backwards = sortDescending && (direction != nil || sortKey == .process)
+        let sorted = groups.values.sorted { a, b in
+            if a.isHeld != b.isHeld { return a.isHeld }
+            if let direction, a.rate[direction] != b.rate[direction] { return (a.rate[direction] > b.rate[direction]) == backwards }
+            return Self.alphabetical(a.app, b.app) != (backwards && direction == nil)
+        }
+        return sorted.flatMap { group in
+            [.group(group)] + (expanded.contains(group.app) ? group.members.map { .connection($0, nested: true) } : [])
+        }
+    }
+
+    /// Ignores case, except between names that differ in nothing else.
+    static func alphabetical(_ a: String, _ b: String) -> Bool { (a.lowercased(), a) < (b.lowercased(), b) }
+
+    private func toggleGroups() {
+        isGrouped.toggle()
+        if isGrouped, let id = connection, let app = tracker.connection(id)?.flow.app { group = app }
+        connection = nil
+        if !isGrouped { group = nil }
+        scroll = 0
+        followSelection = true
+    }
+
+    private func toggleHistory() {
+        showsHistory.toggle()
+        historyCache = HistoryCache()
+    }
+
+    /// Opens or closes an app's line. Without `open`, it does the opposite of what it is.
+    private func fold(_ app: String, open: Bool? = nil) {
+        if open ?? !expanded.contains(app) { expanded.insert(app) } else {
+            expanded.remove(app)
+            group = app
+            connection = nil
+        }
+        followSelection = true
+    }
+
+    /// The app whose line or connection is selected in the grouped table.
+    private var foldable: String? {
+        guard isGrouped, tab == .overview else { return nil }
+        return group ?? connection.flatMap { tracker.connection($0)?.flow.app }
+    }
+
+    // MARK: - Copying
+
+    func copy(_ text: String) {
+        onCopy?(text)
+        say("Copied \(text)")
+    }
+
+    func copySelection() {
+        switch tab {
+        case _ where isTyping: if !input.isEmpty { copy(input) }
+        case .rules: if let rule { copy(rule.host ?? name(of: rule)) }
+        case .activity: if let process { copy(process) }
+        case .sockets: if let item = listeners.first(where: { $0.id == listener }) { copy("\(item.port)") }
+        case .interfaces: if let address = interfaces.all.first(where: { $0.id == interface })?.latest.addresses.first { copy(address) }
+        case .health: if let evidence { copy(evidence.subject) }
+        default:
+            if let group { return copy(group) }
+            guard let flow = connection.flatMap({ tracker.connection($0)?.flow ?? subject?.flow }) else {
+                return say("Select something to copy first.", Palette.amber)
+            }
+            copy(flow.endpoint)
+        }
+    }
+
+    private func open(_ row: Row) {
+        switch row {
+        case .connection(let id): connection = id; group = nil; show(.details)
+        case .group(let app): fold(app)
+        case .process(let name):
+            let name = name.lowercased()
+            setFilter("process:" + (name.contains(" ") ? "\"\(name)\"" : name))
+            show(.overview)
+        case .rule, .listener, .interface: break
+        case .evidence(let item):
+            guard !item.filter.isEmpty else { return }
+            setFilter(item.filter)
+            // What failed has usually ended.
+            if !tracker.connections.values.contains(where: filter.matches) { showsHistory = true }
+            show(.overview)
+        }
+    }
+
+    // MARK: - Keyboard
+
+    func press(_ key: Key) {
+        isDirty = true
+        switch mode {
+        case .filter: editFilter(key)
+        case .command: editCommand(key)
+        case .help: mode = .normal
+        case .choose(_, _, let choices):
+            if case .character(let c) = key, let n = c.wholeNumberValue, choices.indices.contains(n - 1) {
+                choose(n - 1)
+            } else if key == .escape {
+                mode = .normal
+            }
+        case .normal: navigate(key)
+        }
+    }
+
+    private func navigate(_ key: Key) {
+        let row = selectedRow
+        switch key {
+        case .up, .character("k"): select((row ?? rows.count) - 1)
+        case .down, .character("j"): select((row ?? -1) + 1)
+        case .left: if let app = foldable { fold(app, open: false) }
+        case .right: if let app = foldable { fold(app, open: true) }
+        case .pageUp: select((row ?? 0) - visibleRows)
+        case .pageDown: select((row ?? 0) + visibleRows)
+        case .home: select(0)
+        case .end: select(rows.count - 1)
+        case .enter: if let row { open(rows[row]) }
+        case .tab: show(Tab(rawValue: tab.rawValue % Tab.allCases.count + 1)!)
+        case .backTab: show(Tab(rawValue: (tab.rawValue + Tab.allCases.count - 2) % Tab.allCases.count + 1)!)
+        case .escape:
+            if tab != .overview { show(.overview) } else if !filterText.isEmpty { setFilter("") } else { connection = nil; group = nil }
+        case .backspace: deleteRule()
+        case .character(let c):
+            if let n = c.wholeNumberValue, let tab = Tab(rawValue: n) { return show(tab) }
+            command(c)
+        }
+    }
+
+    private func command(_ c: Character) {
+        switch c {
+        case "y": decide(.allow, remember: false)
+        case "Y": decide(.allow, remember: true)
+        case "n": decide(.block, remember: false)
+        case "N": decide(.block, remember: true)
+        case "/": startFilter()
+        case ":": mode = .command; input = ""; recallIndex = nil
+        case "?", "h": mode = .help
+        case "b": chooseRule()
+        case "a": show(.overview); toggleGroups()
+        case "t": toggleHistory()
+        case "c": copySelection()
+        case "i": showsAddresses.toggle()
+        case "x": clear()
+        case "w" where tab == .health:
+            let windows = ConnectionTracker.windows
+            window = windows[(windows.firstIndex(of: window)! + 1) % windows.count]
+        case "w" where tab == .graphs: timeline = (timeline + 1) % tracker.timelines.count
+        case " " where tab == .health: if let evidence { toggleFinding(of: evidence) }
+        case "d" where tab == .activity: direction = direction == .down ? .up : .down
+        case "s" where tab == .activity:
+            let columns = ActivityColumn.allCases.filter { isSimulated || $0 != .blocked }
+            sortActivity(by: columns[(columns.firstIndex(of: activitySort)! + 1) % columns.count])
+        case "r" where tab == .activity: activityDescending.toggle()
+        case " " where tab == .overview: if let app = foldable { fold(app) }
+        case "s":
+            let keys = SortKey.allCases
+            sort(by: keys[(keys.firstIndex(of: sortKey)! + 1) % keys.count])
+        case "r": sortDescending.toggle()
+        case "p": togglePause()
+        case "d" where tab == .rules: deleteRule()
+        case " " where tab == .rules:
+            if let rule, let current = rules.all.first(where: { $0.target == rule }) {
+                apply(.set(rule, current.action == .block ? .allow : .block))
+            }
+        default: break
+        }
+    }
+
+    /// Counts from now on. Open connections, rules and settings stay.
+    private func clear() {
+        snapshot = nil
+        live.clear()
+        interfaces.clear()
+        historyCache = HistoryCache()
+        log.removeAll()
+        say("Statistics cleared.")
+    }
+
+    private func toggleFinding(of item: Finding.Evidence) {
+        guard let finding = findings().first(where: { $0.evidence.contains(item) }) else { return }
+        toggleFinding(finding.title)
+    }
+
+    private func toggleFinding(_ title: String) {
+        if unfolded.remove(title) == nil { unfolded.insert(title) }
+    }
+
+    /// What the tracker finds, and the interfaces.
+    func findings(window: Double = 300) -> [Finding] {
+        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding])
+    }
+
+    private func sortActivity(by column: ActivityColumn) {
+        if column == activitySort { activityDescending.toggle() } else {
+            activitySort = column
+            activityDescending = column != .name
+        }
+    }
+
+    private func startFilter() {
+        show(.overview)
+        mode = .filter
+        input = filterText
+    }
+
+    private func togglePause() { snapshot = snapshot == nil ? live : nil }
+
+    private func editFilter(_ key: Key) {
+        switch key {
+        case .enter: mode = .normal; if connection == nil { select(0) }
+        case .escape: mode = .normal; setFilter("")
+        case .up, .down: mode = .normal; navigate(key)
+        default: if edit(key) { setFilter(input) }
+        }
+    }
+
+    private func editCommand(_ key: Key) {
+        switch key {
+        case .escape: mode = .normal
+        case .up, .down:
+            guard !pastCommands.isEmpty else { return }
+            let next = (recallIndex ?? pastCommands.count) + (key == .up ? -1 : 1)
+            recallIndex = min(max(next, 0), pastCommands.count)
+            input = recallIndex! < pastCommands.count ? pastCommands[recallIndex!] : ""
+        case .enter:
+            mode = .normal
+            guard input.contains(where: { $0 != " " }) else { return }
+            pastCommands.append(input)
+            run(input)
+        default: _ = edit(key)
+        }
+    }
+
+    private func edit(_ key: Key) -> Bool {
+        switch key {
+        case .character(let c) where c >= " " && c <= "~" && input.count < Self.maxInput: input.append(c)
+        case .backspace: _ = input.popLast()
+        default: return false
+        }
+        return true
+    }
+
+    // MARK: - Mouse
+
+    func move(to point: SIMD2<Float>?) {
+        let before = pointed
+        pointer = point
+        // Most movement changes nothing on screen.
+        if pointed != before { isDirty = true }
+    }
+
+    /// What can be clicked under the pointer.
+    private var pointed: Rect? { pointer.flatMap { p in hits.last { $0.rect.contains(p) }?.rect } }
+
+    /// Returns false when there is nothing to click there.
+    @discardableResult
+    func click(_ point: SIMD2<Float>) -> Bool {
+        move(to: point)
+        isDirty = true
+        guard let hit = hit(at: pointer) else {
+            if case .filter = mode { mode = .normal }
+            return false
+        }
+        // Clicking elsewhere finishes the filter, as in any text field.
+        if case .filter = mode { mode = .normal }
+        switch hit {
+        case .tab(let tab): show(tab)
+        case .connection(let id):
+            // The second click on a row opens it.
+            if connection == id, tab == .overview { open(.connection(id)) } else { connection = id; group = nil; followSelection = true }
+        case .group(let app): if group == app { fold(app) } else { group = app; connection = nil; followSelection = true }
+        case .toggleGroups: toggleGroups()
+        case .toggleHistory: toggleHistory()
+        case .copy(let text): copy(text)
+        case .direction(let new): direction = new
+        case .activitySort(let column): sortActivity(by: column)
+        case .listener(let id): listener = id; followSelection = true
+        case .interface(let name): interface = name; followSelection = true
+        case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
+        case .finding(let title): toggleFinding(title)
+        case .readPackets: capture?.readPackets(); packets = capture?.packets ?? .off
+        case .timeline(let index): timeline = index
+        case .window(let seconds): window = seconds
+        case .toggleAddresses: showsAddresses.toggle()
+        case .process(let name): if process == name { open(.process(name)) } else { process = name }
+        case .filterProcess(let name): open(.process(name))
+        case .rule(let target): rule = target
+        case .sort(let key): sort(by: key)
+        case .hold(let action, let remember): decide(action, remember: remember)
+        case .choice(let index): choose(index)
+        case .chooseRule: chooseRule()
+        case .dismiss: mode = .normal
+        case .filterField: startFilter()
+        case .clearFilter: setFilter("")
+        case .pause: togglePause()
+        }
+        return true
+    }
+
+    private func hit(at p: SIMD2<Float>?) -> Hit? {
+        p.flatMap { p in hits.last { $0.rect.contains(p) }?.hit }
+    }
+
+    // MARK: - Rules
+
+    private func decide(_ action: RuleAction, remember: Bool) {
+        // A short grace period keeps a key already on its way from answering by accident.
+        guard held != nil, live.clock - heldSince > 0.6 else { return }
+        receive(simulator?.decide(action, remember: remember) ?? [], quiet: false)
+        isDirty = true
+    }
+
+    private static let cannotBlock = "Mother can only watch real traffic so far. Blocking needs the network filter."
+
+    /// Offers the changes that make sense for what is selected, narrowest first.
+    private func chooseRule() {
+        guard isSimulated else { return say(Self.cannotBlock, Palette.amber) }
+        if tab == .activity, let process { return chooseRule(forApp: process) }
+        if let group { return chooseRule(forApp: group) }
+        guard let id = connection, let flow = tracker.connection(id)?.flow ?? (subject?.id == id ? subject?.flow : nil) else {
+            return say("Select a connection first.", Palette.amber)
+        }
+        if flow.id == held?.id { return say("Answer the question above first.", Palette.amber) }
+        let app = flow.app, host = flow.destination
+        var choices: [RuleChoice] = []
+        let match = rules.match(app: app, destination: host)
+        if let match { choices.append(removal(of: match.target, match.action)) }
+        if match?.action == .block {
+            // Pointless when the rule is already this narrow: removing it does the same.
+            let exact = RuleTarget(app: app, host: host)
+            if match?.target != exact {
+                choices.append(.init(title: "Make an exception", detail: "Allow \(app) → \(host)", change: .set(exact, .allow)))
+            }
+        } else {
+            let wide = RuleStore.isAddress(host) ? host : TargetResolver.baseDomain(host)
+            choices.append(.init(title: "Block for this app", detail: "\(app) → \(host)",
+                                 change: .set(RuleTarget(app: app, host: host), .block)))
+            choices.append(.init(title: "Block for all apps", detail: RuleStore.isAddress(host) ? host : "\(wide) and everything under it",
+                                 change: .set(RuleTarget(host: wide), .block)))
+            choices.append(blocking(app))
+        }
+        mode = .choose(app: app, host: host, choices)
+    }
+
+    private func chooseRule(forApp app: String) {
+        let rule = rules.all.first { $0.target == RuleTarget(app: app) }
+        var choices = rule.map { [removal(of: $0.target, $0.action)] } ?? []
+        if rule?.action != .block { choices.append(blocking(app)) }
+        mode = .choose(app: app, host: nil, choices)
+    }
+
+    private func blocking(_ app: String) -> RuleChoice {
+        .init(title: "Block the whole app", detail: "Everything from \(app)", change: .set(RuleTarget(app: app), .block))
+    }
+
+    private func removal(of target: RuleTarget, _ action: RuleAction) -> RuleChoice {
+        .init(title: "Remove the rule", detail: "\(action == .block ? "Block" : "Allow") \(describe(target))", change: .remove(target))
+    }
+
+    private func choose(_ index: Int) {
+        guard case .choose(_, _, let choices) = mode, choices.indices.contains(index) else { return }
+        mode = .normal
+        apply(choices[index].change)
+    }
+
+    private func deleteRule() {
+        guard tab == .rules, let rule else { return }
+        let index = selectedRow ?? 0
+        apply(.remove(rule))
+        rows = rules.all.map { .rule($0.target) }
+        self.rule = nil
+        select(index)
+    }
+
+    private func apply(_ change: RuleChoice.Change) {
+        switch change {
+        case .set(let target, let action):
+            say("\(action == .block ? "Blocking" : "Allowing") \(describe(target))", action == .block ? Palette.red : Palette.green)
+            receive(simulator?.apply([target], action) ?? [], quiet: false)
+            // A narrower rule may still decide, and then this one has no effect where the user is looking.
+            if let flow = connection.flatMap({ live.connections[$0]?.flow }), target.host != nil || target.app == flow.app.lowercased(),
+               let match = rules.match(app: flow.app, destination: flow.destination),
+               match.target != target, match.action != action, Self.covers(target, flow) {
+                say("Saved, but the narrower rule for \(describe(match.target)) decides here.", Palette.amber)
+            }
+        case .remove(let target):
+            simulator?.removeRule(target)
+            say("Removed the rule for \(describe(target))")
+        }
+        isDirty = true
+    }
+
+    private static func covers(_ target: RuleTarget, _ flow: Flow) -> Bool {
+        var only = RuleStore()
+        only.set(target, .block)
+        return only.action(app: flow.app, destination: flow.destination) != nil
+    }
+
+    func describe(_ target: RuleTarget) -> String {
+        "\(name(of: target)) → \(target.host ?? "everything")"
+    }
+
+    /// Rules store names in lower case. This gives back the app's own spelling.
+    func name(of target: RuleTarget) -> String {
+        guard let app = target.app else { return "all apps" }
+        return simulator?.appNames.first { $0.lowercased() == app } ?? app
+    }
+
+    // MARK: - Commands
+
+    func run(_ line: String) {
+        guard let command = Command.parse(line) else { return say("Unknown command. Press ? for help.", Palette.amber) }
+        switch command {
+        case .rule, .ask:
+            guard simulator != nil else { return say(Self.cannotBlock, Palette.amber) }
+            runSimulated(command)
+        case .filter(let text):
+            setFilter(text)
+            show(.overview)
+        case .help:
+            mode = .help
+        }
+    }
+
+    private func runSimulated(_ command: Command) {
+        switch command {
+        case .rule(let action, let text):
+            let targets = TargetResolver.resolve(text, apps: simulator?.appNames ?? [], hosts: simulator?.knownHosts ?? [])
+            guard !targets.isEmpty else { return say("No app or domain matches \(text).", Palette.amber) }
+            targets.forEach { apply(.set($0, action)) }
+        case .ask:
+            let events = simulator?.askNow() ?? []
+            if events.isEmpty { say("Nothing more to ask about.", Palette.amber) }
+            heldSince = live.clock
+            receive(events, quiet: false)
+        default: break
+        }
+    }
+}

@@ -1,0 +1,64 @@
+//! Finds addresses, ports and content in an IP packet. Nothing in a packet is trusted to be as long as it says.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug)]
+pub struct Packet<'a> {
+    pub transport: Transport,
+    pub from: SocketAddr,
+    pub to: SocketAddr,
+    /// Sequence number, for TCP.
+    pub sequence: u32,
+    pub is_reset: bool,
+    /// The sender is done.
+    pub is_last: bool,
+    pub content: &'a [u8],
+}
+
+pub fn be16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+pub fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+pub fn parse(b: &[u8]) -> Option<Packet<'_>> {
+    let (protocol, from, to, body): (u8, IpAddr, IpAddr, &[u8]) = match b.first()? >> 4 {
+        4 => {
+            let header = usize::from(b[0] & 15) * 4;
+            let total = usize::from(be16(b, 2)?);
+            // Zero when the network card cuts up large packets after we have seen them.
+            let end = if total == 0 { b.len() } else { total.min(b.len()) };
+            let ip = |at: usize| Some(Ipv4Addr::from(<[u8; 4]>::try_from(b.get(at..at + 4)?).ok()?));
+            (*b.get(9)?, ip(12)?.into(), ip(16)?.into(), b.get(header..end)?)
+        }
+        6 => {
+            let length = usize::from(be16(b, 4)?);
+            let end = if length == 0 { b.len() } else { (40 + length).min(b.len()) };
+            let ip = |at: usize| Some(Ipv6Addr::from(<[u8; 16]>::try_from(b.get(at..at + 16)?).ok()?));
+            (*b.get(6)?, ip(8)?.into(), ip(24)?.into(), b.get(40..end)?)
+        }
+        _ => return None,
+    };
+    let from = SocketAddr::new(from, be16(body, 0)?);
+    let to = SocketAddr::new(to, be16(body, 2)?);
+    match protocol {
+        6 => Some(Packet {
+            transport: Transport::Tcp,
+            from,
+            to,
+            sequence: be32(body, 4)?,
+            is_reset: body.get(13)? & 4 != 0,
+            is_last: body.get(13)? & 1 != 0,
+            content: body.get(usize::from(body.get(12)? >> 4) * 4..)?,
+        }),
+        17 => Some(Packet { transport: Transport::Udp, from, to, sequence: 0, is_reset: false, is_last: false, content: body.get(8..)? }),
+        _ => None,
+    }
+}
