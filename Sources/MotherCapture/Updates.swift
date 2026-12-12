@@ -10,6 +10,7 @@ import Security
 public enum Updates {
     /// Public keys, as in an OpenSSH `.pub` file. More than one allows changing keys. `scripts/release-key.sh` adds one.
     static let keys: [String] = [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIvvKHsqsbCWaLe7zsG29PysIW8ftlMTr/s8ju3z7rRZ mother-release",
     ]
     /// What the signature is for, so that one made for something else does not count (`ssh-keygen -n`).
     static let namespace = "mother-release"
