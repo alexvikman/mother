@@ -4,11 +4,14 @@ import MotherCore
 import Security
 
 /// A program that wants to read the history.
-public struct Asker: Sendable, Equatable {
+public struct Asker: Sendable, Hashable {
     /// Who signed it and what it is called, which stays the same when it is updated.
     let identity: String
     public let name: String
     public let signature: String
+
+    /// What its developer calls it, and the developer's number at Apple. Tells apart those with the same name.
+    public var origin: String { identity.split(separator: ":").dropFirst().reversed().joined(separator: ", ") }
 
     /// The program that started this one, for `Mother --mcp`. Nil when it is not possible to tell who it is, as for scripts.
     static func parent() -> Asker? { starter(of: getpid()) }

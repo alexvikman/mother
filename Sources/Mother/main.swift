@@ -2,13 +2,14 @@ import AppKit
 import MotherCapture
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let stats = Stats()
     private var activity: NSObjectProtocol?
     private var desk: InquiryDesk?
     private var archive: Archive?
     private var model: Monitor?
+    private var settings: SettingsWindow?
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
 
@@ -25,10 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The title bar takes the background colour, so window and content read as one surface.
         let c = Palette.background
         window.backgroundColor = NSColor(srgbRed: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
-        window.appearance = NSAppearance(named: .darkAqua)
         window.minSize = NSSize(width: 1180, height: 720)
         window.collectionBehavior = .fullScreenPrimary
         window.isReleasedWhenClosed = false
+        window.delegate = self
         do {
             let view = try ConsoleView(frame: NSRect(origin: .zero, size: window.contentLayoutRect.size),
                                     scale: screen?.backingScaleFactor ?? 2)
@@ -61,18 +62,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.window = window
         if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
             model.offerHelper()
-            let archive = Archive()
+            let archive = Archive(days: Preferences.days)
             self.archive = archive
             self.model = model
             model.keep(in: archive)
-            model.onSavedHistory = { [weak self] in self?.showSavedHistory() }
+            model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
             desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) { model?.saveEverything() }
 
-    // MARK: - Saved history
+    // MARK: - Who may read the history
 
     /// Whether a program, such as Claude, may read what is saved.
     private func ask(about asker: Asker) {
@@ -80,11 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         waiting.append(asker)
         let alert = NSAlert()
         alert.messageText = "Let “\(asker.name)” read your network history?"
-        alert.informativeText = "It wants to see which apps have used the network during the last 30 days, and which sites and services they have contacted. "
-            + "If it is an AI assistant, what it reads is sent to the company behind it.\n\nSigned by: \(asker.signature)\n\nMother remembers your answer. Change it under History, Saved…"
+        alert.informativeText = "It wants to see which apps have used the network during the last \(archive.days == 0 ? Archive.mostDays : archive.days) days, and which sites and services they have contacted. "
+            + "If it is an AI assistant, what it reads is sent to the company behind it.\n\nSigned by: \(asker.signature)\n\nMother remembers your answer. Change it in Settings."
         // Return should not say yes to something this private.
         alert.addButton(withTitle: "Don’t Allow")
         alert.addButton(withTitle: "Allow")
+        if !window.isVisible { window.orderFront(nil) }
         NSApp.requestUserAttention(.informationalRequest)
         alert.beginSheetModal(for: window) { [weak self] answer in
             archive.remember(asker, mayRead: answer == .alertSecondButtonReturn)
@@ -92,48 +94,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showSavedHistory() {
-        guard let window, let archive, let model else { return }
-        let alert = NSAlert(), trouble = archive.trouble
-        alert.messageText = trouble == nil ? "Mother saves 30 days of history" : "Nothing is being saved"
-        var lines = trouble.map { ["\($0).", "If macOS asks about a key named “Mother history”, choose Always Allow."] } ?? []
-        if trouble == nil {
-            let summary = archive.summary()
-            if let since = summary.since {
-                lines.append("Saved since \(Date(timeIntervalSince1970: since).formatted(date: .abbreviated, time: .shortened)), \(Int64(summary.bytes).formatted(.byteCount(style: .file))).")
-            }
-            lines.append("The file never leaves this Mac. Names of apps, sites and addresses in it are encrypted, with a key that macOS only gives to Mother.")
-            lines.append(summary.readers.isEmpty ? "No other program may read it." : "May also read it: \(summary.readers.joined(separator: ", ")).")
-        }
-        alert.informativeText = lines.joined(separator: "\n\n")
-        alert.addButton(withTitle: "Done")
-        alert.addButton(withTitle: trouble == nil ? "Ask Again Who May Read" : "Try Again")
-        alert.addButton(withTitle: "Erase All History…").hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { [weak self] answer in
-            switch answer {
-            case .alertSecondButtonReturn: if trouble == nil { archive.forgetAskers() } else { archive.tryAgain() }
-            case .alertThirdButtonReturn: self?.confirmErasing(window, archive, model)
-            default: break
-            }
-        }
+    // MARK: - Settings and About
+
+    @objc func showSettings(_ sender: Any?) {
+        if settings == nil { settings = SettingsWindow(SettingsModel(model, archive)) }
+        settings?.show()
     }
 
-    private func confirmErasing(_ window: NSWindow, _ archive: Archive, _ model: Monitor) {
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = "Erase all history?"
-        alert.informativeText = "This cannot be undone. Mother starts over, and saves what happens from now on."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Erase").hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { answer in
-            guard answer == .alertSecondButtonReturn else { return }
-            archive.erase()
-            model.forgetHistory()
-            model.say("All history has been erased.")
-        }
+    @objc func showAbout(_ sender: Any?) {
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: About.credits(countries: model?.countriesFrom)])
+        NSApp.activate()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    @objc func showMother(_ sender: Any?) { window?.makeKeyAndOrderFront(nil) }
+
+    /// A click in the Dock brings the window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if window?.isVisible == false, window?.isMiniaturized == false { showMother(nil) }
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Settings left open should not keep Mother running when the user has not asked for it.
+        if !Preferences.staysOpen || model == nil { NSApp.terminate(nil) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 @MainActor
@@ -147,8 +133,17 @@ func makeMenu() -> NSMenu {
     let fullScreen = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen), keyEquivalent: "f")
     fullScreen.keyEquivalentModifierMask = [.command, .control]
     let main = NSMenu()
+    let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications), keyEquivalent: "h")
+    hideOthers.keyEquivalentModifierMask = [.command, .option]
     main.addItem(menu("Mother", [
+        NSMenuItem(title: "About Mother", action: #selector(AppDelegate.showAbout), keyEquivalent: ""),
+        .separator(),
+        NSMenuItem(title: "Settings…", action: #selector(AppDelegate.showSettings), keyEquivalent: ","),
+        .separator(),
         NSMenuItem(title: "Hide Mother", action: #selector(NSApplication.hide), keyEquivalent: "h"),
+        hideOthers,
+        NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications), keyEquivalent: ""),
+        .separator(),
         NSMenuItem(title: "Quit Mother", action: #selector(NSApplication.terminate), keyEquivalent: "q"),
     ]))
     main.addItem(menu("Edit", [
@@ -159,6 +154,8 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "Close", action: #selector(NSWindow.performClose), keyEquivalent: "w"),
         NSMenuItem(title: "Minimise", action: #selector(NSWindow.performMiniaturize), keyEquivalent: "m"),
         fullScreen,
+        .separator(),
+        NSMenuItem(title: "Show Mother", action: #selector(AppDelegate.showMother), keyEquivalent: "0"),
     ]))
     return main
 }
@@ -176,6 +173,7 @@ if CommandLine.arguments.contains("--mcp") {
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.setActivationPolicy(.regular)
+    app.appearance = NSAppearance(named: .darkAqua)
     app.mainMenu = makeMenu()
     app.delegate = delegate
     app.run()

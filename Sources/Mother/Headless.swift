@@ -3,7 +3,7 @@ import Metal
 import MotherCore
 
 /// Renders without a window, for checking the picture and measuring GPU time. Uses simulated traffic, which can run
-/// faster than time, unless --live is given.
+/// faster than time, unless --live is given. With --settings, the settings with made-up contents.
 ///
 ///     Mother --snapshot out.png --size 1512x945 --seconds 6 --keys "/safari enter" --pointer 300,400
 @MainActor
@@ -17,6 +17,7 @@ enum Headless {
             return parts.count == 2 ? SIMD2(parts[0], parts[1]) : nil
         }
         guard let path = value("--snapshot") else { return }
+        if arguments.contains("--settings") { return try write(SettingsWindow(.sample).picture(), to: URL(fileURLWithPath: path)) }
         let size = pair(value("--size"), "x") ?? SIMD2(1512, 945)
         let seconds = Double(value("--seconds") ?? "") ?? 6
         let scale: Float = 2
@@ -97,7 +98,10 @@ enum Headless {
         let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info)!
         texture.getBytes(context.data!, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-        let png = NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
-        try png.write(to: url)
+        try write(NSBitmapImageRep(cgImage: context.makeImage()!), to: url)
+    }
+
+    private static func write(_ picture: NSBitmapImageRep, to url: URL) throws {
+        try picture.representation(using: .png, properties: [:])!.write(to: url)
     }
 }

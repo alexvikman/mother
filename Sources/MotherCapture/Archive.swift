@@ -3,12 +3,13 @@ import Foundation
 import MotherCore
 import os
 
-/// Keeps what has been seen for 30 days, on this Mac only.
+/// Keeps what has been seen for 30 days or less, on this Mac only.
 ///
 /// Names of programs, hosts and addresses are encrypted, with a key that macOS only gives to Mother. What others can read in the file
 /// are times, amounts, ports and process numbers. Only the Mother with a window writes, on a queue of its own and a batch at a time.
 public final class Archive: @unchecked Sendable {
-    public static let days = 30.0
+    /// The longest that anything is kept.
+    public static let mostDays = 30
     static let standard = NSHomeDirectory() + "/Library/Application Support/Mother/history.sqlite"
     /// The oldest is thrown away early if the file grows beyond this, such as after someone has scanned a whole network.
     static let mostBytes = 1_000_000_000.0
@@ -42,8 +43,8 @@ public final class Archive: @unchecked Sendable {
     private var cleaned = -Double.infinity
     /// The user has said no. Asking again every time there is something to save would be rude.
     private var isRefused = false
-    private struct State { var trouble: String?, sealer: Sealer? }
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private struct State { var trouble: String?, sealer: Sealer?, days: Int }
+    private let state: OSAllocatedUnfairLock<State>
     // Only touched by the one who saves
     private var taken = 0
     private var lookups: [(Double, DNSAnswer)] = []
@@ -51,17 +52,21 @@ public final class Archive: @unchecked Sendable {
     /// Why nothing is being saved. Nil when all is well.
     public var trouble: String? { state.withLock { $0.trouble } }
 
-    public convenience init() {
+    /// How long to keep what is seen. With 0, nothing new is saved, and what is there goes when it is 30 days old.
+    public var days: Int { state.withLock { $0.days } }
+
+    public convenience init(days: Int) {
         let inspector = ProgramInspector()
-        self.init(path: Self.standard, keys: .keychain(mayAsk: true), session: Int64(Date().timeIntervalSince1970 * 1000)) { inspector.facts($0, 0).signature }
+        self.init(path: Self.standard, keys: .keychain(mayAsk: true), days: days, session: Int64(Date().timeIntervalSince1970 * 1000)) { inspector.facts($0, 0).signature }
     }
 
-    init(path: String, keys: KeyStore, session: Int64, sign: @escaping (String) -> Signature) {
+    init(path: String, keys: KeyStore, days: Int = Archive.mostDays, session: Int64, sign: @escaping (String) -> Signature) {
         self.path = path
         self.keys = keys
         self.session = session
         self.sign = sign
-        queue.async { self.attempt { try self.open() } }
+        state = OSAllocatedUnfairLock(initialState: State(trouble: nil, sealer: nil, days: days))
+        queue.async { self.attempt { try self.open(); try self.clean(Date().timeIntervalSince1970) } }
     }
 
     private func attempt(_ body: () throws -> Void) {
@@ -127,8 +132,10 @@ public final class Archive: @unchecked Sendable {
         if open { items += tracker.connections.values }
         let answers = lookups
         lookups.removeAll()
+        let now = tracker.date
+        guard days > 0 else { return queue.async { self.attempt { if now - self.cleaned > 3600 { try self.clean(now) } } } }
         guard !items.isEmpty || !answers.isEmpty else { return }
-        let now = tracker.date, all = items.map { ($0, Contact($0, in: tracker).couldBeNamed) }
+        let all = items.map { ($0, Contact($0, in: tracker).couldBeNamed) }
         queue.async { self.attempt { try self.write(all, answers, now) } }
     }
 
@@ -161,6 +168,12 @@ public final class Archive: @unchecked Sendable {
         }
     }
 
+    /// What is older than this is forgotten at once.
+    public func keep(days: Int) {
+        state.withLock { $0.days = days }
+        queue.async { self.attempt { try self.clean(Date().timeIntervalSince1970) } }
+    }
+
     /// After a no, or when something else went wrong.
     public func tryAgain() {
         queue.async {
@@ -190,7 +203,7 @@ public final class Archive: @unchecked Sendable {
                 try database.run("INSERT INTO lookups VALUES(?, ?)", [.number(time), .data(sealed)])
             }
         }
-        if now - cleaned > 3600 { cleaned = now; try clean(database, now) }
+        if now - cleaned > 3600 { try clean(now) }
     }
 
     /// Who signed a program, as it may be gone when someone asks. Nil when it is known already.
@@ -231,8 +244,11 @@ public final class Archive: @unchecked Sendable {
         ])
     }
 
-    private func clean(_ database: Database, _ now: Double) throws {
-        var oldest = now - Self.days * 86400
+    private func clean(_ now: Double) throws {
+        guard let database else { return }
+        cleaned = now
+        let days = days
+        var oldest = now - Double(days > 0 ? min(days, Self.mostDays) : Self.mostDays) * 86400
         func forget() throws {
             for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last")] {
                 try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
@@ -274,14 +290,22 @@ public final class Archive: @unchecked Sendable {
         }
     }
 
-    /// Asks again the next time, about everyone.
-    public func forgetAskers() { queue.async { self.attempt { try self.database?.run("DELETE FROM askers") } } }
+    /// Asks again the next time.
+    public func forget(_ asker: Asker) {
+        queue.async {
+            self.attempt {
+                guard let database = self.database, let sealer = self.sealer else { return }
+                try database.run("DELETE FROM askers WHERE mark = ?", [.data(sealer.mark([asker.identity], "askers"))])
+            }
+        }
+    }
 
-    public struct Summary: Sendable { public let since: Double?, bytes: Int, readers: [String] }
+    /// `programs` are those that have asked, and whether they may read.
+    public struct Summary: Sendable { public let since: Double?, bytes: Int, programs: [Asker: Bool] }
     public func summary() -> Summary {
         let reader = reader()
         let bytes = ["", "-wal"].reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: path + $1)[.size] as? Int) ?? 0) }
-        return Summary(since: reader?.since, bytes: bytes, readers: reader?.allowed ?? [])
+        return Summary(since: reader?.since, bytes: bytes, programs: reader?.askers ?? [:])
     }
 }
 
@@ -449,12 +473,12 @@ final class ArchiveReader {
         return answer
     }
 
-    var allowed: [String] {
-        var all: [String] = []
+    var askers: [Asker: Bool] {
+        var all: [Asker: Bool] = [:]
         try? database.run("SELECT sealed FROM askers") { r in
-            if let f = sealer.open(r.data(0), "askers"), f.count == 3, f[2] == "yes" { all.append(f[1]) }
+            if let f = sealer.open(r.data(0), "askers"), f.count == 3, f[0].hasPrefix("team:") { all[Asker(identity: f[0], name: f[1], signature: "")] = f[2] == "yes" }
             return true
         }
-        return all.sorted()
+        return all
     }
 }

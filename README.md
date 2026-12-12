@@ -37,7 +37,7 @@ The helper is `mother-engine`, written in Rust:
 - It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
 - Only the user who installed it can connect. Mother gets names and facts about connections, never the packets.
 
-**Remove helper…** in the DNS view takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts. To remove the helper by hand:
+**Remove…** in Settings takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts. To remove the helper by hand:
 
 ```bash
 sudo launchctl bootout system/local.mother.engine
@@ -61,7 +61,7 @@ Large services use addresses registered in one country all over the world. When 
 
 ## History
 
-Mother saves what it sees for 30 days, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
+Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
 
 A list of where someone has been should not lie around for anyone to read:
 
@@ -72,7 +72,9 @@ A list of where someone has been should not lie around for anyone to read:
 
 **macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
 
-**Saved…**, next to History, shows how much there is and who may read it, and erases all of it together with the key.
+**Settings** shows how much there is and who may read it, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
+
+Nothing is saved while Mother is not running. Turn on **Open Mother at login** and **Keep watching when the window is closed** to miss as little as possible.
 
 This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, has administrator rights, or can control your screen and keyboard.
 
@@ -102,7 +104,7 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 
 The server asks the Mother that is open. If none is open, it watches by itself from the first question. Nothing is saved while Mother is closed, so leave it open. The tools can only read. They cannot block, change or start anything.
 
-**Mother asks before anyone reads what is saved.** The first time a program wants the history, a question with its name and who signed it comes up in Mother's window. Until you allow it, answers only hold what has happened since Mother started. Your answer is remembered, encrypted like the rest, so that no program can say yes to itself. Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell never are, as anyone can change them. Questions and answers about what is saved are encrypted with the same key on their way between Mother's own processes, and a program that turns into another after it has asked is refused. Once you have allowed an assistant, whatever can make that assistant ask can also read the answer.
+**Mother asks before anyone reads what is saved.** The first time a program wants the history, a question with its name and who signed it comes up in Mother's window. Until you allow it, answers only hold what has happened since Mother started. Your answer is remembered, encrypted like the rest, so that no program can say yes to itself. Change it in Settings. Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell never are, as anyone can change them. Questions and answers about what is saved are encrypted with the same key on their way between Mother's own processes, and a program that turns into another after it has asked is refused. Once you have allowed an assistant, whatever can make that assistant ask can also read the answer.
 
 **What you ask about leaves the Mac.** Mother itself sends nothing, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
@@ -149,6 +151,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `p` | Pause the display |
 | `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
 | `?` | Help |
+| `⌘,` | Settings |
 
 When several rules match, the narrowest one wins.
 
@@ -175,12 +178,12 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 .build/release/Mother --snapshot out.png --size 1512x945 --seconds 70 --keys "n /safari enter b"
 ```
 
-Add `--live` to `--snapshot` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
+The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` for a picture of the settings with made-up contents, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
 - `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, inspects programs and answers MCP questions.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` there and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
-- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `ConsoleView` is the window's view.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 

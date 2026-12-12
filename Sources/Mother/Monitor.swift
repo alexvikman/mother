@@ -107,6 +107,8 @@ final class Monitor {
     /// Whether names, DNS and resets are known.
     var seesPackets: Bool { live.seesPackets }
     var hasHelper: Bool { capture?.hasHelper ?? false }
+    /// When the database of countries was made.
+    var countriesFrom: Date? { capture?.countriesFrom }
     var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
     private var simulator: TrafficSimulator?
     private var live: ConnectionTracker
@@ -285,6 +287,10 @@ final class Monitor {
     var watch: Watch {
         Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
     }
+
+    func readNames() { capture?.readPackets(); packets = capture?.packets ?? .off }
+    func installHelper() { capture?.installHelper(); packets = capture?.packets ?? .off }
+    func removeHelper() { capture?.removeHelper() }
 
     /// Called once the window is there, so that it is clear who is asking.
     func offerHelper() { capture?.offerHelper() }
@@ -687,9 +693,9 @@ final class Monitor {
         case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
         case .finding(let title): toggleFinding(title)
         case .savedHistory: onSavedHistory?()
-        case .readPackets: capture?.readPackets(); packets = capture?.packets ?? .off
-        case .installHelper: capture?.installHelper(); packets = capture?.packets ?? .off
-        case .removeHelper: capture?.removeHelper()
+        case .readPackets: readNames()
+        case .installHelper: installHelper()
+        case .removeHelper: removeHelper()
         case .timeline(let index): timeline = index
         case .window(let seconds): window = seconds
         case .toggleAddresses: showsAddresses.toggle()

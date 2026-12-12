@@ -137,11 +137,39 @@ import Testing
         new.handle(.opened(flow(2, app: "New")))
         a.save(new, open: true)
         #expect(a.finish(seconds: 10))
+        // Also when Mother has been closed for long.
+        let next = archive(session: 2)
+        #expect(next.finish(seconds: 10))
         #expect(try all(reader()).map(\.flow.app) == ["New"])
         #expect(try reader().programs().map(\.app) == ["New"])
         var lookups = 0
         try reader().lookups(from: 0, to: .greatestFiniteMagnitude) { _, _ in lookups += 1; return true }
         #expect(lookups == 0)
+    }
+
+    @Test func keepsAsLongAsItIsTold() throws {
+        defer { clean() }
+        let a = archive()
+        for (i, days) in [20.0, 10, 1].enumerated() {
+            var t = tracker(at: now - days * 86400)
+            t.handle(.opened(flow(UInt64(i + 1), "day\(Int(days)).example", localPort: UInt16(50_000 + i)))); t.handle(.closed(UInt64(i + 1), .finished))
+            a.save(t, open: true)
+        }
+        #expect(a.finish(seconds: 10))
+        #expect(try all(reader()).count == 3)
+        a.keep(days: 7)
+        #expect(a.finish(seconds: 10))
+        #expect(try all(reader()).map(\.flow.host) == ["day1.example"])
+        a.keep(days: 0)
+        var t = tracker(at: now)
+        t.handle(.opened(flow(9, "unseen.example")))
+        a.add(DNSAnswer(host: "unseen.example", outcome: .ok, latency: 1), at: now)
+        a.save(t, open: true)
+        #expect(a.finish(seconds: 10) && a.trouble == nil)
+        #expect(try all(reader()).map(\.flow.host) == ["day1.example"], "Saves nothing new, and loses nothing")
+        a.save(tracker(at: now + 40 * 86400), open: true)
+        #expect(a.finish(seconds: 10))
+        #expect(try all(reader()).isEmpty, "But what is there still grows old")
     }
 
     @Test func erasesForGood() throws {
@@ -157,7 +185,7 @@ import Testing
         #expect(a.finish(seconds: 10) && a.trouble == nil)
         #expect(keys.key != old)
         #expect(try all(reader()).isEmpty)
-        #expect(try reader().allowed.isEmpty)
+        #expect(try reader().askers.isEmpty)
         t.clear()
         a.save(t, open: true)
         #expect(a.finish(seconds: 10))
@@ -210,7 +238,8 @@ import Testing
         let forger = Sealer(SymmetricKey(size: .bits256)), file = try Database(path)
         try file.run("INSERT INTO askers VALUES(?, ?)", [.data(Sealer(keys.key!).mark([other.identity], "askers")), .data(forger.close([other.identity, "claude", "yes"], "askers"))])
         #expect(try reader().mayRead(other) == nil)
-        a.forgetAskers()
+        #expect(try reader().askers.map { "\($0.key.name) \($0.value)" } == ["claude false"])
+        a.forget(claude)
         #expect(a.finish(seconds: 10))
         #expect(try reader().mayRead(claude) == nil)
     }

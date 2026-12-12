@@ -13,12 +13,15 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Mother"
 cp Engine/target/release/mother-engine "$APP/Contents/MacOS/mother-engine"
 codesign --force --sign - "$APP/Contents/MacOS/mother-engine"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 if [ -f Data/server-country.mmdb ]; then
   cp Data/server-country.mmdb "$APP/Contents/Resources/"
 else
   echo "No countries will be shown. Fetch them with scripts/update-countries.sh."
 fi
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+# Tells builds of the same version apart.
+BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -27,7 +30,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>local.mother.prototype</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>NSHumanReadableCopyright</key><string>$(sed -n 's/^Copyright (c)/Copyright ©/p' LICENSE). MIT License.</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
