@@ -41,7 +41,6 @@ const HELLO_PATIENCE: f64 = 5.0;
 const MOST_WAITING: usize = 2048;
 /// How often to repeat who is at the other end, as the app may not have known the port the first time.
 const PEER_INTERVAL: f64 = 5.0;
-const LONGEST_HELLO: usize = 32 * 1024;
 
 impl Analysis {
     /// `time` is in seconds and only compared with itself.
@@ -131,7 +130,7 @@ impl Analysis {
             self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, bytes: p.content.to_vec(), pieces: Default::default() });
         } else if let Some(w) = self.hellos.get_mut(&key) {
             // Only what follows directly. Anything else is sent again or out of order.
-            if p.sequence != w.sequence.wrapping_add(w.bytes.len() as u32) || w.bytes.len() > LONGEST_HELLO {
+            if p.sequence != w.sequence.wrapping_add(w.bytes.len() as u32) || w.bytes.len() + p.content.len() > quic::LONGEST_HELLO {
                 return;
             }
             w.bytes.extend_from_slice(p.content);

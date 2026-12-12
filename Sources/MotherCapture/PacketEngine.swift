@@ -59,11 +59,11 @@ public final class PacketEngine: Sendable {
         if let folder { try? FileManager.default.removeItem(at: folder) }
     }
 
-    /// Beside Mother in the app, or where cargo puts it.
+    /// Only ever the one beside Mother in the app. It is given administrator rights, so it must not be looked for in
+    /// places that others choose, such as the current folder.
     private static var program: URL? {
         let here = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent()
-        let built = URL(filePath: FileManager.default.currentDirectoryPath).appending(path: "Engine/target/release/mother-engine")
-        return [here?.appending(path: "mother-engine"), built].compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        return here.map { $0.appending(path: "mother-engine") }.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
     }
 
     private func launch(_ run: Int) throws {
