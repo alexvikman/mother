@@ -22,7 +22,13 @@ public enum CloseReason: String, Sendable {
 }
 
 /// Which end something comes from: this Mac or the other one.
-public enum Opener: Sendable { case here, there }
+public enum Opener: Sendable {
+    case here, there
+
+    /// Once the other side is known to have opened a connection, it stays so. It could otherwise send a packet that makes
+    /// it look as if this Mac did, and hide from the security check.
+    static func learn(_ new: Opener, _ known: inout Opener?) { if known != .there { known = new } }
+}
 
 /// What has been learned about a connection after it was opened. Only what is new is filled in.
 public struct Identity: Sendable, Equatable {
@@ -128,7 +134,7 @@ public struct Flow: Sendable, Identifiable, Equatable {
         if let security = identity.security { self.security = security }
         if let shell = identity.shell { self.shell = shell }
         if let refusal = identity.refusal { self.refusal = refusal }
-        if let opener = identity.opener { self.opener = opener }
+        if let opener = identity.opener { Opener.learn(opener, &self.opener) }
         if identity.isNameHidden { isNameHidden = true }
         if let peer = identity.peer { ip = peer.ip; port = peer.port; otherPeers = peer.others; place = peer.place }
     }

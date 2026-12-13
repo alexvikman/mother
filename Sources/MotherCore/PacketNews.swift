@@ -334,7 +334,7 @@ public struct Annotator: Sendable {
         case .refused(let key, let refusal):
             identify(key) { $0.refusal = refusal }
             notice(key, .refused(refusal))
-        case .opened(let key, let opener): identify(key) { $0.opener = opener }
+        case .opened(let key, let opener): identify(key) { Opener.learn(opener, &$0.opener) }
         case .hidden(let key): identify(key) { $0.isNameHidden = true }
         case .reset(let key):
             if let known = flows[key] { cut.insert(known.id) } else { early[key, default: Early(time: time)].isCut = true }

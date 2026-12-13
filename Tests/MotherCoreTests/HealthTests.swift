@@ -94,6 +94,22 @@ import Testing
         #expect(PacketNews(line: "opened\t\(ends)\tup") == nil)
     }
 
+    @Test func visitorsCanNotPassAsOutgoing() {
+        let visit = "opened\t\(ends)\tin", forged = "opened\t\(ends)\tout"
+        #expect(run([.opened(flow())], [visit, forged]).1.connection(1)?.flow.opener == .there)
+        // What the packets say often comes before the kernel tells of the connection.
+        var annotator = Annotator(), t = ConnectionTracker(step: 1)
+        for event in annotator.take([], [visit, forged].compactMap { PacketNews(line: $0) }, time: 1) + annotator.take([.opened(flow())], [], time: 2) { t.handle(event) }
+        #expect(t.connection(1)?.flow.opener == .there)
+        // Known from the open ports, as it was there before Mother
+        var door = flow()
+        door.opener = .there
+        #expect(run([.opened(door)], [forged]).1.connection(1)?.flow.opener == .there)
+        // A guess that it was this Mac is corrected.
+        door.opener = .here
+        #expect(run([.opened(door)], [visit]).1.connection(1)?.flow.opener == .there)
+    }
+
     @Test func tellsWhatWasTurnedAway() {
         func found(_ reason: String) -> Finding? { finding(run([.opened(flow())], ["undelivered\t\(ends)\t\(reason)"]).1, "Undelivered") }
         #expect(found("host")?.severity == .warning && found("host")?.evidence.first?.detail == "Cannot be reached")
