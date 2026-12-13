@@ -371,7 +371,8 @@ import Testing
         #expect(refusal { try ask("network_overview", as: Asker(identity: claude.identity, name: "claude", signature: "", pid: 8, session: 43)) }?.isWaiting == true)
         // The answer comes as soon as the user has said yes.
         let later = Asker(identity: claude.identity, name: "claude", signature: "", pid: 9, session: 44)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { permits.answer(later, true) }
+        // On a thread of its own, as those that are shared can all be taken by other tests.
+        Thread.detachNewThread { usleep(400_000); permits.answer(later, true) }
         let patient = InquiryDesk.patiently(seconds: 5) { InquiryDesk.ask(socket, "list_connections", [:], sealer: sealer, asker: later) }
         #expect(try #require(patient).get().contains("today.example"))
         let unanswered = InquiryDesk.patiently(seconds: 0.3) { InquiryDesk.ask(socket, "list_connections", [:], sealer: sealer, asker: Asker(identity: "x", name: "x", signature: "", pid: 9, session: 45)) }
