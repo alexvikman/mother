@@ -2,6 +2,10 @@
 
 use crate::packet::{be16, be32};
 
+/// Where encryption begins with the first byte: web, mail, names, push notifications and what runs servers.
+/// Only here is the end of a hello that did not fit in one packet looked for, as it looks like anything else.
+pub const PORTS: [u16; 10] = [443, 465, 636, 853, 993, 995, 5223, 6443, 8443, 9443];
+
 /// What the app asked for.
 #[derive(Debug, PartialEq)]
 pub enum Hello {

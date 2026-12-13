@@ -118,7 +118,9 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 2, L("little"), L("pushed?")); // Why there will be no encryption. Longer ones are encrypted themselves
     a.label("zero");
     a.op(LD_MEM, 1);
-    a.jump(JEQ, 443, L("pushed?"), Next);
+    for port in crate::tls::PORTS {
+        a.jump(JEQ, port.into(), L("pushed?"), Next);
+    }
     a.op(LD_B_IND, link + 5);
     a.jump(JEQ, 20, L("keep"), Next); // SSH, choosing its algorithms
     a.op(LD_W_IND, link + 4);
@@ -132,7 +134,9 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 80, L("words"), L("drop"));
     a.label("pushed");
     a.op(LD_MEM, 1);
-    a.jump(JEQ, 443, L("keep"), Next); // The end of a ClientHello that did not fit in one packet
+    for port in crate::tls::PORTS {
+        a.jump(JEQ, port.into(), L("keep"), Next); // The end of a ClientHello that did not fit in one packet
+    }
     for port in [21, 25, 110, 143, 587] {
         a.jump(JEQ, port, L("little"), Next); // Files and mail, where passwords may be sent as they are
     }
@@ -264,7 +268,9 @@ mod tests {
             assert!(keeps(&tcp(v6, 50000, 443, 1, PUSH, &hello)));
             assert!(keeps(&tcp(v6, 50000, 8443, 1, PUSH, &hello)));
             assert!(keeps(&tcp(v6, 443, 50000, 1, ACK, &[0x16, 3, 3, 0, 90, 2, 0, 0])));
-            assert!(keeps(&tcp(v6, 50000, 443, 1, PUSH, b"rest of a hello")));
+            for port in crate::tls::PORTS {
+                assert!(keeps(&tcp(v6, 50000, port, 1, PUSH, b"rest of a hello")) && keeps(&tcp(v6, 50000, port, 1, PUSH, b"\0rest of a hello")));
+            }
             assert!(keeps(&tcp(v6, 443, 50000, 1, RESET, b"")));
             assert!(keeps(&tcp(v6, 50000, 443, 1, FINISH, b"")));
             assert!(keeps(&tcp(v6, 50000, 80, 1, PUSH, b"GET / HTTP/1.1\r\n")));

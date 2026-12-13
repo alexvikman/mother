@@ -1,7 +1,7 @@
 //! Turns packets into lines of text for the app, one event per line with tabs in between.
 
 use crate::{dns, packet::{Packet, Transport, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
 type Pair = (Transport, SocketAddr, SocketAddr);
@@ -9,11 +9,17 @@ type Asked = (SocketAddr, SocketAddr, u16);
 
 struct Waiting {
     since: f64,
-    /// TCP: what has come so far, and where it starts.
+    /// Where it starts, for TCP.
+    sequence: u32,
+    pieces: quic::Assembly,
+}
+
+/// What may be the end of a hello whose beginning has not come yet.
+struct Stray {
+    since: f64,
+    key: Pair,
     sequence: u32,
     bytes: Vec<u8>,
-    /// QUIC
-    pieces: quic::Assembly,
 }
 
 struct Question {
@@ -51,6 +57,7 @@ struct Holder {
 #[derive(Default)]
 pub struct Analysis {
     hellos: HashMap<Pair, Waiting>,
+    strays: VecDeque<Stray>,
     asking: HashMap<Pair, Asking>,
     questions: HashMap<Asked, Question>,
     /// Ends that have said they are done, from and to, and when.
@@ -79,6 +86,8 @@ pub struct Analysis {
 const DNS_PATIENCE: f64 = 5.0;
 const HELLO_PATIENCE: f64 = 5.0;
 const MOST_WAITING: usize = 2048;
+/// Nearly all of them are the ends of ordinary uploads, so only the latest are kept.
+const MOST_STRAYS: usize = 16;
 const TUNNEL_PATIENCE: f64 = 5.0;
 /// How soon two devices have to take an address from each other to be using it at the same time.
 const CONFLICT: f64 = 60.0;
@@ -134,6 +143,7 @@ impl Analysis {
     /// Forgets what has waited too long. Called now and then.
     pub fn clean_up(&mut self, time: f64) {
         self.hellos.retain(|_, w| time - w.since < HELLO_PATIENCE);
+        self.strays.retain(|s| time - s.since < HELLO_PATIENCE);
         self.asking.retain(|_, a| time - a.since < HELLO_PATIENCE);
         self.done.retain(|_, since| time - *since < 30.0);
         self.peers.retain(|_, said| time - *said < PEER_INTERVAL);
@@ -406,19 +416,27 @@ impl Analysis {
             return;
         }
         if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&1) {
-            Self::make_room(&mut self.hellos, &self.own);
-            self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, bytes: p.content.to_vec(), pieces: Default::default() });
-        } else if let Some(w) = self.hellos.get_mut(&key) {
-            // Only what follows directly. Anything else is sent again or out of order.
-            if p.sequence != w.sequence.wrapping_add(w.bytes.len() as u32) || w.bytes.len() + p.content.len() > quic::LONGEST_HELLO {
-                return;
+            // The same beginning sent again takes nothing away from what has come since.
+            if self.hellos.get(&key).is_none_or(|w| w.sequence != p.sequence) {
+                Self::make_room(&mut self.hellos, &self.own);
+                let mut pieces = quic::Assembly::default();
+                let early = self.strays.iter().filter(|s| s.key == key);
+                pieces.add(early.map(|s| (u64::from(s.sequence.wrapping_sub(p.sequence)), s.bytes.clone())).collect());
+                self.strays.retain(|s| s.key != key);
+                self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, pieces });
             }
-            w.bytes.extend_from_slice(p.content);
-        } else {
+        } else if !self.hellos.contains_key(&key) {
+            if tls::PORTS.contains(&p.to.port()) && !p.content.is_empty() {
+                self.strays.truncate(MOST_STRAYS - 1);
+                self.strays.push_front(Stray { since: time, key, sequence: p.sequence, bytes: p.content.to_vec() });
+            }
             return self.conversation(p, time);
         }
-        let bytes = &self.hellos[&key].bytes;
-        let (hello, offers_newest) = (tls::client_hello(bytes), tls::offers_newest_in(bytes));
+        let Some(w) = self.hellos.get_mut(&key) else { return };
+        // In any order. What comes from somewhere else in the connection is too far away to fit.
+        w.pieces.add(vec![(u64::from(p.sequence.wrapping_sub(w.sequence)), p.content.to_vec())]);
+        let bytes = w.pieces.start();
+        let (hello, offers_newest) = (tls::client_hello(&bytes), tls::offers_newest_in(&bytes));
         self.finish(key, hello, "tls", offers_newest, &[], time);
     }
 
@@ -459,7 +477,7 @@ impl Analysis {
         if !self.hellos.contains_key(&key) {
             Self::make_room(&mut self.hellos, &self.own);
         }
-        let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, bytes: vec![], pieces: Default::default() });
+        let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, pieces: Default::default() });
         w.pieces.add(pieces);
         let start = w.pieces.start();
         let (hello, offers_newest) = (tls::client_hello_message(&start), tls::offers_newest(&start));
@@ -567,6 +585,12 @@ mod tests {
         let hello = client_hello("example.com", 1800);
         let split = [tcp(false, 50000, 443, 100, ACK, &hello[..1400]), tcp(false, 50000, 443, 1500, PUSH, &hello[1400..])];
         assert_eq!(lines(&split), ["name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\texample.com\ttls"]);
+        // In the wrong order, with the beginning sent twice, and where the numbers start over
+        assert_eq!(lines(&[split[1].clone(), split[0].clone()]), lines(&split));
+        assert_eq!(lines(&[split[0].clone(), split[0].clone(), split[1].clone()]), lines(&split));
+        let part = |port: u16, sequence: u32, range: std::ops::Range<usize>| tcp(false, 50000, port, sequence, PUSH, &hello[range]);
+        assert_eq!(lines(&[part(443, u32::MAX - 99, 0..700), part(443, 1300, 1400..hello.len()), part(443, 600, 700..1400)]), lines(&split));
+        assert_eq!(lines(&[part(8443, 1, 0..1400), part(8443, 1401, 1400..hello.len())]).len(), 1);
         // The end of something else must not be joined on.
         let wrong = [split[0].clone(), tcp(false, 50000, 443, 9999, PUSH, &hello[1400..])];
         assert!(lines(&wrong).is_empty());
@@ -846,6 +870,10 @@ mod tests {
             a.take(&p, 1.0);
         }
         assert!(a.said.len() <= MOST_WAITING);
+        for i in 0..1000u32 {
+            a.take(&tcp(false, 50000, 443, i * 5000, PUSH, &[99; 4000]), 1.0);
+        }
+        assert_eq!(a.strays.len(), MOST_STRAYS);
         let hello = client_hello("a.se", 0);
         for i in 0..10_000u32 {
             let mut p = tcp(false, i as u16, 443, 1, PUSH, &hello);
@@ -854,7 +882,7 @@ mod tests {
         }
         assert!(!a.asking.is_empty() && a.asking.len() <= MOST_WAITING);
         a.clean_up(10.0);
-        assert!(a.asking.is_empty());
+        assert!(a.asking.is_empty() && a.strays.is_empty());
     }
 
     #[test]
