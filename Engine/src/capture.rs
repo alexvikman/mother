@@ -1,9 +1,10 @@
 //! Reading packets from the kernel through BPF.
 //!
 //! Only opening a BPF device needs administrator rights. `serve` is started by launchd as root when someone connects. It
-//! makes sure that it is Mother, opens the devices, gives up its rights for good and only then looks at what strangers send.
+//! makes sure that it is Mother, opens the devices, gives up its rights for good, shuts itself in and only then looks at what
+//! strangers send.
 
-use crate::{analysis::Analysis, filter, identity::{self, Want}};
+use crate::{analysis::Analysis, filter, identity::{self, Want}, sandbox};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, c_int, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
@@ -71,6 +72,7 @@ pub fn serve(owner: u32) -> io::Result<()> {
         spares.push(open_device()?);
     }
     give_up_rights()?;
+    sandbox::enter()?;
 
     // Without a network there is nothing to read yet, but one may come.
     run(opened.into_iter().filter_map(|(device, name)| prepare(device, name)).collect(), spares)
@@ -280,14 +282,14 @@ pub fn say(status: &str) -> io::Result<()> {
 }
 
 /// Those that are up, have an address and lead somewhere else than to this computer.
-fn interfaces() -> Vec<String> {
+pub fn interfaces() -> Vec<String> {
     let names: BTreeSet<String> = addresses().into_iter().map(|(name, _)| name).collect();
     // Apple's own links between devices. They never carry names.
     names.into_iter().filter(|n| !["awdl", "llw", "nan", "anpi"].iter().any(|p| n.starts_with(p))).collect()
 }
 
 /// Every address of this computer that others can use, with the interface it belongs to.
-fn addresses() -> Vec<(String, IpAddr)> {
+pub fn addresses() -> Vec<(String, IpAddr)> {
     let mut found = vec![];
     let mut list = std::ptr::null_mut();
     // SAFETY: the list is valid until it is freed, and is read before that. The family tells which kind of address it is.
@@ -326,7 +328,7 @@ fn addresses() -> Vec<(String, IpAddr)> {
 }
 
 /// The network cards of this computer, and the IPv4 networks it is on.
-fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
+pub fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
     let (mut cards, mut networks) = (HashSet::new(), vec![]);
     let mut list = std::ptr::null_mut();
     // SAFETY: as in `addresses`. An address of a card says how long its name is, and the number comes after it.
@@ -363,6 +365,38 @@ fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same as `serve` does, but with no Mother at the other end.
+    #[test]
+    #[ignore = "needs administrator rights, and is run by itself by the checks on GitHub"]
+    fn reads_packets_from_inside_the_sandbox() {
+        let names = interfaces();
+        let devices: Vec<OwnedFd> = names.iter().map(|_| open_device().unwrap()).collect();
+        let mut asking = std::process::Command::new("/bin/sh").args(["-c", "for i in 1 2 3 4 5; do sleep 1; nslookup -timeout=1 example.com 1.1.1.1; done"]).spawn().unwrap();
+        give_up_rights().unwrap();
+        sandbox::enter().unwrap();
+        // As when a VPN is turned on later.
+        let sources: Vec<Source> = devices.into_iter().zip(names).filter_map(|(device, name)| {
+            attach(&device, &name).unwrap();
+            prepare(device, name)
+        }).collect();
+        assert!(!sources.is_empty());
+        let (mut buffer, mut length) = (vec![0u8; BUFFER as usize], 0);
+        for _ in 0..100 {
+            for source in &sources {
+                let mut size = BUFFER;
+                control(&source.device, BIOCGBLEN, &mut size).unwrap();
+                // SAFETY: the buffer is as long as the kernel wants, and never shorter than we say.
+                length = length.max(unsafe {
+                    libc::fcntl(source.device.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+                    libc::read(source.device.as_raw_fd(), buffer.as_mut_ptr().cast::<c_void>(), (size as usize).min(buffer.len()))
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = asking.wait();
+        assert!(length > 0, "Nothing was read");
+    }
 
     #[test]
     fn codes_match_the_system_headers() {

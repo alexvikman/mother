@@ -7,7 +7,7 @@ import Foundation
 /// open, and starts the helper when Mother connects.
 enum Helper {
     /// What this Mother understands. `VERSION` in `Engine/src/main.rs` has to be the same.
-    static let version = 6
+    static let version = 7
     /// The first that only talks to Mother, and keeps the key to the history.
     static let firstWithKeys = 6
     static let label = "local.mother.engine"

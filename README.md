@@ -60,6 +60,7 @@ The helper is `mother-engine`, written in Rust:
 
 - It lies in `/Library/PrivilegedHelperTools`, where only an administrator can change it. `launchd` starts it when Mother connects, and it ends when Mother does. Nothing runs in between.
 - It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
+- By then it has also shut itself in a sandbox. Someone who takes it over with a packet can read no files, open no connections, start no programs and reach no services. All that is allowed is to read the network, ask which interfaces there are and write to Mother. If the sandbox does not work, the helper stops.
 - When it is installed, root copies only what is in the file, not the rights that someone may have put on it, and checks that it is the one that Mother asked for, in case another program changes it while you type the password.
 - It only talks to the Mother that installed it, and to newer releases signed with Mother's key. Mother gets names and facts about connections, never the packets.
 
