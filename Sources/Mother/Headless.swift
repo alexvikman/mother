@@ -60,6 +60,8 @@ enum Headless {
             case "--news":
                 let text = (try? String(contentsOfFile: arguments[i + 1], encoding: .utf8)) ?? ""
                 model.rehearse(text.split(separator: "\n").compactMap { PacketNews(line: String($0)) })
+            // As if nobody had looked since so many hours before the start.
+            case "--away": model.leave(at: Date().timeIntervalSince1970 - (Double(arguments[i + 1]) ?? 0) * 3600); play(5); model.comeBack()
             case "--wait": play(Double(arguments[i + 1]) ?? 0); continue
             default: continue
             }

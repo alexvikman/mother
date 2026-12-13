@@ -16,7 +16,8 @@ extension Monitor {
         canvas.clear()
         hits.removeAll(keepingCapacity: true)
         rows.removeAll(keepingCapacity: true)
-        let top = Self.headerHeight + (held == nil ? 0 : Self.holdHeight)
+        let away = tellsOfAbsence && held == nil ? awayReport : nil
+        let top = Self.headerHeight + (held == nil && away == nil ? 0 : Self.holdHeight)
         let area = Rect(x: Self.margin, y: top + 8, w: size.x - 2 * Self.margin, h: size.y - Self.footerHeight - top - 16)
         switch tab {
         case .overview: drawOverview(area)
@@ -30,12 +31,13 @@ extension Monitor {
         case .rules: drawRules(area)
         }
         drawHeader()
-        if let held { drawHold(held) }
+        if let held { drawHold(held) } else if let away { drawAway(away) }
         drawFooter()
         switch mode {
         case .choose(let app, let host, let choices): drawChoices(app, host, choices)
         case .help: drawHelp()
         case .route: if let route { drawRoute(route) }
+        case .away: if let awayReport { drawAbsence(awayReport) }
         default: break
         }
     }
@@ -68,7 +70,7 @@ extension Monitor {
         hits.append((r, .copy(value)))
     }
 
-    private func buttonWidth(_ label: String) -> Float { (canvas.width(label) + 24).rounded(.up) }
+    func buttonWidth(_ label: String) -> Float { (canvas.width(label) + 24).rounded(.up) }
 
     /// Section title, with an optional note beside it.
     func heading(_ title: String, _ x: Float, _ y: Float, note: String = "") {
@@ -185,13 +187,13 @@ extension Monitor {
         var hints: [(String, String)] = switch tab {
         case .rules: [("space", "Allow or block"), ("d", "Delete")]
         case .activity: [("enter", "Show connections"), ("b", "Block"), ("d", direction == .down ? "Show up" : "Show down"), ("s", "Sort")]
-        case .graphs: [("w", "Longer or shorter time")]
+        case .graphs: [("← →", "Choose a time, or drag over several"), ("↑ ↓", "Choose an app"), ("enter", "Show connections"), ("w", "Longer or shorter time"), ("esc", "Show all")]
         case .health: [("enter", "Show connections"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
         case .sockets, .interfaces: [("c", "Copy")]
         case .dns: []
         case .overview where group != nil: [("space", "Open or close"), ("b", "Block"), ("a", "Ungroup"), ("A", "Group by something else"), ("t", "History"), ("s", "Sort")]
-        case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("i", "Names or addresses"), ("s", "Sort")]
-        case .details: [("b", "Block"), ("c", "Copy"), ("v", "Trace the route"), ("esc", "Back")]
+        case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("f", "Tell me"), ("i", "Names or addresses"), ("s", "Sort")]
+        case .details: [("b", "Block"), ("c", "Copy"), ("f", "Tell me"), ("v", "Trace the route"), ("esc", "Back")]
         }
         if !isSimulated {
             hints.removeAll { $0.0 == "b" }
@@ -332,7 +334,8 @@ extension Monitor {
                 case .remote:
                     let port = c.flow.port == 0 || c.flow.otherPeers > 0 ? "" : ":\(c.flow.port)"
                     // Most connections are opened by this Mac, so only the others are marked.
-                    let start = c.flow.opener == .there ? canvas.text("← ", x, y, soft) : x
+                    var start = c.flow.opener == .there ? canvas.text("← ", x, y, soft) : x
+                    if !watchlist.isEmpty, watchlist.isFavourite(c) { start = canvas.text("★ ", start, y, soft) }
                     let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, x + field.width - start - canvas.width(port), keepEnd: true)
                     let end = canvas.text(port, canvas.text(host, start, y, strong), y, selected ? soft : Palette.tertiary) + 8
                     if let listed = c.flow.listed {
@@ -752,77 +755,6 @@ extension Monitor {
 
     // MARK: - 4 Graphs
 
-    private func drawGraphs(_ area: Rect) {
-        let t = tracker, line = t.timelines[timeline], isShort = timeline == 0
-        let side = min(area.w * 0.32, 460), gap: Float = 40
-        let main = Rect(x: area.x, y: area.y, w: area.w - side - gap, h: area.h * 0.58)
-        let aside = Rect(x: main.right + gap, y: area.y, w: side, h: main.h)
-
-        func perSecond(_ value: Double) -> String { String(format: "%.1f/s", value) }
-        func plot(_ trend: Trend, _ label: String, _ r: Rect, _ color: SIMD3<Float>, hanging: Bool = false,
-                  format: (Double) -> String = Format.rate) {
-            let y = hanging ? r.bottom + 6 : r.y - 20
-            canvas.text("\(label) \(format(Double(trend.last)))", r.x, y, color)
-            canvas.text("Peak \(format(Double(trend.peak)))", r.right, y, Palette.tertiary, align: .right)
-            for i in 0...2 { divider(r.x, (hanging ? r.y + r.h * Float(i) / 2 : r.bottom - r.h * Float(i) / 2).rounded(), r.w) }
-            canvas.graph(trend, r, color, hanging: hanging)
-        }
-        heading("Traffic", main.x, main.y)
-        var x = main.right
-        for (i, title) in ["1 min", "10 min", "1 hour"].enumerated().reversed() { x = toggle(title, i == timeline, right: x, main.y, .timeline(i)) - 6 }
-
-        // The traffic of the last minute is also kept in finer steps.
-        let down = isShort ? t.rateIn : line.down, up = isShort ? t.rateOut : line.up
-        let height = main.h - 92, middle = (main.y + 48 + height * 0.62).rounded()
-        let upper = Rect(x: main.x, y: main.y + 48, w: main.w, h: middle - main.y - 48)
-        let lower = Rect(x: main.x, y: middle + 1, w: main.w, h: (height * 0.38).rounded())
-        plot(down, "Down", upper, Palette.green)
-        plot(up, "Up", lower, Palette.blue, hanging: true)
-        for (trend, r, hanging) in [(down, upper, false), (up, lower, true)] where trend.peak > 0 {
-            let value = Format.rate(Double(trend.peak) / 2), w = canvas.width(value) + 8, y = (r.y + r.h / 2).rounded()
-            canvas.fill(Rect(x: r.x, y: y - 8, w: w, h: 16), Palette.background, alpha: 0.75, radius: 3)
-            canvas.text(value, r.x + 4, y - 8, hanging ? Palette.secondary : Palette.secondary)
-        }
-        let axis = lower.bottom + 24
-        for i in 0...4 {
-            let left = line.length * Double(4 - i) / 4, x = main.x + main.w * Float(i) / 4
-            let text = i == 4 ? "now" : left < 120 ? "−\(Int(left)) s" : "−\(Format.minutes(left))"
-            canvas.fill(Rect(x: min(x, main.right - 1).rounded(), y: lower.bottom, w: 1, h: 4), Palette.line)
-            canvas.text(text, x, axis, Palette.tertiary, align: i == 0 ? .left : i == 4 ? .right : .center)
-        }
-
-        let each = ((main.h - 4 * 24) / 4).rounded()
-        let small: [(Trend, String, SIMD3<Float>, (Double) -> String)] = [
-            (line.opened, "Opened", Palette.primary, perSecond), (line.closed, "Closed", Palette.secondary, perSecond),
-            (line.latency, "Mean latency", Palette.primary, { Format.milliseconds($0) }), (line.resent, "Sent again", Palette.amber, Format.rate),
-        ]
-        for (i, item) in small.enumerated() {
-            plot(item.0, item.1, Rect(x: aside.x, y: aside.y + 20 + Float(i) * (each + 24), w: aside.w, h: each), item.2, format: item.3)
-        }
-
-        let y = main.bottom + 24, w = (area.w - 2 * gap) / 3
-        let columns = (0..<3).map { Rect(x: area.x + Float($0) * (w + gap), y: y, w: w, h: area.bottom - y) }
-        func bars(_ title: String, _ r: Rect, _ items: [(String, Double, String, SIMD3<Float>)]) {
-            heading(title, r.x, r.y)
-            for (i, item) in items.prefix(max(Int((r.h - 28) / 22), 0)).enumerated() {
-                let rowY = r.y + 28 + Float(i) * 22
-                canvas.text(item.0, r.x, rowY, Palette.secondary)
-                canvas.bar(item.1, Rect(x: r.x + 92, y: rowY + 6, w: r.w - 176, h: 5), item.3)
-                canvas.text(item.2, r.right, rowY, Palette.primary, align: .right)
-            }
-        }
-        let protocols = AppProtocol.allCases.map { ($0, t.share(of: $0)) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
-        bars("Protocols", columns[0], protocols.map { ($0.0.rawValue, $0.1, "\(Int(($0.1 * 100).rounded()))%", $0.0.isCleartext ? Palette.amber : Palette.green) })
-        let processes = t.processes.values.sorted { ($1.rate.sum, $0.name) < ($0.rate.sum, $1.name) }
-        let peak = max(processes.first?.rate.sum ?? 1, 1)
-        bars("Apps", columns[1], processes.map { ($0.name, $0.rate.sum / peak, Format.rate($0.rate.sum), Palette.green) })
-        var states: [String: (Int, SIMD3<Float>)] = [:]
-        for c in t.connections.values { states[c.stateName, default: (0, c.status == .live ? Palette.green : color(c))].0 += 1 }
-        let most = Double(states.values.map(\.0).max() ?? 1)
-        bars("States", columns[2], states.sorted { ($1.value.0, $0.key) < ($0.value.0, $1.key) }
-            .map { ($0.key, Double($0.value.0) / most, "\($0.value.0)", $0.value.1) })
-    }
-
     // MARK: - 5 Health
 
     private func drawHealth(_ area: Rect) {
@@ -917,7 +849,7 @@ extension Monitor {
 
     // MARK: - On top of everything
 
-    private func panel(_ w: Float, _ h: Float) -> Rect {
+    func panel(_ w: Float, _ h: Float) -> Rect {
         hits.removeAll(keepingCapacity: true)   // Nothing behind the panel can be clicked
         hits.append((Rect(x: 0, y: 0, w: size.x, h: size.y), .dismiss))
         canvas.fill(Rect(x: 0, y: 0, w: size.x, h: size.y), .zero, alpha: 0.5)
@@ -979,7 +911,7 @@ extension Monitor {
         let keys: [(String, String)] = [
             ("1–9, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
             ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
-            ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
+            ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
             ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"),
             ("i", "Names or addresses"), ("w", "In Graphs and Health, how far back to look"), ("x", "Clear the statistics"),

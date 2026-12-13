@@ -15,7 +15,7 @@ enum Key: Equatable {
 
 /// A change the user can pick for the selected connection.
 struct RuleChoice {
-    enum Change { case set(RuleTarget, RuleAction), remove(RuleTarget) }
+    enum Change { case set(RuleTarget, RuleAction), remove(RuleTarget), watch(Watched), unwatch(Watched) }
     let title: String
     let detail: String
     let change: Change
@@ -84,14 +84,14 @@ struct ConnectionGroup {
 /// Has no knowledge of windows or Metal, so it can also run headless.
 @MainActor
 final class Monitor {
-    enum Mode { case normal, filter, command, help, route, choose(app: String, host: String?, [RuleChoice]) }
+    enum Mode { case normal, filter, command, help, route, away, choose(app: String, host: String?, [RuleChoice]) }
     enum Hit {
         case tab(Tab), connection(UInt64), process(String), rule(RuleTarget), sort(SortKey)
         case hold(RuleAction, remember: Bool), choice(Int), chooseRule, filterProcess(String), dismiss
         case filterField, clearFilter, pause
         case groupBy(Grouping), traceRoute, copyRoute, toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
-        case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
+        case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), showAbsence, dismissAbsence, bar(Int), focus(UseLog.Focus)
         case savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
@@ -155,6 +155,16 @@ final class Monitor {
     private var unjudged: [String: Flow] = [:]
     /// Whether what was saved earlier has been fetched. Until then nothing is saved, as that would replace it.
     private var hasRecalled = false, sinceRecall = Double.infinity
+    /// Programs whose maker has not been compared with the one before, and those that have, once each time they run.
+    private var unchecked: [String: Flow] = [:], checked: Set<ProgramKey> = []
+    /// What the user wants to be told about.
+    private(set) var watchlist = Watchlist()
+    private var hasRecalledWatchlist = false, triedWatchlist = 0.0, today = ""
+    private var absence: Absence?
+    /// What happened while the user was away, until the next time.
+    private(set) var awayReport: Absence.Report?
+    /// Whether it is shown above everything else.
+    private(set) var tellsOfAbsence = false
     private(set) var surroundings = Surroundings(), usage = NetworkUsage()
     private let reader: NetworkReader?
     private var sinceReading = 0.0, harmfulUntil = -Double.infinity
@@ -191,8 +201,18 @@ final class Monitor {
     private(set) var unfolded: Set<String> = []
     /// How far back Health looks, in seconds.
     private(set) var window = 300.0
-    /// Which of the tracker's timelines Graphs shows.
+    /// How far back Graphs looks: one of `Span.all`.
     private(set) var timeline = 0
+    /// What was used hour by hour. Nil until it has been fetched.
+    private(set) var useLog: UseLog?
+    private var logVersion = 0, sinceLog = Double.infinity, isFetchingLog = false
+    /// The steps of time that have been chosen in the graph, or nil for all of it.
+    private(set) var chosenSteps: Range<Int>?
+    private(set) var focus: UseLog.Focus?
+    private var graphed = Graphed(), dragged: (bar: Int, area: Rect)?
+    /// Where the bars are. They are the same in each graph.
+    var barAreas: [Rect] = []
+    var span: Span { Span.all[timeline] }
     /// Addresses instead of names.
     private(set) var showsAddresses = false
     var rule: RuleTarget?
@@ -206,7 +226,7 @@ final class Monitor {
     var pointer: SIMD2<Float>?
 
     // Filled in while drawing, used by the keyboard and mouse
-    enum Row: Equatable { case connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence) }
+    enum Row: Equatable { case connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence), share(UseLog.Focus) }
     var rows: [Row] = []
     var hits: [(rect: Rect, hit: Hit)] = []
     var scroll = 0
@@ -255,12 +275,15 @@ final class Monitor {
         // Timers are never exact.
         guard sinceSimulation >= step * 0.9 else { return }
         let before = held?.id
-        live.date = Date().timeIntervalSince1970
+        // Made up traffic can run faster than the clock.
+        live.date = isSimulated && live.date > 0 ? live.date + sinceSimulation : Date().timeIntervalSince1970
+        today = Self.day(live.date)
         receive(simulator?.tick(sinceSimulation) ?? capture?.poll(adding: rehearsal) ?? [], quiet: false)
         rehearsal.removeAll()
         readNetwork(sinceSimulation)
         live.advance(sinceSimulation)
         save(sinceSimulation)
+        fetchLog(sinceSimulation)
         if let held, held.id != before { heldSince = live.clock }
         sinceSimulation = 0
         if let message, message.until < live.clock { self.message = nil }
@@ -287,8 +310,10 @@ final class Monitor {
             archive.save(live, open: saves % 10 == 0)
             saves += 1
             saveNews()
+            saveWatchlist()
         }
         recall(dt)
+        recallWatchlist()
         let before = archiveTrouble
         archiveTrouble = archive.trouble
         if let archiveTrouble, archiveTrouble != before { say(archiveTrouble, Palette.amber) }
@@ -303,13 +328,55 @@ final class Monitor {
         archive.save(novelty.takeUnsaved(), usage.takeChanged(), at: live.date)
     }
 
+    private func recallWatchlist() {
+        guard let archive, !hasRecalledWatchlist, live.date - triedWatchlist >= 1 else { return }
+        triedWatchlist = live.date
+        archive.secret(for: Self.watchlistName) { [weak self] found in Task { @MainActor in self?.restoreWatchlist(found) } }
+    }
+
+    private func restoreWatchlist(_ text: String?) {
+        guard !hasRecalledWatchlist else { return }
+        hasRecalledWatchlist = true
+        if let text { watchlist.restore(text) }
+        showWatchlist()
+    }
+
+    private static let watchlistName = "watched"
+    /// Not before what was there has been read, as that would replace it.
+    private func saveWatchlist() {
+        guard let archive, hasRecalledWatchlist, watchlist.isUnsaved else { return }
+        archive.keep(secret: watchlist.takeText(), for: Self.watchlistName)
+    }
+
+    /// Lets it find out which of the open connections it is about.
+    private func showWatchlist() {
+        tell(live.openConnections.flatMap { watchlist.see($0, day: today, date: live.date) })
+        isDirty = true
+    }
+
+    /// False when it is there already, or there is no more room.
+    @discardableResult
+    func watch(_ item: Watched) -> Bool {
+        guard watchlist.add(item) else { return false }
+        showWatchlist()
+        saveWatchlist()
+        return true
+    }
+
+    func unwatch(_ id: UUID) {
+        watchlist.remove(id)
+        showWatchlist()
+        saveWatchlist()
+    }
+
     /// Fetches what is known from before. The key to it may come later than Mother starts.
     private func recall(_ dt: Double) {
         guard let archive, !hasRecalled else { return }
         // With nothing saved, everything is new, and then nothing is said about it for a day.
         if archive.days == 0 { if knownPrograms == nil { knownPrograms = KnownPrograms([], now: live.date) }; return }
         sinceRecall += dt
-        guard sinceRecall >= 10 else { return }
+        // Soon, as who signed a program is replaced when its next connection is saved.
+        guard sinceRecall >= 1 else { return }
         sinceRecall = 0
         archive.recall { [weak self] memory in Task { @MainActor in self?.remember(memory) } }
     }
@@ -326,6 +393,7 @@ final class Monitor {
     func saveEverything() {
         tracing?.cancel()
         saveNews()
+        saveWatchlist()
         archive?.save(live, open: true)
         archive?.finish()
     }
@@ -335,11 +403,21 @@ final class Monitor {
         snapshot = nil
         live.clear()
         historyCache = HistoryCache()
+        useLog = nil
+        logVersion += 1
+        sinceLog = .infinity
         alerts = []
         novelty = Novelty()
         knownPrograms = KnownPrograms([], now: live.date)
         usage.forget()
         hasRecalled = true
+        hasRecalledWatchlist = true
+        watchlist.forget()
+        saveWatchlist()
+        showWatchlist()
+        awayReport = nil
+        tellsOfAbsence = false
+        absence = nil
         isDirty = true
     }
 
@@ -381,6 +459,8 @@ final class Monitor {
                 tell([.newApp(flow.app, path: path, signature: signature, destination: flow.destination, date: live.date)])
             }
         }
+        // One at a time, as checking a large program takes a while.
+        if knownPrograms != nil, let (path, flow) = unchecked.popFirst(), knownPrograms!.isKnown(path) { compareMaker(path, flow) }
         for item in capture?.listeners ?? [] {
             guard let mark = item.mark else { continue }
             novelty.begin(mark.kind, mark.scope, at: live.date)
@@ -405,6 +485,45 @@ final class Monitor {
         tell(usage.take(readings, surroundings.state.places, day: Self.day(live.date), at: live.date))
     }
 
+    /// Tells if someone else has signed a program since the last time.
+    private func compareMaker(_ path: String, _ flow: Flow) {
+        Task { [weak self] in
+            guard let self else { return }
+            let first = await ProgramDesk.shared.facts(path, 0).signature
+            guard knownPrograms?.otherMaker(path, first) != nil else { return }
+            // It may be in the middle of an update, and not whole yet.
+            try? await Task.sleep(for: .seconds(30))
+            let signature = await ProgramDesk.shared.facts(path, 0).signature
+            guard let before = knownPrograms?.otherMaker(path, signature) else { return }
+            knownPrograms?.accept(path, flow.app, signature)
+            // So that it is not told again the next time Mother starts.
+            archive?.checkSignaturesAgain()
+            tell([.changedApp(flow.app, path: path, before: before, signature: signature, date: live.date)])
+        }
+    }
+
+    // MARK: - Away
+
+    /// The screen has been locked or turned off.
+    func leave(at date: Double = Date().timeIntervalSince1970) { if absence == nil { absence = Absence(live, at: date) } }
+
+    func comeBack(at date: Double = Date().timeIntervalSince1970, tells: Bool = true) {
+        guard let absence else { return }
+        self.absence = nil
+        let report = absence.report(live, alerts, at: date)
+        guard report.isWorthTelling else { return }
+        awayReport = report
+        tellsOfAbsence = tells
+        isDirty = true
+    }
+
+    func showAbsence() {
+        guard awayReport != nil else { return }
+        tellsOfAbsence = false
+        mode = .away
+        isDirty = true
+    }
+
     /// Such as 2026-12-31, where the Mac is.
     static func day(_ date: Double) -> String {
         var seconds = time_t(date), parts = tm()
@@ -416,6 +535,64 @@ final class Monitor {
     func choose(_ network: String, name: String? = nil, limit: Double? = nil) {
         usage.choose(network, name: name, limit: limit)
         isDirty = true
+    }
+
+    // MARK: - Looking back
+
+    private func look(at index: Int) {
+        timeline = index
+        chosenSteps = nil
+        sinceLog = .infinity
+        fetchLog(0)
+    }
+
+    /// Only while it is being looked at, as a month takes a moment to read.
+    private func fetchLog(_ dt: Double) {
+        sinceLog += dt
+        guard tab == .graphs, span.recent == nil, sinceLog >= 30, !isFetchingLog, !isPaused || useLog == nil else { return }
+        sinceLog = 0
+        guard let archive else {
+            if isSimulated, useLog == nil { useLog = .sample(until: Date().timeIntervalSince1970); logVersion += 1 }
+            return
+        }
+        isFetchingLog = true
+        // What is open has only been saved up to five minutes ago.
+        archive.save(live, open: true)
+        Task { [weak self] in
+            let new = await archive.useLog()
+            guard let self else { return }
+            isFetchingLog = false
+            useLog = new ?? UseLog()
+            logVersion += 1
+            isDirty = true
+        }
+    }
+
+    var whyNoPast: String {
+        if useLog == nil, archive != nil { return "Reading…" }
+        if let archiveTrouble { return "Nothing is being saved: \(archiveTrouble)" }
+        return archive?.days == 0 ? "Nothing is being saved. Choose how long to keep history in Settings." : "Nothing has been saved yet. It fills up while Mother is open."
+    }
+
+    func lookBack() -> Graphed {
+        let now = tracker.date, recent = span.recent, version = recent == nil ? logVersion : 0
+        // Only whole seconds, as the one that goes on now would look like a dip.
+        let last = recent == nil ? Int(now / 3600) : tracker.recent.second > 0 ? tracker.recent.second : Int(now) - 1
+        guard graphed.version != version || graphed.span != timeline || graphed.chosen != chosenSteps || graphed.focus != focus || graphed.last != last else { return graphed }
+        let stretches = span.count.map { UseLog.steps($0, until: recent == nil ? last : last / span.step) } ?? UseLog.days(30, until: now)
+        // What has been chosen may have moved out of the picture.
+        let indices = stretches.indices.filter { i in chosenSteps.map { stretches[i].overlaps($0) } ?? true }
+        let range = indices.first.map { $0...indices.last! }
+        if range == nil { chosenSteps = nil }
+        graphed = Graphed(stretches: stretches, version: version, span: timeline, chosen: chosenSteps, focus: focus, last: last)
+        graphed.picture = (recent.map { tracker.recent.logs[$0] } ?? useLog ?? UseLog()).picture(stretches, chosen: range, focus: focus)
+        return graphed
+    }
+
+    private func chooseBar(_ step: Int) {
+        let all = lookBack().stretches
+        let now = chosenSteps.flatMap { chosen in step < 0 ? all.firstIndex { $0.overlaps(chosen) } : all.lastIndex { $0.overlaps(chosen) } }
+        chosenSteps = all[min(max((now ?? (step < 0 ? all.count : -1)) + step, 0), all.count - 1)]
     }
 
     // MARK: - The way to a server
@@ -538,7 +715,7 @@ final class Monitor {
 
     private func receive(_ events: [FlowEvent], quiet: Bool) {
         for event in events {
-            live.handle(event)
+            follow(event)
             if case .dns(let answer) = event { archive?.add(answer, at: live.date) }
             if case .opened(let flow) = event, !isSimulated, !flow.path.isEmpty, knownPrograms?.isKnown(flow.path) != true, unjudged.count < 500 { unjudged[flow.path] = flow }
             guard !quiet else { continue }
@@ -552,6 +729,31 @@ final class Monitor {
                 if let flow = live.connections[id]?.flow { record(reason.rawValue, flow, Palette.amber) }
             default: break
             }
+        }
+    }
+
+    /// Hands the event on, and looks at what the user wants to know about it.
+    private func follow(_ event: FlowEvent) {
+        switch event {
+        case .opened(let flow), .existing(let flow, _, _):
+            live.handle(event)
+            if !isSimulated, !flow.path.isEmpty, checked.insert(ProgramKey(path: flow.path, pid: flow.pid)).inserted {
+                if checked.count > 5000 { checked.removeAll() }
+                if unchecked.count < 500 { unchecked[flow.path] = flow }
+            }
+            if !watchlist.isEmpty, let c = live.connections[flow.id] { tell(watchlist.see(c, day: today, date: live.date)) }
+        case .identified(let id, _):
+            live.handle(event)
+            if !watchlist.isEmpty, let c = live.connections[id] { tell(watchlist.see(c, day: today, date: live.date)) }
+        case .updated(let id, _) where !watchlist.isEmpty:
+            let before = live.connections[id]?.counted ?? Usage()
+            live.handle(event)
+            let after = live.connections[id]?.counted ?? before
+            tell(watchlist.count(id, Usage(down: after.down - before.down, up: after.up - before.up), day: today, date: live.date))
+        case .closed(let id, _):
+            live.handle(event)
+            watchlist.end(id)
+        default: live.handle(event)
         }
     }
 
@@ -587,6 +789,8 @@ final class Monitor {
     func show(_ next: Tab) {
         guard next != tab else { return }
         tab = next
+        sinceLog = .infinity
+        fetchLog(0)
         scroll = 0
         followSelection = true
         isDirty = true
@@ -602,6 +806,7 @@ final class Monitor {
             case .listener(let id): id == listener
             case .interface(let name): name == interface
             case .evidence(let item): item == evidence
+            case .share(let item): item == focus
             }
         }
     }
@@ -616,6 +821,7 @@ final class Monitor {
         case .listener(let id): listener = id
         case .interface(let name): interface = name
         case .evidence(let item): evidence = item
+        case .share(let item): focus = item
         }
         followSelection = true
         isDirty = true
@@ -662,7 +868,7 @@ final class Monitor {
         }
         switch grouping {
         case .app: return f.app
-        case .kind: return f.service?.kind.title ?? (f.isNearby ? "Local network" : "Not known")
+        case .kind: return f.kindName
         case .domain:
             if let host = f.host { return named(host) { TargetResolver.baseDomain(host) } }
             return f.isNearby ? "Local network" : "No domain name"
@@ -763,6 +969,7 @@ final class Monitor {
             setFilter("process:" + (name.contains(" ") ? "\"\(name)\"" : name))
             show(.overview)
         case .rule, .listener, .interface: break
+        case .share(let item): open(.process(item.name))
         case .evidence(let item):
             guard !item.filter.isEmpty else { return }
             setFilter(item.filter)
@@ -779,7 +986,7 @@ final class Monitor {
         switch mode {
         case .filter: editFilter(key)
         case .command: editCommand(key)
-        case .help: mode = .normal
+        case .help, .away: mode = .normal
         case .route: if key == .character("c") { copyRoute() } else { closePanel() }
         case .choose(_, _, let choices):
             if case .character(let c) = key, let n = c.wholeNumberValue, choices.indices.contains(n - 1) {
@@ -796,6 +1003,8 @@ final class Monitor {
         switch key {
         case .up, .character("k"): select((row ?? rows.count) - 1)
         case .down, .character("j"): select((row ?? -1) + 1)
+        case .left where tab == .graphs: chooseBar(-1)
+        case .right where tab == .graphs: chooseBar(1)
         case .left: if let app = foldable { fold(app, open: false) }
         case .right: if let app = foldable { fold(app, open: true) }
         case .pageUp: select((row ?? 0) - visibleRows)
@@ -806,7 +1015,8 @@ final class Monitor {
         case .tab: show(Tab(rawValue: tab.rawValue % Tab.allCases.count + 1)!)
         case .backTab: show(Tab(rawValue: (tab.rawValue + Tab.allCases.count - 2) % Tab.allCases.count + 1)!)
         case .escape:
-            if tab != .overview { show(.overview) } else if !filterText.isEmpty { setFilter("") } else { connection = nil; group = nil }
+            if tab == .graphs, chosenSteps != nil || focus != nil { chosenSteps = nil; focus = nil }
+            else if tab != .overview { show(.overview) } else if !filterText.isEmpty { setFilter("") } else { connection = nil; group = nil }
         case .backspace: deleteRule()
         case .character(let c):
             if let n = c.wholeNumberValue, let tab = Tab(rawValue: n) { return show(tab) }
@@ -824,6 +1034,7 @@ final class Monitor {
         case ":": mode = .command; input = ""; recallIndex = nil
         case "?", "h": mode = .help
         case "b": chooseRule()
+        case "f": chooseWatch()
         case "a": show(.overview); group(by: grouping)
         case "A":
             show(.overview)
@@ -837,7 +1048,7 @@ final class Monitor {
         case "w" where tab == .health:
             let windows = ConnectionTracker.windows
             window = windows[(windows.firstIndex(of: window)! + 1) % windows.count]
-        case "w" where tab == .graphs: timeline = (timeline + 1) % tracker.timelines.count
+        case "w" where tab == .graphs: look(at: (timeline + 1) % Span.all.count)
         case " " where tab == .health: if let evidence { toggleFinding(of: evidence) }
         case "d" where tab == .activity: direction = direction == .down ? .up : .down
         case "s" where tab == .activity:
@@ -949,6 +1160,25 @@ final class Monitor {
         if pointed != before { isDirty = true }
     }
 
+    /// The button is still held down. Chooses everything between where it went down and here.
+    func drag(to point: SIMD2<Float>) {
+        move(to: point)
+        guard let dragged, tab == .graphs, graphed.stretches.indices.contains(dragged.bar) else { return }
+        let here = bar(at: point.x, in: dragged.area)
+        guard here != dragged.bar || chosenSteps != nil else { return }
+        let new = graphed.stretches[min(here, dragged.bar)].lowerBound..<graphed.stretches[max(here, dragged.bar)].upperBound
+        if new != chosenSteps { chosenSteps = new; isDirty = true }
+    }
+    func release() { dragged = nil }
+
+    /// The bar under the pointer, in any of the graphs.
+    func bar(at point: SIMD2<Float>) -> Int? {
+        guard tab == .graphs, case .normal = mode, !graphed.stretches.isEmpty else { return nil }
+        return barAreas.first { $0.contains(point) }.map { bar(at: point.x, in: $0) }
+    }
+    /// Beside the graph, the one nearest.
+    private func bar(at x: Float, in area: Rect) -> Int { min(max(Int((x - area.x) / area.w * Float(graphed.stretches.count)), 0), graphed.stretches.count - 1) }
+
     /// What can be clicked under the pointer.
     private var pointed: Rect? { pointer.flatMap { p in hits.last { $0.rect.contains(p) }?.rect } }
 
@@ -985,7 +1215,12 @@ final class Monitor {
         case .readPackets: readNames()
         case .installHelper: installHelper()
         case .removeHelper: removeHelper()
-        case .timeline(let index): timeline = index
+        case .timeline(let index): look(at: index)
+        case .bar(let index):
+            dragged = pointer.flatMap { p in barAreas.first { $0.contains(p) } }.map { (index, $0) }
+            // A second click on the only one that is chosen shows everything again.
+            chosenSteps = chosenSteps == graphed.stretches[index] ? nil : graphed.stretches[index]
+        case .focus(let item): focus = focus == item ? nil : item
         case .window(let seconds): window = seconds
         case .toggleAddresses: showsAddresses.toggle()
         case .process(let name): if process == name { open(.process(name)) } else { process = name }
@@ -995,6 +1230,8 @@ final class Monitor {
         case .hold(let action, let remember): decide(action, remember: remember)
         case .choice(let index): choose(index)
         case .chooseRule: chooseRule()
+        case .showAbsence: showAbsence()
+        case .dismissAbsence: tellsOfAbsence = false
         case .dismiss: closePanel()
         case .filterField: startFilter()
         case .clearFilter: setFilter("")
@@ -1054,6 +1291,38 @@ final class Monitor {
         mode = .choose(app: app, host: host, choices)
     }
 
+    /// Offers to tell about what is selected, or to stop doing so.
+    private func chooseWatch() {
+        var app: String?, host: String?
+        if tab == .activity { app = process } else if tab == .graphs {
+            if focus?.part == .app { app = focus?.name } else if focus?.part == .place { host = focus?.name }
+        } else if let group {
+            if grouping == .app { app = group } else if grouping == .domain { host = group }
+        } else if let flow = connection.flatMap({ tracker.connection($0)?.flow ?? (subject?.id == $0 ? subject?.flow : nil) }) {
+            app = flow.app
+            host = flow.host.map(TargetResolver.baseDomain) ?? flow.ip
+        }
+        // Such as Local network, which is no name to look for.
+        if let name = host, !name.contains("."), !name.contains(":") { host = nil }
+        guard app != nil || host != nil else { return say("Select an app or a site first.", Palette.amber) }
+        var choices: [RuleChoice] = []
+        func offer(_ item: Watched, _ title: String, _ detail: String) {
+            if let old = watchlist.all.first(where: { $0.filter == item.filter && $0.event == item.event && $0.limit == item.limit }) {
+                choices.append(.init(title: "Stop telling me", detail: detail, change: .unwatch(old)))
+            } else { choices.append(.init(title: title, detail: detail, change: .watch(item))) }
+        }
+        let byApp = app.map { "process:\(Alert.quoted($0.lowercased()))" }, byHost = host.map { "host:\(Alert.quoted($0))" }
+        if let host, let byHost {
+            offer(Watched(name: host, filter: byHost), "Tell me", "When any app contacts \(host)")
+            if let app, let byApp { offer(Watched(name: "\(app) to \(host)", filter: "\(byApp) \(byHost)"), "Tell me", "When \(app) contacts \(host)") }
+        }
+        if let app, let byApp {
+            offer(Watched(name: app, filter: byApp, event: .sent, limit: 1_000_000_000), "Tell me", "When \(app) has sent more than 1 GB in a day")
+            offer(Watched(name: app, filter: byApp, event: .received, limit: 10_000_000_000), "Tell me", "When \(app) has received more than 10 GB in a day")
+        }
+        mode = .choose(app: app ?? host!, host: app == nil ? "" : host ?? "", choices)
+    }
+
     private func chooseRule(forApp app: String) {
         let rule = rules.all.first { $0.target == RuleTarget(app: app) }
         var choices = rule.map { [removal(of: $0.target, $0.action)] } ?? []
@@ -1102,6 +1371,11 @@ final class Monitor {
                match.target != target, match.action != action, Self.covers(target, flow) {
                 say("Saved, but the narrower rule for \(describe(match.target)) decides here.", Palette.amber)
             }
+        case .watch(let item):
+            if watch(item) { say("Mother will tell you. See all in Settings, under Your own alerts.") } else { say("There is no room for more. Take some away in Settings.", Palette.amber) }
+        case .unwatch(let item):
+            unwatch(item.id)
+            say("Mother will not tell you about that any more.")
         case .remove(let target):
             simulator?.removeRule(target)
             say("Removed the rule for \(describe(target))")

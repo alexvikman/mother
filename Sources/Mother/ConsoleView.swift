@@ -108,6 +108,8 @@ final class ConsoleView: MTKView, MTKViewDelegate {
     override func mouseMoved(with event: NSEvent) { model.move(to: point(event)) }
     override func mouseExited(with event: NSEvent) { model.move(to: nil) }
     override func mouseDown(with event: NSEvent) { model.click(point(event)) }
+    override func mouseDragged(with event: NSEvent) { model.drag(to: point(event)) }
+    override func mouseUp(with event: NSEvent) { model.release() }
 
     override func scrollWheel(with event: NSEvent) {
         // Trackpads report points, mouse wheels report lines.

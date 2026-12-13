@@ -28,6 +28,8 @@ public final class Archive: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS connections_seen ON connections(seen);
         CREATE INDEX IF NOT EXISTS connections_program ON connections(program);
         CREATE INDEX IF NOT EXISTS connections_open ON connections(pid, local_port) WHERE ended IS NULL;
+        CREATE TABLE IF NOT EXISTS hours(hour INTEGER NOT NULL, program INTEGER NOT NULL, place INTEGER NOT NULL, opened INTEGER NOT NULL, closed INTEGER NOT NULL, down REAL NOT NULL, up REAL NOT NULL,
+            resent REAL NOT NULL, latency REAL NOT NULL, measured INTEGER NOT NULL, PRIMARY KEY(hour, program, place)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS lookups(time REAL NOT NULL, sealed BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS lookups_time ON lookups(time);
         CREATE TABLE IF NOT EXISTS seen(mark BLOB PRIMARY KEY, sealed BLOB NOT NULL, first REAL NOT NULL, last REAL NOT NULL) WITHOUT ROWID;
@@ -35,6 +37,15 @@ public final class Archive: @unchecked Sendable {
         CREATE TABLE IF NOT EXISTS usage(network BLOB NOT NULL, day TEXT NOT NULL, down REAL NOT NULL, up REAL NOT NULL, PRIMARY KEY(network, day)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;
         DROP TABLE IF EXISTS askers;
+        """
+
+    /// Files from older versions of Mother only tell how much each connection used in all, and nothing of what was sent again. The best guess is that it was spread out evenly.
+    static let spread = """
+        WITH RECURSIVE parts(program, place, opened, ended, seen, down, up, start, hour) AS (
+            SELECT program, place, opened, ended, max(seen, opened + 1), down, up, CAST(max(opened, seen - 2592000) / 3600 AS INTEGER), CAST(max(opened, seen - 2592000) / 3600 AS INTEGER) FROM connections
+            UNION ALL SELECT program, place, opened, ended, seen, down, up, start, hour + 1 FROM parts WHERE (hour + 1) * 3600 < seen)
+        INSERT INTO hours SELECT hour, program, place, sum(hour = start), sum(ended IS NOT NULL AND (hour + 1) * 3600 >= seen), sum(down * share), sum(up * share), 0, 0, 0
+            FROM (SELECT *, (min(seen, (hour + 1) * 3600.0) - max(opened, hour * 3600.0)) / (seen - opened) AS share FROM parts) GROUP BY hour, program, place
         """
 
     /// Columns that files from older versions of Mother lack: who opened the connection, and more about its encryption.
@@ -51,6 +62,8 @@ public final class Archive: @unchecked Sendable {
     private var sealer: Sealer?
     private var ids: [Data: Int64] = [:]
     private var cleaned = -Double.infinity
+    /// How much each open connection had sent again the last time it was saved.
+    private var resent: [UInt64: Double] = [:]
     /// The user has said no. Asking again every time there is something to save would be rude.
     private var isRefused = false
     /// A key that could not be moved to the helper yet.
@@ -122,6 +135,7 @@ public final class Archive: @unchecked Sendable {
         database = new
         self.sealer = sealer
         ids.removeAll()
+        resent.removeAll()
         state.withLock { $0.sealer = sealer }
     }
 
@@ -134,7 +148,9 @@ public final class Archive: @unchecked Sendable {
         try? file.setResourceValues(values)
         let new = try Database(path)
         try new.execute("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")
+        let hasNoHours = try new.number("SELECT count(*) FROM sqlite_master WHERE name IN ('connections', 'hours')") == 1
         try new.execute(Self.layout)
+        if hasNoHours { try new.together { try new.execute(Self.spread) } }
         for column in Self.newer where try new.number("SELECT count(*) FROM pragma_table_info('connections') WHERE name = ?", [.text(column)]) == 0 {
             try new.execute("ALTER TABLE connections ADD COLUMN \(column) INTEGER")
         }
@@ -259,6 +275,9 @@ public final class Archive: @unchecked Sendable {
         queue.async { self.attempt { try self.clean(Date().timeIntervalSince1970) } }
     }
 
+    /// Who signed a program is only looked up once each time Mother runs. This does it again, after one has changed.
+    public func checkSignaturesAgain() { queue.async { self.ids.removeAll() } }
+
     /// After a no, or when something else went wrong.
     public func tryAgain() {
         queue.async {
@@ -330,6 +349,21 @@ public final class Archive: @unchecked Sendable {
 
     private func write(_ c: Connection, _ program: Int64, _ place: Int64, _ couldBeNamed: Bool, _ database: Database, _ sealer: Sealer, _ now: Double) throws {
         let f = c.flow, peer = ArchiveReader.peer(f, sealer), port = Database.Value.integer(Int64(f.localPort)), isUDP = Database.Value.integer(f.transport == .udp ? 1 : 0)
+        // What it has used since last time, which is at most five minutes ago.
+        var before: Usage?, hasEnded = false
+        try database.run("SELECT down, up, ended IS NOT NULL FROM connections WHERE session = ? AND flow = ?", [.integer(session), .integer(Int64(f.id))]) { before = Usage(down: $0.number(0), up: $0.number(1)); hasEnded = $0.integer(2) == 1; return false }
+        let used = before.map { Usage(down: max(c.stats.bytesIn - $0.down, 0), up: max(c.stats.bytesOut - $0.up, 0)) } ?? c.counted
+        let isClosed = if case .closed = c.status { !hasEnded } else { false }
+        let again = max(c.stats.resentBytes - (resent[f.id] ?? c.stats.resentBytes - c.resent), 0)
+        resent[f.id] = c.endedOn == nil ? c.stats.resentBytes : nil
+        if before == nil || used.sum > 0 || isClosed {
+            let latency = used.sum > 0 ? c.stats.roundTrip : nil
+            try database.run("""
+                INSERT INTO hours VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hour, program, place) DO UPDATE SET opened = opened + excluded.opened, closed = closed + excluded.closed,
+                    down = down + excluded.down, up = up + excluded.up, resent = resent + excluded.resent, latency = latency + excluded.latency, measured = measured + excluded.measured
+                """, [.integer(Int64((c.endedOn ?? now) / 3600)), .integer(program), .integer(place), .integer(before == nil && c.isNew ? 1 : 0), .integer(isClosed ? 1 : 0),
+                     .number(used.down), .number(used.up), .number(again), .number(latency ?? 0), .integer(latency == nil ? 0 : 1)])
+        }
         // Mother was started again while it was open: the row from last time is about the same connection.
         try database.run("DELETE FROM connections WHERE ended IS NULL AND session <> ? AND pid = ? AND local_port = ? AND udp = ? AND (udp = 1 OR peer = ?)",
                          [.integer(session), .integer(Int64(f.pid)), port, isUDP, .integer(peer)])
@@ -354,6 +388,7 @@ public final class Archive: @unchecked Sendable {
             for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last")] {
                 try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
             }
+            try database.run("DELETE FROM hours WHERE hour < ?", [.integer(Int64(oldest / 3600))])
             try database.run("DELETE FROM seen WHERE last < ?", [.number(oldest)])
             try database.execute("PRAGMA incremental_vacuum")
             ids.removeAll()
@@ -386,6 +421,13 @@ public final class Archive: @unchecked Sendable {
             let past = (try? ArchiveReader(self.path, sealer))?.latest(count, before: self.session, clock: clock) ?? []
             if !past.isEmpty { then(past) }
         }
+    }
+
+    /// What was used hour by hour, for as long as it is kept. Reads beside the one who writes. Nil when nothing is saved.
+    /// With everything that has been handed over to be saved before this.
+    public func useLog() async -> UseLog? {
+        await withCheckedContinuation { done in queue.async { done.resume() } }
+        return await Task.detached(priority: .userInitiated) { try? self.reader()?.useLog() }.value
     }
 
     var key: Sealer? { state.withLock { $0.sealer } }
@@ -534,7 +576,7 @@ final class ArchiveReader {
     /// `before` is when this run of Mother began, so that what it has saved itself is not taken for old.
     func memory(before: Double) throws -> Archive.Memory {
         var memory = Archive.Memory()
-        memory.programs = try programs().filter { $0.first < before && !$0.path.isEmpty }.map { .init(path: $0.path, app: $0.app, signature: $0.signature, first: $0.first) }
+        memory.programs = try programs().filter { $0.first < before && !$0.path.isEmpty }.map { .init(path: $0.path, app: $0.app, signature: $0.signature, first: $0.first, last: $0.last) }
         try database.run("SELECT sealed, first FROM seen WHERE first < ?", [.number(before)]) { r in
             if let f = sealer.open(r.data(0), "seen"), f.count == 3, let kind = Seen.Kind(rawValue: f[0]) { memory.seen.append((Seen(kind, f[1], f[2]), r.number(1))) }
             return true
@@ -563,6 +605,23 @@ final class ArchiveReader {
             return true
         }
         return all
+    }
+
+    func useLog(from: Double = 0, to: Double = .greatestFiniteMagnitude) throws -> UseLog {
+        var log = UseLog(), apps: [Int: Int32] = [:], places: [Int: (kind: Int32, place: Int32)] = [:]
+        guard try database.number("SELECT count(*) FROM sqlite_master WHERE name = 'hours'") == 1 else { return log }
+        try database.run("SELECT hour, program, place, opened, closed, down, up, resent, latency, measured FROM hours WHERE hour >= ? AND hour <= ?", [.number((from / 3600).rounded(.down)), .number(to / 3600)]) { r in
+            let program = r.integer(1), place = r.integer(2)
+            if apps[program] == nil || places[place] == nil {
+                let flow = try flow(0, program: program, place: place, pid: 0, isUDP: false, proto: "", port: 0, localPort: 0, opener: nil)
+                apps[program] = log.number(.app, flow.app)
+                places[place] = (log.number(.kind, flow.kindName), log.number(.place, flow.placeName))
+            }
+            log.add(at: r.integer(0), app: apps[program]!, kind: places[place]!.kind, place: places[place]!.place,
+                    Measure(Usage(down: r.number(5), up: r.number(6)), opened: r.number(3), closed: r.number(4), resent: r.number(7), latency: r.number(8), measured: r.number(9)))
+            return true
+        }
+        return log
     }
 
     struct Day { let name: String, connections: Int, down: Double, up: Double }

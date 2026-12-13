@@ -136,13 +136,23 @@ For the last two, get a free Auth-Key at [auth.abuse.ch](https://auth.abuse.ch/)
 Mother tells you, with a notification and under **What is new** in Health, when:
 
 - **A program uses the network for the first time**, or has not used it for as long as history is kept. An app that has been updated or moved is not new if its maker is the same. Parts of macOS are left out, except shells and the like.
+- **A program is signed by someone else than before**, or is no longer signed. An update from the same maker says nothing, and neither does a program that was never signed by a known maker. Mother looks twice, half a minute apart, so that an update under way is not mistaken for this.
 - **A program opens a port** for TCP that others on the network can reach.
 - **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only knows those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
 - **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
 - **Something contacts a harmful site**, if the lists are on.
 - **A network is close to its limit**, or has reached it.
+- **Something you have asked about happens**, see below.
 
 Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports and each new network, and for an hour with name servers and proxies. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
+
+### Your own alerts
+
+Press `f` on a connection, an app or a site to be told when that site is contacted, or when the app has sent more than 1 GB or received more than 10 GB in a day. Open connections to sites you have asked about get a star. In **Settings** you can write others with the same words as in the filter, such as `kind:telemetry` or `process:dropbox`, choose another amount, and take them away. You are told once a day for each app, or once a day when it is about an amount. Amounts count what is used while Mother is open.
+
+### While you were away
+
+When the screen has been locked or off for ten minutes or more, Mother shows what happened meanwhile at the top of its window: how much was received and sent, by which apps, with which sites, and what was new. Nothing is shown if hardly anything happened. **While You Were Away** in the Window menu shows it again until the next time. It can be turned off in Settings.
 
 ### Usage for each network
 
@@ -175,7 +185,7 @@ Nothing is new where everything is, so Mother learns in silence first: for a day
 
 ## History
 
-Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Also which networks you use and how much, and which ports, devices, name servers and proxies have been seen, so that new ones stand out. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
+Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Also how much each app has used with each site hour by hour and how well it went, which networks you use and how much, what you have asked to be told about, and which ports, devices, name servers and proxies have been seen, so that new ones stand out. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
 
 A list of where someone has been should not lie around for anyone to read:
 
@@ -187,7 +197,7 @@ A list of where someone has been should not lie around for anyone to read:
 
 **Without the helper, macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
 
-How much each network has been used is kept for 31 days whatever you choose, as a limit is for a whole month. The names and limits that you have given networks stay until you take them away, also when you erase the rest.
+How much each network has been used is kept for 31 days whatever you choose, as a limit is for a whole month. The names and limits that you have given networks, and your own alerts, stay until you take them away, also when you erase the rest.
 
 **Settings** shows how much there is, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
 
@@ -214,7 +224,7 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 | Tool | Answers |
 |---|---|
 | `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
-| `history` | A period up to 30 days back: traffic per day, programs seen for the first time, and the busiest |
+| `history` | A period up to 30 days back: traffic per day and hour, what it was for, where it went, programs seen for the first time, and the busiest |
 | `network_overview` | What is going on: busiest apps, countries, owners, interfaces and health, what is new, other devices and how much each network has been used |
 | `list_connections` | Connections, open and ended, with the same filter as in the app |
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
@@ -240,7 +250,7 @@ The check looks for things that back doors tend to have in common: programs that
 | `1` | Overview | Every connection, live, one by one or grouped by app, kind, domain, owner or country, with system status and events beside it |
 | `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
-| `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
+| `4` | Graphs | What was received and sent, connections opened and closed, latency and what was sent again, over a minute, ten minutes, an hour, a day, 7 days or 30 days. Below are the apps, kinds and sites behind it. Click a bar or drag over several to choose a period, and click an app, a kind or a site to see only that. What is longer than an hour comes from the history |
 | `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers, data in lookups and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
@@ -262,6 +272,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `A` | Group by app, kind, domain, owner or country |
 | `v` | Trace the route to the server |
 | `t` | Show or hide the history |
+| `f` | Tell me when an app or a site is used, or uses a lot |
 | `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
 | `y` / `Y` | Allow a waiting connection once / always |
 | `n` / `N` | Block a waiting connection once / always |
@@ -271,6 +282,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `space`, `d` | In Rules: switch between block and allow, delete |
 | `i` | Names or addresses |
 | `w` | In Graphs and Health: how far back to look |
+| `←` `→`, `↑` `↓` | In Graphs: choose a period, choose an app |
 | `space`, `enter` | In Health: show all of a finding, show its connections |
 | `x` | Clear the statistics. What is saved stays |
 | `p` | Pause the display |

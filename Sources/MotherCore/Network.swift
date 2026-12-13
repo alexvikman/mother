@@ -128,32 +128,3 @@ public struct ResolverSummary: Sendable, Identifiable {
         return sorted.isEmpty ? nil : sorted[min(Int(Double(sorted.count) * share), sorted.count - 1)]
     }
 }
-
-/// What has been going on over a stretch of time, in a fixed number of steps.
-public struct Timeline: Sendable {
-    /// Seconds.
-    public let length: Double
-    let bucket: Double
-    public private(set) var down, up, opened, closed, latency, resent: Trend
-    private var used = Usage(), elapsed = 0.0, openedNow = 0.0, closedNow = 0.0, resentNow = 0.0
-
-    init(length: Double, bucket: Double) {
-        self.length = length
-        self.bucket = bucket
-        let trend = Trend(capacity: Int(length / bucket))
-        (down, up, opened, closed, latency, resent) = (trend, trend, trend, trend, trend, trend)
-    }
-
-    mutating func add(_ dt: Double, _ used: Usage, opened: Double, closed: Double, resent: Double, latency: Double?) {
-        elapsed += dt
-        self.used += used
-        openedNow += opened; closedNow += closed; resentNow += resent
-        guard elapsed >= bucket - 0.05 else { return }
-        down.append(Float(self.used.down / elapsed)); up.append(Float(self.used.up / elapsed))
-        self.opened.append(Float(openedNow / elapsed)); self.closed.append(Float(closedNow / elapsed))
-        self.resent.append(Float(resentNow / elapsed))
-        self.latency.append(Float(latency ?? 0))
-        self.used = Usage()
-        (elapsed, openedNow, closedNow, resentNow) = (0, 0, 0, 0)
-    }
-}

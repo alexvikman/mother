@@ -4,7 +4,7 @@ import Metal
 /// Maps characters to glyph numbers. The numbering is the same in every atlas.
 enum Glyphs {
     static let all: [Character] = ((32...126).map { $0 } + (0xA1...0xFF).map { $0 }).map { Character(UnicodeScalar($0)!) }
-        + Array("→←↑↓▸▾…–●−")
+        + Array("→←↑↓▸▾…–●−★")
     // Not glyphs at all: shapes the shader draws by itself.
     static let surface: UInt32 = 0xFFFF
     static let graph: UInt32 = 0xFFFE

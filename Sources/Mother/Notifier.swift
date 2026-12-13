@@ -5,7 +5,7 @@ import UserNotifications
 /// Tells what is new through macOS, also when the window is closed.
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
-    /// What the user can turn off. A limit has been set by the user, so it is always told about.
+    /// What the user can turn off. What the user has asked for is always told about.
     enum Topic: String, CaseIterable {
         case apps = "NotifiesApps", devices = "NotifiesDevices", settings = "NotifiesSettings", harmful = "NotifiesHarmful"
         var isOn: Bool {
@@ -14,11 +14,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         init?(_ kind: Alert.Kind) {
             switch kind {
-            case .app, .port: self = .apps
+            case .app, .changed, .port: self = .apps
             case .device: self = .devices
             case .settings: self = .settings
             case .harmful: self = .harmful
-            case .limit: return nil
+            case .limit, .wanted: return nil
             }
         }
     }

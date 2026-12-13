@@ -30,6 +30,11 @@ enum Preferences {
         get { Set(UserDefaults.standard.stringArray(forKey: "Lists") ?? []) }
         set { UserDefaults.standard.set(newValue.sorted(), forKey: "Lists") }
     }
+    /// Shows what happened when the user comes back.
+    static var tellsOfAbsence: Bool {
+        get { UserDefaults.standard.object(forKey: "TellsOfAbsence") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "TellsOfAbsence") }
+    }
     static var lastLook: Date? {
         get { UserDefaults.standard.object(forKey: "LastLookForUpdates") as? Date }
         set { UserDefaults.standard.set(newValue, forKey: "LastLookForUpdates") }
@@ -50,6 +55,7 @@ enum Preferences {
 final class SettingsModel: ObservableObject {
     struct Program: Identifiable, Equatable { let asker: Asker?, id: UInt64, name: String, details: String, isAllowed: Bool }
     struct List: Identifiable, Equatable { let id: String, name: String, what: String, status: String, isOn: Bool, canChange: Bool }
+    struct Wish: Identifiable, Equatable { let id: UUID, title: String, details: String, issue: String? }
     struct Network: Identifiable, Equatable { let id: String, title: String, name: String, limit: Double, details: String }
 
     private let monitor: Monitor?, archive: Archive?, updater: Updater?, permits: Permits?, notifier: Notifier?, keeper: ListKeeper?
@@ -80,6 +86,13 @@ final class SettingsModel: ObservableObject {
     @Published var keyStatus = ""
     @Published var typedKey = ""
     @Published var keyProblem: String?
+    @Published var tellsOfAbsence = true
+    @Published var wishes: [Wish] = []
+    // What is being filled in for a new one
+    @Published var newFilter = ""
+    @Published var newEvent = Watched.Event.contact
+    @Published var newLimit = 1_000_000_000.0
+    @Published var wishProblem: String?
     var findsHarm: Bool { lists.contains { $0.isOn && $0.id != "trackers" } }
     @Published var networks: [Network] = []
     /// Simulated traffic has no helper and no history.
@@ -103,6 +116,7 @@ final class SettingsModel: ObservableObject {
         m.version = "0.1.0"; m.updates = "Mother 0.2.0 is available."; m.hasUpdate = true; m.canLook = true
 m.keyStatus = "For URLhaus and ThreatFox."
         m.lists = Lists.sources.map { List(id: $0.id, name: $0.name, what: Self.what($0), status: $0.needsKey ? "Needs a key from abuse.ch" : "87,679 names from 12 Dec 2026, 09:41", isOn: !$0.needsKey, canChange: !$0.needsKey) }
+        m.wishes = [Wish(id: UUID(), title: "example.com", details: "Tells when it is contacted.", issue: nil), Wish(id: UUID(), title: "Dropbox", details: "Tells when it has sent more than 1 GB in a day. 312.0 MB today.", issue: nil)]
         m.networks = [Network(id: "1", title: "Wi-Fi, 192.168.1.1", name: "Home", limit: 0, details: "In use. 41.2 GB this month"), Network(id: "2", title: "Phone hotspot", name: "", limit: 10_000_000_000, details: "6.1 GB this month")]
         m.saved = "Since 12 Nov 2026, 214 MB"
         m.programs = [Program(asker: nil, id: 1, name: "claude", details: "com.example.assistant, ABCDE12345. Since 09:12, last asked 09:41", isAllowed: true), Program(asker: nil, id: 2, name: "Helper", details: "com.example.helper, FGHIJ67890. Since 10:03, last asked 10:03", isAllowed: false)]
@@ -141,6 +155,14 @@ m.keyStatus = "For URLhaus and ThreatFox."
             switch updater.state { case .looking, .installing: set(\.canLook, false); default: set(\.canLook, Updater.canLook) }
         }
         set(\.topics, Set(Notifier.Topic.allCases.filter(\.isOn)))
+        set(\.tellsOfAbsence, Preferences.tellsOfAbsence)
+        if let monitor {
+            let list = monitor.watchlist
+            set(\.wishes, list.all.map { item in
+                let used = item.event == .contact ? "" : " \(Format.bytes(list.used(item, day: Monitor.day(Date().timeIntervalSince1970)))) today."
+                return Wish(id: item.id, title: item.name, details: "Tells \(item.condition).\(used)", issue: list.issue(item))
+            })
+        }
         set(\.isSilenced, notifier?.isDenied ?? false)
         if let keeper {
             keeper.recallKey()
@@ -180,6 +202,15 @@ m.keyStatus = "For URLhaus and ThreatFox."
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
     func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
     func notify(_ topic: Notifier.Topic, _ on: Bool) { topic.isOn = on; refresh() }
+    func tellOfAbsence(_ on: Bool) { Preferences.tellsOfAbsence = on; refresh() }
+    func addWish() {
+        let text = newFilter.trimmingCharacters(in: .whitespaces), filter = ConnectionFilter(text)
+        if let issue = filter.issue { wishProblem = "\(issue)." } else if filter.isEmpty { wishProblem = "Write an app, a site or a filter first." }
+        else if monitor?.watch(Watched(filter: text, event: newEvent, limit: newEvent == .contact ? 0 : newLimit)) == false { wishProblem = "It is there already, or there are \(Watchlist.most) of them, which is the most." }
+        else { wishProblem = nil; newFilter = "" }
+        refresh()
+    }
+    func removeWish(_ wish: Wish) { monitor?.unwatch(wish.id); refresh() }
     func lookAtNotifications() { notifier?.look() }
     func openNotificationSettings() {
         guard let id = Bundle.main.bundleIdentifier, let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") else { return }
@@ -307,10 +338,14 @@ struct SettingsView: View {
                     }
                 }
                 Section("Notifications") {
-                    topic(.apps, "New apps and open ports", "When a program uses the network for the first time, or lets others connect to it.")
+                    topic(.apps, "New and changed apps, and open ports", "When a program uses the network for the first time, is signed by someone else than before, or lets others connect to it.")
                     topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper above.")
                     topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
                     topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites below.")
+                    Toggle(isOn: Binding { model.tellsOfAbsence } set: { model.tellOfAbsence($0) }) {
+                        Text("What happened while you were away")
+                        Text("Shown in Mother’s window, not as a notification, when the screen has been locked or off for ten minutes or more.")
+                    }
                     if model.isSilenced {
                         LabeledContent {
                             Button("Open System Settings…") { model.openNotificationSettings() }
@@ -319,6 +354,34 @@ struct SettingsView: View {
                             Text("macOS does not let Mother show any. What is new is still shown in Health.")
                         }
                     }
+                }
+                Section {
+                    ForEach(model.wishes) { wish in
+                        LabeledContent {
+                            Button("Remove") { model.removeWish(wish) }
+                        } label: {
+                            Text(wish.title)
+                            Text(wish.details)
+                            if let issue = wish.issue { Text(issue).foregroundStyle(.orange) }
+                        }
+                    }
+                    LabeledContent {
+                        Picker("When", selection: $model.newEvent) {
+                            Text("is contacted").tag(Watched.Event.contact)
+                            Text("sends more than").tag(Watched.Event.sent)
+                            Text("receives more than").tag(Watched.Event.received)
+                            Text("uses more than").tag(Watched.Event.used)
+                        }.labelsHidden().fixedSize()
+                        if model.newEvent != .contact {
+                            Picker("Limit", selection: $model.newLimit) { ForEach(Self.amounts, id: \.self) { Text("\(Watched.size($0)) a day").tag($0) } }.labelsHidden().fixedSize()
+                        }
+                        Button("Add") { model.addWish() }.disabled(model.newFilter.isEmpty)
+                    } label: {
+                        TextField("Filter", text: $model.newFilter, prompt: Text("App, site or filter")).labelsHidden().onSubmit { model.addWish() }
+                    }
+                    if let problem = model.wishProblem { Text(problem).foregroundStyle(.orange) }
+                } header: { Text("Your own alerts") } footer: {
+                    note("Written as in the filter, such as host:example.com, kind:telemetry or process:dropbox. Or press F on a connection. You are told once a day for each app. They are saved encrypted with the history, but stay when you erase it.")
                 }
                 Section {
                     ForEach(model.lists) { list in
@@ -398,6 +461,8 @@ struct SettingsView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
+    private static let amounts = [100.0, 500, 1000, 2000, 5000, 10_000, 50_000, 100_000].map { $0 * 1_000_000 }
+
     private func topic(_ topic: Notifier.Topic, _ title: String, _ text: String) -> some View {
         Toggle(isOn: Binding { model.topics.contains(topic) } set: { model.notify(topic, $0) }) {
             Text(title)
@@ -454,6 +519,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.hasCopied = false
         model.typedKey = ""
         model.keyProblem = nil
+        model.wishProblem = nil
         model.problem = nil
         model.lookAtNotifications()
         model.refresh()
@@ -469,7 +535,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     func picture() -> NSBitmapImageRep {
         let view = window.contentView!
         // Tall enough for everything, which the window itself scrolls through.
-        view.setFrameSize(NSSize(width: 540, height: 2300))
+        view.setFrameSize(NSSize(width: 540, height: 2700))
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds)!

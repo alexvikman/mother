@@ -58,7 +58,7 @@ public final class Inquiry {
              parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
                           ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
         Tool(name: "history", title: "Look back",
-             description: "Summary of a period up to 30 days back: traffic per day, programs that were seen for the first time, and those that used the network most. "
+             description: "Summary of a period up to 30 days back: traffic per day and hour, what it was for and where it went, programs that were seen for the first time, and those that used the network most. "
                 + "For questions such as \"what is new this week?\" and \"what happened last night?\". The last 7 days unless told otherwise.", parameters: periodHelp),
         Tool(name: "inspect_program", title: "Inspect a program",
              description: "Everything known about one app or process: file, signature, what started it, whether it starts by itself, where it connects and how regularly, and its open ports. Looks at all that is saved, also for programs that have been deleted.",
@@ -285,7 +285,16 @@ public final class Inquiry {
             return o
         }
         let new = programs.filter { period.contains($0.first) }
-        return ["from": Self.time(period.lowerBound), "to": Self.time(period.upperBound), "saved_since": Self.time(since),
+        // By the hour for a few days at most, or the answer would be mostly numbers.
+        let log = try reader.useLog(from: period.lowerBound, to: period.upperBound), first = Int(max(period.lowerBound, since) / 3600), last = Int(period.upperBound / 3600)
+        let hours = last < first ? [] : (first...last).map { $0..<$0 + 1 }, picture = log.picture(hours)
+        func shares(_ part: UseLog.Part) -> [Object] {
+            picture.shares[part.rawValue].prefix(20).map { ["name": $0.name, "connections": $0.opened, "down": Self.size($0.used.down), "up": Self.size($0.used.up)] }
+        }
+        return ["hours": hours.count > 72 ? [] : zip(hours, picture.bars).filter { $0.1.used.sum > 0 }.map { ["from": Self.time(Double($0.0.lowerBound) * 3600), "down": Self.size($0.1.used.down), "up": Self.size($0.1.used.up)] as Object },
+                "hours_note": "Whole hours, and only for periods of up to three days. Hours without traffic are left out. Nothing is seen while Mother is closed",
+                "kinds": shares(.kind), "destinations": shares(.place),
+                "from": Self.time(period.lowerBound), "to": Self.time(period.upperBound), "saved_since": Self.time(since),
                 "days": try reader.days(from: period.lowerBound, to: period.upperBound).map { ["day": $0.name, "connections": $0.connections, "down": Self.size($0.down), "up": Self.size($0.up)] as Object },
                 "first_seen_in_period": new.prefix(60).map(describe), "first_seen_in_period_count": new.count,
                 "first_seen_note": "Every program was new to Mother on the first day it saved anything. An app that has been updated or moved can also show up as new",

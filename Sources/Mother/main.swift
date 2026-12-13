@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var updater: Updater?
     private var notifier: Notifier?
     private var lists: ListKeeper?
+    private var presence: Presence?
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
@@ -97,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let lists = ListKeeper(archive) { [weak model] in model?.listsChanged() }
             lists.start()
             self.lists = lists
+            presence = Presence { [weak model] isAway in if isAway { if model?.isSimulated == false { model?.leave() } } else { model?.comeBack(tells: Preferences.tellsOfAbsence) } }
         }
     }
 
@@ -208,8 +210,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(lookForUpdates):
             item.title = updater?.waiting.map { "Update to Mother \($0)…" } ?? "Check for Updates…"
             switch updater?.state { case nil, .looking, .installing: return false; default: return Updater.canLook && isFree }
+        case #selector(showAbsence): return model?.awayReport != nil
         default: return true
         }
+    }
+
+    @objc func showAbsence(_ sender: Any?) {
+        showMother(nil)
+        model?.showAbsence()
     }
 
     @objc func lookForUpdates(_ sender: Any?) { updater?.lookByHand() }
@@ -325,6 +333,7 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "Minimise", action: #selector(NSWindow.performMiniaturize), keyEquivalent: "m"),
         fullScreen,
         .separator(),
+        NSMenuItem(title: "While You Were Away", action: #selector(AppDelegate.showAbsence), keyEquivalent: ""),
         NSMenuItem(title: "Show Mother", action: #selector(AppDelegate.showMother), keyEquivalent: "0"),
     ]))
     return main

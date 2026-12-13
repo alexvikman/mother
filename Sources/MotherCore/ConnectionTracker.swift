@@ -4,7 +4,13 @@ public struct Connection: Sendable, Identifiable {
 
     public internal(set) var flow: Flow
     /// Bytes since Mother started, unlike `stats`, which counts from when the connection was opened.
-    var counted = Usage()
+    public internal(set) var counted = Usage()
+    /// Bytes sent again since Mother started.
+    public internal(set) var resent = 0.0
+    /// Whether Mother saw it being opened.
+    public internal(set) var isNew = false
+    /// How much of it has been taken up in what happened recently.
+    var noted = Measure()
     public internal(set) var stats = FlowStats()
     public internal(set) var status: Status
     public let openedAt: Double
@@ -184,8 +190,8 @@ public struct ConnectionTracker: Sendable {
     public private(set) var processes: [String: ProcessSummary] = [:]
     /// The last minute, one sample per step.
     public private(set) var rateIn, rateOut: Trend
-    /// A minute, ten minutes and an hour.
-    public private(set) var timelines = [Timeline(length: 60, bucket: 1), Timeline(length: 600, bucket: 5), Timeline(length: 3600, bucket: 30)]
+    /// What has happened during the last hour, for Graphs.
+    public private(set) var recent = Recent()
     public private(set) var resolvers: [String: ResolverSummary] = [:]
     /// The latest answers, oldest first.
     public private(set) var answers: [DNSAnswer] = []
@@ -203,7 +209,6 @@ public struct ConnectionTracker: Sendable {
     /// Lookups during the last hour that seem to carry data. Takes some work, so it is only done now and then.
     public private(set) var tunnels: [DNSTunnel] = []
     private var sinceTunnels = 0.0, hasNewLookups = false
-    private var openedNow = 0.0, closedNow = 0.0, resentNow = 0.0
     private var sinceSecond = 0.0, sinceHalf = 0.0
     private var used = Usage()
     /// Whether the source reads packets, and so knows about DNS and why connections end.
@@ -279,7 +284,7 @@ public struct ConnectionTracker: Sendable {
             } else {
                 connections[flow.id]?.status = .live   // Was on hold and has been let in
             }
-            openedNow += 1
+            connections[flow.id]?.isNew = true
 
         case .existing(let flow, let stats, let age):
             add(flow, .live, age: age)
@@ -294,7 +299,7 @@ public struct ConnectionTracker: Sendable {
             let used = Usage(down: stats.bytesIn - item.stats.bytesIn, up: stats.bytesOut - item.stats.bytesOut)
             self.used += used
             item.counted += used
-            resentNow += max(stats.resentBytes - item.stats.resentBytes, 0)
+            item.resent += max(stats.resentBytes - item.stats.resentBytes, 0)
             processes[item.flow.app]?.total += used
             processes[item.flow.app]?.destinations[item.flow.destination]?.usage += used
             processes[item.flow.app]?.pids[item.flow.pid]? += used
@@ -314,7 +319,6 @@ public struct ConnectionTracker: Sendable {
                 resets.append((clock, item.flow))
             }
             end(id, .closed(reason))
-            closedNow += 1
 
         case .blocked(let flow):
             if connections[flow.id] == nil { add(flow, .blocked) }
@@ -377,12 +381,8 @@ public struct ConnectionTracker: Sendable {
             rateIn.append(Float(used.down / dt))
             rateOut.append(Float(used.up / dt))
         }
-        let latency = meanRoundTrip
-        for i in timelines.indices {
-            timelines[i].add(dt, used, opened: openedNow, closed: closedNow, resent: resentNow, latency: latency)
-        }
         used = Usage()
-        (openedNow, closedNow, resentNow) = (0, 0, 0)
+        note()
 
         sinceHalf += dt
         if sinceHalf >= 0.45 {   // Steps are never exactly as long as asked for
@@ -422,6 +422,25 @@ public struct ConnectionTracker: Sendable {
         }
     }
     private var packetsAtSecond = 0.0
+
+    /// Takes up what each connection has done since last time, once for every second by the calendar.
+    private mutating func note() {
+        let second = Int(date) - 1
+        guard second != recent.second else { return }
+        var items: [(Flow, Measure)] = []
+        for (id, c) in connections {
+            let isClosed = if case .closed = c.status { true } else { false }
+            var now = Measure(c.counted, opened: c.isNew ? 1 : 0, closed: isClosed ? 1 : 0, resent: c.resent)
+            guard now != c.noted else { continue }
+            connections[id]!.noted = now
+            now.used = Usage(down: now.used.down - c.noted.used.down, up: now.used.up - c.noted.used.up)
+            now.opened -= c.noted.opened; now.closed -= c.noted.closed; now.resent -= c.noted.resent
+            // Only of those that are in use, as it is not measured anew for the others.
+            if now.used.sum > 0, let latency = c.stats.roundTrip { now.latency = latency; now.measured = 1 }
+            items.append((c.flow, now))
+        }
+        recent.add(items, at: second)
+    }
 
     private mutating func add(_ flow: Flow, _ status: Connection.Status, age: Double = 0) {
         var flow = flow
@@ -511,12 +530,6 @@ public struct ConnectionTracker: Sendable {
     public func share(of proto: AppProtocol) -> Double {
         let total = openConnections.reduce(0) { n, _ in n + 1 }
         return total == 0 ? 0 : Double(openConnections.reduce(0) { $0 + ($1.flow.proto == proto ? 1 : 0) }) / Double(total)
-    }
-
-    /// Mean over open connections that have been measured.
-    public var meanRoundTrip: Double? {
-        let values = openConnections.compactMap(\.stats.roundTrip)
-        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
     }
 }
 

@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that the user may want to know at once.
 public struct Alert: Sendable, Equatable {
-    public enum Kind: String, Sendable, CaseIterable { case app, port, device, settings, harmful, limit }
+    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted }
     public let kind: Kind
     public let title: String, text: String
     /// For one line in a list: which app, if any, and what it is about.
@@ -25,7 +25,7 @@ public struct Alert: Sendable, Equatable {
     }
 
     /// For a filter, which looks for a part of the name. A quote would end it early, and a backslash cannot be written at the end.
-    static func quoted(_ text: String) -> String { "\"" + text.prefix { $0 != "\\" }.replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+    public static func quoted(_ text: String) -> String { "\"" + text.prefix { $0 != "\\" }.replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
 }
 
 /// Something that is the same from one time to the next, so that a new one stands out.
@@ -107,6 +107,13 @@ extension Alert {
               app: app, subject: destination, filter: "process:\(quoted(app.lowercased()))", date: date)
     }
 
+    /// `before` is who signed it the last time.
+    public static func changedApp(_ app: String, path: String, before: Signature, signature: Signature, date: Double) -> Alert {
+        Alert(.changed, title: "\(app) is not signed by the same maker as before",
+              text: "It was signed by: \(before). Now: \(signature). That happens when an app changes hands, or when you have built or patched it yourself. If you know of nothing like that, someone may have replaced it. It is at \(path).",
+              app: app, subject: "Now signed by: \(signature)", filter: "process:\(quoted(app.lowercased()))", date: date)
+    }
+
     public static func newPort(_ l: Listener, signature: Signature, date: Double) -> Alert {
         let what = SecurityCheck.remoteAccess[l.port].map { "This is \($0). " } ?? ""
         return Alert(.port, title: "\(l.app) has opened port \(l.port)", text: "\(what)Others on the network can connect to it, unless a firewall stops them. Signed by: \(signature).",
@@ -123,11 +130,11 @@ extension Alert {
     /// For Health. Nil when nothing has happened.
     public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
         guard !alerts.isEmpty else { return nil }
-        let isSerious = alerts.contains { [.settings, .harmful, .limit].contains($0.kind) }
-        let names: [(Kind, String)] = [(.app, "app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit")]
+        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for")]
         let parts = names.compactMap { kind, name in
             let n = alerts.count { $0.kind == kind }
-            return n == 0 ? nil : "\(n) \(name)\(n == 1 ? "" : "s")"
+            return n == 0 ? nil : "\(n) \(name)\(n == 1 || kind == .wanted ? "" : "s")"
         }
         return Finding(title: "What is new", severity: isSerious ? .warning : .good, verdict: "\(alerts.count) new", summary: parts.joined(separator: ", "), window: "since start",
                        evidence: alerts.reversed().map { .init(app: $0.app, subject: $0.subject, detail: "\($0.headline), \(time($0.date))", filter: $0.filter) }, isOccasional: true)
@@ -136,11 +143,13 @@ extension Alert {
     private var headline: String {
         switch kind {
         case .app: "First time"
+        case .changed: "Other signature"
         case .port: "New port"
         case .device: "New device"
         case .settings: "Changed"
         case .harmful: "Known as harmful"
         case .limit: "Used up"
+        case .wanted: "Asked for"
         }
     }
 }
@@ -148,20 +157,22 @@ extension Alert {
 /// Tells programs that have not used the network before from those that have.
 public struct KnownPrograms: Sendable {
     public struct Past: Sendable {
-        public let path: String, app: String, signature: Signature, first: Double
-        public init(path: String, app: String, signature: Signature, first: Double) { self.path = path; self.app = app; self.signature = signature; self.first = first }
+        public let path: String, app: String, signature: Signature, first: Double, last: Double
+        public init(path: String, app: String, signature: Signature, first: Double, last: Double? = nil) { self.path = path; self.app = app; self.signature = signature; self.first = first; self.last = last ?? first }
     }
-    private var places: Set<String> = [], makers: Set<String> = []
+    /// Who signed what is in each place, the last time it could be told.
+    private var places: [String: Signature] = [:], makers: Set<String> = []
     /// When the oldest that is known was first seen. Every program is new on the first day.
     private let since: Double
 
     public init(_ past: [Past], now: Double) {
         since = past.map(\.first).min() ?? now
-        for item in past { remember(item.path, item.app, item.signature) }
+        for item in past.sorted(by: { $0.last < $1.last }) { remember(item.path, item.app, item.signature) }
     }
 
     private mutating func remember(_ path: String, _ app: String, _ signature: Signature) {
-        places.insert(Self.place(path))
+        let place = Self.place(path)
+        if signature != .unknown || places[place] == nil { places[place] = signature }
         if signature.isTrusted { makers.insert(Self.maker(app, signature)) }
     }
 
@@ -187,7 +198,27 @@ public struct KnownPrograms: Sendable {
     }
 
     /// Whether nothing more has to be found out about it.
-    public func isKnown(_ path: String) -> Bool { places.contains(Self.place(path)) }
+    public func isKnown(_ path: String) -> Bool { places[Self.place(path)] != nil }
+
+    /// Who signed it before, if that was someone else. An update from the same maker is nothing to tell about, and neither is something that
+    /// was never signed by anyone.
+    public func otherMaker(_ path: String, _ signature: Signature) -> Signature? {
+        guard let before = places[Self.place(path)], before.isTrusted, signature != .unknown, signature != .apple, Self.team(before) != Self.team(signature) else { return nil }
+        return before
+    }
+
+    /// Remembers who signs it now.
+    public mutating func accept(_ path: String, _ app: String, _ signature: Signature) { remember(path, app, signature) }
+
+    /// Apple's number for the maker, which stays when a company changes its name or starts to sell in the App Store.
+    private static func team(_ signature: Signature) -> String {
+        switch signature {
+        case .developer(let name, _), .appStore(let name):
+            guard name.hasSuffix(")"), let start = name.lastIndex(of: "(") else { return name }
+            return String(name[name.index(after: start)...].dropLast())
+        default: return signature.code
+        }
+    }
 
     /// Remembers it. True if it is new and worth telling about. Parts of macOS come and go by themselves, so only those that can be used for anything are.
     public mutating func isNew(_ path: String, _ app: String, _ signature: Signature, at date: Double) -> Bool {

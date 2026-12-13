@@ -128,14 +128,6 @@ import Testing
         #expect(failures(300) == 1)
     }
 
-    @Test func timelinesCoverTheirLength() {
-        var t = ConnectionTracker(step: 0.5, seesPackets: true)
-        for _ in 0..<(2 * 600) { t.advance(0.5) }
-        #expect(t.timelines[0].down.count == 60)
-        #expect(t.timelines[1].down.count == 120)
-        #expect(t.timelines[2].down.count == 20)
-    }
-
     @Test func interfaceCounters() {
         #expect(InterfaceTracker.change(100, 150) == 50)
         #expect(InterfaceTracker.change(4_294_967_290, 10) == 16)   // Wrapped
