@@ -90,6 +90,7 @@ public final class InquiryDesk: @unchecked Sendable {
         self.suggests = suggests
         self.key = key
         self.wantsIn = wantsIn
+        let worker = Worker()
         let thread = Thread { [weak self] in
             while true {
                 guard let client = LocalSocket.accept(listener) else {
@@ -100,7 +101,7 @@ public final class InquiryDesk: @unchecked Sendable {
                 guard let self else { return }
                 // One at a time, as each is over in a moment.
                 let box = Box(), done = DispatchSemaphore(value: 0)
-                Task { box.watch = await watch(); done.signal() }
+                Task(executorPreference: worker) { box.watch = await watch(); done.signal() }
                 done.wait()
                 self.serve(client, box.watch!)
             }
@@ -109,6 +110,14 @@ public final class InquiryDesk: @unchecked Sendable {
         thread.start()
     }
     private final class Box: @unchecked Sendable { var watch: Watch? }
+    /// A thread of its own. The shared ones are few, and can all be taken by something that waits for an answer from here.
+    private final class Worker: TaskExecutor {
+        private let queue = DispatchQueue(label: "mother.inquiry.watch")
+        func enqueue(_ job: consuming ExecutorJob) {
+            let job = UnownedJob(job)
+            queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+        }
+    }
 
     private func serve(_ client: FileHandle, _ watch: Watch) {
         // For all of it, as someone who sends a letter now and then would otherwise keep everyone else waiting.

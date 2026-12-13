@@ -289,6 +289,8 @@ public struct ConnectionFilter: Sendable, Equatable {
         let parts = sign.isEmpty ? rest.split(separator: "-", omittingEmptySubsequences: false) : [rest]
         let numbers = parts.compactMap(number)
         guard numbers.count == parts.count, let first = numbers.first, first.isFinite, first >= 0 else { return nil }
+        // Half a port is none, and less than half of one would be a range that ends before it begins, which Swift stops at.
+        guard !isWhole || numbers.allSatisfy({ $0 == $0.rounded() }) else { return nil }
         switch sign {
         case ">": return .numbers((isWhole ? first + 1 : first.nextUp)...Double.infinity)
         case ">=": return .numbers(first...Double.infinity)

@@ -57,7 +57,7 @@ import Testing
         for text in ["port:8080", "port:50000", "port:>1024", "port:8000-9000", "port:80,8080", "port:>=8080", "!port:<8080", "sent:>4mb", "sent:1MB-10MB", "used:>1k", "lasted:<1m", "pid:70", "ip:9.9.0.0/16", "ip:8.0.0.0/7"] { #expect(fits(text, c), "\(text)") }
         for text in ["port:>8080", "port:<8080", "port:808", "sent:>5mb", "received:>1", "lasted:>1m", "ip:9.8.0.0/16", "ip:2606:4700::/32", "encrypted:no", "to:local"] { #expect(!fits(text, c), "\(text)") }
         #expect(fits("ip:2606:4700::/32", connection(ip: "2606:4700:1::9")) && fits("encrypted:no", connection(proto: .http)) && fits("encrypted:yes to:internet", c) && fits("to:local", connection(ip: "10.1.2.3")))
-        for text in ["port:x", "port:>", "port:9-1", "sent:5", "sent:>5zb", "sent:>nan", "lasted:>x", "day:x", "hour:25", "hour:1-2-3", "to:mars", "encrypted:maybe", "direction:up", "kind:zzz", "port:-", "day:-", "hour:"] where text != "hour:" {
+        for text in ["port:x", "port:<0.5", "port:<0", "pid:<=0.1", "port:1-1.5", "sent:<0", "port:>", "port:9-1", "sent:5", "sent:>5zb", "sent:>nan", "lasted:>x", "day:x", "hour:25", "hour:1-2-3", "to:mars", "encrypted:maybe", "direction:up", "kind:zzz", "port:-", "day:-", "hour:"] where text != "hour:" {
             #expect(ConnectionFilter(text).issue != nil, "\(text)")
         }
         var calendar = Calendar(identifier: .gregorian)
