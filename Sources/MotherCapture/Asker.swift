@@ -72,11 +72,10 @@ public struct Asker: Sendable, Hashable {
         return isLedAstray(by: bytes.prefix(size))
     }
 
-    /// The count of arguments, the program, zeroes, the arguments and then the settings, with a zero after each.
+    /// The count of arguments, the program, zeroes, the arguments and then the settings, with a zero after each. An empty argument looks the same
+    /// as the zeroes before it, so where the settings start cannot be told for sure. So an argument that looks like one of them is refused too.
     static func isLedAstray(by bytes: ArraySlice<UInt8>) -> Bool {
-        let count = bytes.prefix(4).reversed().reduce(0) { $0 << 8 | Int($1) }
-        let rest = bytes.dropFirst(4).drop { $0 != 0 }.drop { $0 == 0 }
-        return rest.split(separator: 0, omittingEmptySubsequences: false).dropFirst(max(count, 0)).contains { setting in
+        bytes.dropFirst(4).split(separator: 0).contains { setting in
             let name = String(decoding: setting.prefix { $0 != UInt8(ascii: "=") }, as: UTF8.self)
             return name.hasPrefix("DYLD_") || leads.contains(name)
         }

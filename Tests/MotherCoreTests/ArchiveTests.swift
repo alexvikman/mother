@@ -452,9 +452,11 @@ import Testing
         func bytes(_ arguments: [String], _ settings: [String]) -> ArraySlice<UInt8> {
             ([UInt8(arguments.count), 0, 0, 0] + Array("/bin/claude".utf8) + [0, 0, 0] + (arguments + settings).flatMap { Array($0.utf8) + [0] })[...]
         }
-        #expect(!Asker.isLedAstray(by: bytes(["claude", "BUN_OPTIONS=x"], ["HOME=/Users/x", "PATH=/bin", "NODE_ENV=production"])))
+        #expect(!Asker.isLedAstray(by: bytes(["claude", "--print", "What is BUN_OPTIONS=x?"], ["HOME=/Users/x", "PATH=/bin", "NODE_ENV=production"])))
         for bad in ["BUN_OPTIONS=--preload=x.js", "BUN_BE_BUN=1", "NODE_OPTIONS=-r x", "ELECTRON_RUN_AS_NODE=1", "DYLD_INSERT_LIBRARIES=x"] {
-            #expect(Asker.isLedAstray(by: bytes(["claude", ""], ["HOME=/Users/x", bad])))
+            for arguments in [["claude", ""], [""], ["", "", "x"], []] {
+                #expect(Asker.isLedAstray(by: bytes(arguments, ["HOME=/Users/x", bad])) && Asker.isLedAstray(by: bytes(arguments, [bad, "HOME=/Users/x"])), "\(arguments)")
+            }
         }
         #expect(!Asker.isLedAstray(getpid()) || ProcessInfo.processInfo.environment.keys.contains { $0.hasPrefix("DYLD_") || $0.hasPrefix("NODE_") || $0.hasPrefix("BUN_") })
     }
