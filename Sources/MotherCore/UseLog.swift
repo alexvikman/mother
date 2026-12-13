@@ -149,6 +149,19 @@ public struct UseLog: Sendable {
         }
     }
 
+    /// The same with made-up names.
+    public func covered(by veil: inout Veil) -> UseLog {
+        var new = UseLog()
+        // Two can have got the same name.
+        let numbers = [names[0].map { new.number(.app, veil.app($0)) }, names[1].map { new.number(.kind, $0) }, names[2].map { new.number(.place, veil.place($0)) }]
+        new.lines = lines
+        for i in new.lines.indices {
+            let n = new.lines[i].names
+            new.lines[i].names = Names(app: numbers[0][Int(n.app)], kind: numbers[1][Int(n.kind)], place: numbers[2][Int(n.place)])
+        }
+        return new
+    }
+
     /// The first step there is something about.
     public var first: Int? { lines.map { Int($0.step) }.min() }
 
@@ -172,6 +185,12 @@ public struct Recent: Sendable {
     public private(set) var logs = [UseLog](repeating: UseLog(), count: steps.count)
     /// The last second that is whole.
     public private(set) var second = 0
+
+    func covered(by veil: inout Veil) -> Recent {
+        var new = self
+        new.logs = logs.map { $0.covered(by: &veil) }
+        return new
+    }
 
     /// Everything that happened in one second.
     mutating func add(_ items: [(flow: Flow, measure: Measure)], at second: Int) {

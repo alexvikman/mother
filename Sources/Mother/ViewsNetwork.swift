@@ -142,13 +142,13 @@ extension Monitor {
     /// What each network has been used for this month, and who else is on it.
     private func drawNetworks(_ area: Rect) {
         guard area.h > 70 else { return }
-        let half = ((area.w - 40) / 2).rounded(), month = month, networks = networks, devices = surroundings.devices
+        let half = ((area.w - 40) / 2).rounded(), month = month, networks = networks, devices = devices, current = currentNetworks
         heading("Networks", area.x, area.y, note: "this month, while Mother was open")
         let left = Rect(x: area.x, y: area.y + 26, w: half, h: area.h - 26)
         drawList(left, [Column(title: "Network"), Column(title: "Received", width: 72, right: true), Column(title: "Sent", width: 72, right: true), Column(title: "Limit", width: 110, right: true)],
                  count: networks.count, isMain: false, hit: { .copy(networks[$0].label) }) { i in
             let n = networks[i], used = n.used(in: month), share = n.limit > 0 ? used.sum / n.limit : 0
-            return [(n.label, usage.current.contains(n.id) ? Palette.primary : Palette.secondary), (Format.bytes(used.down), Palette.primary), (Format.bytes(used.up), Palette.primary),
+            return [(n.label, current.contains(n.id) ? Palette.primary : Palette.secondary), (Format.bytes(used.down), Palette.primary), (Format.bytes(used.up), Palette.primary),
                     n.limit > 0 ? ("\(Int(share * 100))% of \(Int(n.limit / 1_000_000_000)) GB", share >= 0.8 ? Palette.amber : Palette.secondary) : ("–", Palette.tertiary)]
         }
         if networks.isEmpty { canvas.text("Nothing yet", left.x + 8, left.y + 30, Palette.tertiary) }

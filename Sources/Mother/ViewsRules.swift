@@ -19,6 +19,11 @@ extension Monitor {
     }
 
     func drawRules(_ area: Rect) {
+        guard !hidesNames else {
+            heading("Rules", area.x, area.y)
+            canvas.text("Not shown in privacy mode. They work as usual.", area.x, area.y + 34, Palette.secondary)
+            return
+        }
         let mine = watchlist.all, simulated = rules.all
         rows = ruleRows
         if selectedRow == nil { own = mine.first?.id; rule = own == nil ? simulated.first?.target : nil }

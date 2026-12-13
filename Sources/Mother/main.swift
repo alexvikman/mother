@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = [], suggested: Set<Proposal> = []
+    /// Suggested in privacy mode, which the question would have broken.
+    private var postponed: [Proposal] = []
     private let proposals = Proposals()
     private var rule: RuleSheet?
     private let permits = Permits()
@@ -81,6 +83,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             sheet.show(over: window)
         }
         if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
+            model.hideNames(Preferences.hidesNames)
+            model.onHidesNames = { [weak self] hides in
+                Preferences.hidesNames = hides
+                guard !hides, let self else { return }
+                let waiting = postponed
+                postponed = []
+                waiting.forEach { self.ask(about: $0) }
+            }
             model.offerHelper()
             let archive = Archive(days: Preferences.days)
             self.archive = archive
@@ -132,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.showsContentTypes = true
         panel.nameFieldStringValue = "Connections \(Self.stamp())"
         panel.message = list.count == 1 ? "Saves the connection shown in Overview." : "Saves the \(list.count) connections shown in Overview."
+        if console.hidesNames { panel.message += " Privacy mode is on, so the names are made up." }
         panel.beginSheetModal(for: window) { [weak self] answer in
             guard answer == .OK, let url = panel.url else { return }
             do {
@@ -222,8 +233,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             item.title = updater?.waiting.map { "Update to Mother \($0)…" } ?? "Check for Updates…"
             switch updater?.state { case nil, .looking, .installing: return false; default: return Updater.canLook && isFree }
         case #selector(showAbsence): return model?.awayReport != nil
+        case #selector(toggleNames):
+            item.state = console?.hidesNames == true ? .on : .off
+            // What is open on top of the window would go on showing names.
+            return console != nil && window?.attachedSheet == nil
         default: return true
         }
+    }
+
+    @objc func toggleNames(_ sender: Any?) {
+        guard let console else { return }
+        console.hideNames(!console.hidesNames)
     }
 
     @objc func showAbsence(_ sender: Any?) {
@@ -256,7 +276,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// Whether to add a rule that an assistant has suggested.
     private func ask(about proposal: Proposal) {
-        guard model != nil, proposals.isWaiting(proposal), suggested.insert(proposal).inserted else { return }
+        guard let model, proposals.isWaiting(proposal) else { return }
+        guard !model.hidesNames else {
+            if !postponed.contains(proposal) { postponed.append(proposal) }
+            return model.say("A rule has been suggested. Mother asks when privacy mode is off.", Palette.amber)
+        }
+        guard suggested.insert(proposal).inserted else { return }
         Task { [weak self] in
             // So that the user can see what they say yes to.
             let trial = await self?.model?.trial(of: proposal.item)
@@ -266,6 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func ask(about proposal: Proposal, _ trial: RuleTrial?) {
         guard let window, let model, proposals.isWaiting(proposal) else { return _ = suggested.remove(proposal) }
+        // It can have been turned on while what is saved was gone through.
+        guard !model.hidesNames else { suggested.remove(proposal); return ask(about: proposal) }
         let alert = NSAlert(), item = proposal.item, blocks = item.action == .block
         alert.messageText = "Add a rule that “\(proposal.asker.name)” suggests?"
         alert.informativeText = (blocks ? "Block when " : "Tell me when ") + item.condition + ".\n\n"
@@ -343,6 +370,8 @@ func makeMenu() -> NSMenu {
     }
     let fullScreen = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen), keyEquivalent: "f")
     fullScreen.keyEquivalentModifierMask = [.command, .control]
+    let hideNames = NSMenuItem(title: "Privacy Mode", action: #selector(AppDelegate.toggleNames), keyEquivalent: "h")
+    hideNames.keyEquivalentModifierMask = [.command, .shift]
     let main = NSMenu()
     let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications), keyEquivalent: "h")
     hideOthers.keyEquivalentModifierMask = [.command, .option]
@@ -372,6 +401,7 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "Minimise", action: #selector(NSWindow.performMiniaturize), keyEquivalent: "m"),
         fullScreen,
         .separator(),
+        hideNames,
         NSMenuItem(title: "While You Were Away", action: #selector(AppDelegate.showAbsence), keyEquivalent: ""),
         NSMenuItem(title: "Show Mother", action: #selector(AppDelegate.showMother), keyEquivalent: "0"),
     ]))

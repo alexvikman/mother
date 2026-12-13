@@ -67,7 +67,7 @@ public struct ConnectionFilter: Sendable, Equatable {
         }
     }
 
-    private static let fields: [String: Field] = Dictionary(uniqueKeysWithValues: Field.allCases.filter { $0 != .any }.map { ($0.rawValue, $0) } + [
+    static let fields: [String: Field] = Dictionary(uniqueKeysWithValues: Field.allCases.filter { $0 != .any }.map { ($0.rawValue, $0) } + [
         ("proc", .process), ("app", .process), ("sni", .host), ("ip", .host), ("dst", .host), ("site", .host), ("dir", .opener), ("category", .kind),
     ])
 
@@ -333,7 +333,7 @@ public struct ConnectionFilter: Sendable, Equatable {
     }
 
     /// Reads up to an ending that is not escaped. Returns nil, and empties the rest, if there is none.
-    private static func take(until end: Character, from rest: inout Substring) -> String? {
+    static func take(until end: Character, from rest: inout Substring) -> String? {
         var result = "", escaped = false
         while let c = rest.popFirst() {
             if escaped {
@@ -447,6 +447,9 @@ enum Countries {
     }()
     /// The members of the European Union.
     static let union: Set<String> = ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"]
+
+    /// Codes in lower case, and what macOS calls them in English.
+    static let all: [(value: String, detail: String)] = Set(names.map(\.code)).sorted().map { ($0.lowercased(), name($0)) }.sorted { $0.1 < $1.1 }
 
     /// `text` is in lower case. Empty when there is none.
     static func find(_ text: String) -> Set<String> {

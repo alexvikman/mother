@@ -159,7 +159,7 @@ The text is put together from what Mother knows, and no AI is involved, so it sa
 
 Under **Rules** you decide what Mother should look for. A rule says which connections it is about, such as those to certain countries, and what happens then: Mother tells you at once, or when there has been more than a certain amount or number of connections in a day or within an hour. **New Rule…**, or `n`, opens a form with some to start from, such as traffic to countries you do not expect, large uploads and traffic without encryption.
 
-Conditions can be put together with *and* and *or*, turned around with *is not*, and given lists with *is in* and *is not in*. What the form cannot show can be written as text, with the same words as in the [filter](#filter). These tell you about:
+Conditions can be put together with *and* and *or*, turned around with *is not*, and given lists with *is in* and *is not in*. What the form cannot show can be written as text, with the same words as in the [filter](#filter). Both suggest apps, sites and countries while you write. These tell you about:
 
 | Rule | |
 |---|---|
@@ -210,9 +210,17 @@ When the screen has been locked or off for ten minutes or more, Mother shows wha
 - **What is new**: what Mother has told you about since it started.
 - **Local network**: two devices that take the same address from each other within a minute. It can be a wrong setting, or someone who pretends to be the router to listen in. Only for IPv4.
 
+## Privacy mode
+
+`z`, or **Privacy Mode** in the Window menu, is for when others can see your screen. Apps, sites, addresses, companies, networks and devices get made-up names, such as App 3 and site-7.example. Each keeps its name until Mother quits, so everything can still be followed, sorted and filtered. The menu bar and notifications do the same. It stays on if Mother is started again.
+
+What is left can still say something: kinds of traffic, countries, ports, process numbers, times and amounts. Rules are not shown, and what needs the real names, such as explanations and the route to a server, waits until it is off.
+
+Only what is shown changes. The history is saved with the real names, and assistants that you have let in still get them, as does a recording of packets.
+
 ## Export
 
-**File, Export Connections…** saves what the list shows, with the filter and the history as they are, as CSV or JSON.
+**File, Export Connections…** saves what the list shows, with the filter and the history as they are, as CSV or JSON. In privacy mode it saves the made-up names.
 
 **File, Record Packets for Wireshark…** records everything the Mac sends and receives, with the system's own `tcpdump`. The helper never hands out what is in packets, so this takes an administrator's password every time. Recording ends when you stop it, after ten minutes, at 2 GB or when Mother quits, and a recording that has not been saved by then is deleted. The file holds whole packets, also what is sent without encryption, so be careful with whom you share it.
 
@@ -350,7 +358,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
 | `y` / `Y` | Allow a waiting connection once / always |
 | `n` / `N` | Block a waiting connection once / always |
-| `/` | Filter, for example `process:safari port:443 !country:us` |
+| `/` | Filter, for example `process:safari port:443 !country:us`. `tab` takes the first suggestion, `↑` `↓` choose another |
 | `s` / `r` | Next sort column / reverse |
 | `d` | In Activity: switch between down and up |
 | `n` | In Rules and Privacy: make a rule |
@@ -361,6 +369,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `space`, `enter` | In Health: show all of a finding, show its connections |
 | `x` | Clear the statistics. What is saved stays |
 | `p` | Pause the display |
+| `z`, `⇧⌘H` | [Privacy mode](#privacy-mode) on or off |
 | `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
 | `?` | Help |
 | `⌘E` | Save the list to a file |
@@ -370,6 +379,8 @@ Colour is only used where it means something: green for download, blue for uploa
 When several rules match, the narrowest one wins.
 
 ## Filter
+
+Mother suggests fields, and values from what it has seen, while you write. `tab` takes the first one, so `pro` becomes `process:`.
 
 Words are searched for everywhere. These fields narrow it down, and everything that stands beside each other has to match:
 

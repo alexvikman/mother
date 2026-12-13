@@ -15,6 +15,11 @@ enum Preferences {
         get { UserDefaults.standard.object(forKey: "ShowsInMenuBar") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "ShowsInMenuBar") }
     }
+    /// Remembered, so that the names do not come back when Mother starts again in the middle of a meeting.
+    static var hidesNames: Bool {
+        get { UserDefaults.standard.bool(forKey: "HidesNames") }
+        set { UserDefaults.standard.set(newValue, forKey: "HidesNames") }
+    }
     /// How long history is kept. 0 saves nothing.
     static var days: Int {
         get { (UserDefaults.standard.object(forKey: "HistoryDays") as? Int).map { min(max($0, 0), Archive.mostDays) } ?? Archive.mostDays }
@@ -167,7 +172,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
             let month = monitor.month
             set(\.networks, monitor.networks.prefix(12).map { n in
                 let used = "\(Format.bytes(n.used(in: month).sum)) this month"
-                return Network(id: n.id, title: n.title, name: n.name, limit: n.limit, details: monitor.usage.current.contains(n.id) ? "In use. \(used)" : used)
+                return Network(id: n.id, title: n.title, name: n.name, limit: n.limit, details: monitor.currentNetworks.contains(n.id) ? "In use. \(used)" : used)
             })
         }
         if let archive {
@@ -220,7 +225,12 @@ m.keyStatus = "For URLhaus and ThreatFox."
     }
     func removeKey() { _ = keeper?.use(key: nil); keyProblem = nil; refresh() }
     func getKey() { NSWorkspace.shared.open(URL(string: "https://auth.abuse.ch/")!) }
-    func name(_ network: Network, _ name: String) { monitor?.choose(network.id, name: name); refresh() }
+    func name(_ network: Network, _ name: String) {
+        // The field is empty in privacy mode, and what is in it must not take the place of the real name.
+        guard monitor?.hidesNames != true else { return }
+        monitor?.choose(network.id, name: name)
+        refresh()
+    }
     func limit(_ network: Network, _ limit: Double) { monitor?.choose(network.id, limit: limit); refresh() }
     func look() { updater?.look { [weak self] in self?.refresh() }; refresh() }
     func update() { updater?.offer() }

@@ -135,6 +135,13 @@ public struct ProcessSummary: Sendable, Identifiable {
 }
 
 extension ProcessSummary {
+    func renamed(_ name: String) -> ProcessSummary {
+        var new = ProcessSummary(name: name)
+        new.open = open; new.rate = rate; new.peak = peak; new.total = total; new.connections = connections; new.blocked = blocked
+        new.destinations = destinations; new.hasMoreDestinations = hasMoreDestinations; new.pids = pids; new.trendIn = trendIn; new.trendOut = trendOut; new.totalAtHalf = totalAtHalf
+        return new
+    }
+
     mutating func move(_ used: Usage, from old: Flow, to new: Flow, blocked wasBlocked: Bool) {
         if var left = destinations[old.destination] {
             left.usage = Usage(down: max(left.usage.down - used.down, 0), up: max(left.usage.up - used.up, 0))
@@ -530,6 +537,37 @@ public struct ConnectionTracker: Sendable {
     public func share(of proto: AppProtocol) -> Double {
         let total = openConnections.reduce(0) { n, _ in n + 1 }
         return total == 0 ? 0 : Double(openConnections.reduce(0) { $0 + ($1.flow.proto == proto ? 1 : 0) }) / Double(total)
+    }
+}
+
+extension ConnectionTracker {
+    /// A copy to show, with made-up names. `VeilTests` finds what has been forgotten here.
+    public func covered(by veil: inout Veil) -> ConnectionTracker {
+        var new = self
+        func cover(_ c: Connection) -> Connection { var c = c; c.flow = veil.cover(c.flow); return c }
+        // In the order they came, so that the numbers do not depend on chance.
+        for id in connections.keys.sorted() { new.connections[id] = cover(connections[id]!) }
+        new.history = history.map(cover)
+        new.processes = [:]
+        for name in processes.keys.sorted() { let p = veil.cover(processes[name]!); new.processes[p.name] = p }
+        new.recent = recent.covered(by: &veil)
+        new.resolvers = [:]
+        for (server, r) in resolvers {
+            var other = ResolverSummary(server: veil.place(server))
+            other.count = r.count; other.failed = r.failed; other.missing = r.missing; other.timedOut = r.timedOut; other.latencies = r.latencies
+            new.resolvers[other.server] = other
+        }
+        new.answers = answers.map { veil.cover($0) }
+        new.handshakes = handshakes.map { Handshake(time: $0.time, flow: veil.cover($0.flow), outcome: $0.outcome) }
+        new.lookups = lookups.map { Lookup(time: $0.time, answer: veil.cover($0.answer)) }
+        new.resets = resets.map { ($0.time, veil.cover($0.flow)) }
+        new.notices = notices.map { ($0.time, veil.cover($0.flow), $0.notice) }
+        new.conflicts = conflicts.map { ($0.time, veil.cover($0.conflict)) }
+        new.harmful = harmful.map { ($0.time, veil.cover($0.flow)) }
+        new.tunnels = tunnels.map { veil.cover($0) }
+        new.fastest = [:]
+        for (ip, latency) in fastest { new.fastest[veil.ip(ip)] = latency }
+        return new
     }
 }
 

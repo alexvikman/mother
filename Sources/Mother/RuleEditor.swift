@@ -28,12 +28,18 @@ final class RuleEditorModel: ObservableObject {
 
     private let old: Watched?
     private let attempt: (Watched) async -> RuleTrial?
+    /// What has been seen in a field, for suggestions. Read once for each.
+    private let known: (ConnectionFilter.Field) -> [String]
+    private var seen: [ConnectionFilter.Field: [String]] = [:]
+    /// The line that is being written.
+    @Published var edited: Line.ID?
     private var trying: Task<Void, Never>?
 
     var isNew: Bool { old == nil }
 
-    init(_ item: Watched?, attempt: @escaping (Watched) async -> RuleTrial?) {
+    init(_ item: Watched?, known: @escaping (ConnectionFilter.Field) -> [String] = { _ in [] }, attempt: @escaping (Watched) async -> RuleTrial?) {
         old = item
+        self.known = known
         self.attempt = attempt
         if let item { fill(in: item) }
     }
@@ -118,6 +124,32 @@ final class RuleEditorModel: ObservableObject {
         guard byHand != isWritten else { return }
         problem = nil
         if byHand { text = written; isWritten = true } else if read() { isWritten = false } else { problem = "This is put together in a way that the form cannot show." }
+    }
+
+    private func values(_ field: ConnectionFilter.Field) -> [String] {
+        if let values = seen[field] { return values }
+        let values = known(field)
+        seen[field] = values
+        return values
+    }
+
+    private static func title(_ value: String, _ detail: String) -> String { detail.isEmpty ? value : "\(value), \(detail)" }
+
+    /// Ways to go on with what is written by hand.
+    var suggestions: [(title: String, whole: String)] {
+        text.count > 1000 ? [] : ConnectionFilter.suggestions(for: text, most: 5, known: values).map { (Self.title($0.title, $0.detail), $0.text) }
+    }
+
+    /// The same for one line of the form, where only the last of several values is being written.
+    func suggestions(for line: Line) -> [(title: String, whole: String)] {
+        guard !line.field.isMeasure, line.field != .any else { return [] }
+        let isList = line.sign == .among || line.sign == .notAmong
+        let start = isList ? line.value.lastIndex(of: ",").map { line.value.index(after: $0) } ?? line.value.startIndex : line.value.startIndex
+        let word = line.value[start...].trimmingCharacters(in: .whitespaces)
+        guard !word.isEmpty else { return [] }
+        let before = start == line.value.startIndex ? "" : line.value[..<start] + " "
+        // The form has commas between the values of a list.
+        return ConnectionFilter.values(of: line.field, like: word, most: 4, known: values).filter { !isList || !$0.value.contains(",") }.map { (Self.title($0.value, $0.detail), before + $0.value) }
     }
 
     /// Waits until nothing has been typed for a moment.
@@ -225,6 +257,7 @@ struct RuleEditor: View {
             }
             if model.isWritten {
                 TextField("Filter", text: $model.text, prompt: Text("app:dropbox (country not in (eu, us) or encrypted:no)"), axis: .vertical).font(.body.monospaced()).lineLimit(2...6)
+                suggested(model.suggestions) { model.text = $0 }
                 Text("Conditions beside each other all have to be met. Use or, not and parentheses, and in (a, b) for lists.").font(.callout).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(model.groups.enumerated()), id: \.element.id) { g, group in
@@ -246,8 +279,24 @@ struct RuleEditor: View {
             guard model.groups.indices.contains(g), model.groups[g].lines.indices.contains(l), model.groups[g].lines[l].id == line.id else { return }
             change(&model.groups[g].lines[l])
         }
-        let value = Binding { line.value } set: { new in set { $0.value = new } }
-        return HStack(spacing: 8) {
+        let value = Binding { line.value } set: { new in set { $0.value = new }; model.edited = line.id }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) { parts(g, l, line, value, set) }
+            if model.edited == line.id { suggested(model.suggestions(for: line)) { new in set { $0.value = new } }.padding(.leading, 366) }
+        }
+    }
+
+    /// Ways to go on with what is being written. Nothing when there are none.
+    @ViewBuilder private func suggested(_ all: [(title: String, whole: String)], _ choose: @escaping (String) -> Void) -> some View {
+        if !all.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(all, id: \.whole) { item in Button(item.title) { choose(item.whole) }.controlSize(.small).lineLimit(1) }
+            }
+        }
+    }
+
+    @ViewBuilder private func parts(_ g: Int, _ l: Int, _ line: RuleEditorModel.Line, _ value: Binding<String>, _ set: @escaping ((inout RuleEditorModel.Line) -> Void) -> Void) -> some View {
+
             Text(l == 0 ? "" : "and").foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
             Picker("", selection: Binding { line.field } set: { new in
                 set { $0.field = new; $0.value = new.choices?.first?.value ?? ""; if !new.signs.contains($0.sign) { $0.sign = new.signs[0] } }
@@ -265,7 +314,6 @@ struct RuleEditor: View {
                 TextField("", text: value, prompt: Text(isList ? line.field == .country ? "cn, ru, kp" : "One, another, a third" : line.field.example)).labelsHidden()
             }
             Button { remove(g, l, line) } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless).disabled(model.groups.count == 1 && model.groups[0].lines.count == 1).accessibilityLabel("Remove the condition")
-        }
     }
 
     private func remove(_ g: Int, _ l: Int, _ line: RuleEditorModel.Line) {
@@ -330,7 +378,7 @@ final class RuleSheet {
     private let model: RuleEditorModel, sheet: NSWindow
 
     init(_ item: Watched?, _ monitor: Monitor, over window: NSWindow) {
-        model = RuleEditorModel(item) { [weak monitor] in await monitor?.trial(of: $0) }
+        model = RuleEditorModel(item, known: { [weak monitor] in monitor?.tracker.known($0) ?? [] }) { [weak monitor] in await monitor?.trial(of: $0) }
         sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: min(680, window.frame.height - 60)), styleMask: [.titled, .resizable], backing: .buffered, defer: true)
         sheet.appearance = NSAppearance(named: .darkAqua)
         sheet.isReleasedWhenClosed = false

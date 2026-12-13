@@ -16,6 +16,13 @@ public struct Listener: Sendable, Identifiable, Equatable {
         id = r.id; app = r.app; process = r.process; path = r.path; pid = r.pid; transport = r.transport; port = r.localPort; age = r.age
         reach = r.localIP.hasPrefix("127.") || r.localIP == "::1" ? .thisMac : r.localIP.isEmpty ? .everyone : .address(r.localIP)
     }
+
+    private init(_ old: Listener, _ app: String, _ process: String, _ reach: Reach) {
+        id = old.id; pid = old.pid; transport = old.transport; port = old.port; age = old.age; path = ""
+        self.app = app; self.process = process; self.reach = reach
+    }
+    /// The same with other names, and without saying where the program is.
+    func renamed(app: String, process: String, reach: Reach) -> Listener { Listener(self, app, process, reach) }
 }
 
 /// Counters of a network interface since the Mac started.
@@ -48,7 +55,7 @@ public struct InterfaceSummary: Sendable, Identifiable {
 
 /// Turns counters of interfaces into rates.
 public struct InterfaceTracker: Sendable {
-    public private(set) var all: [InterfaceSummary] = []
+    public internal(set) var all: [InterfaceSummary] = []
     private let step: Double
 
     public init(step: Double) { self.step = step }

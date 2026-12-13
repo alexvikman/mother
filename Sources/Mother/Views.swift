@@ -40,7 +40,26 @@ extension Monitor {
         case .route: if let route { drawRoute(route) }
         case .away: if let awayReport { drawAbsence(awayReport) }
         case .explain: if let explained { drawExplanation(explained.name, explained.explanation) }
+        case .filter: drawSuggestions()
         default: break
+        }
+    }
+
+    /// Below the filter, on top of everything else.
+    private func drawSuggestions() {
+        guard !suggestions.isEmpty else { return }
+        let row: Float = 22, w: Float = 360
+        let r = Rect(x: size.x - Self.margin - w, y: 40, w: w, h: Float(suggestions.count) * row + 10)
+        canvas.fill(r, Palette.raised, radius: 6)
+        canvas.stroke(r, Palette.line, radius: 6)
+        for (i, item) in suggestions.enumerated() {
+            let line = Rect(x: r.x + 5, y: r.y + 5 + Float(i) * row, w: w - 10, h: row)
+            let isChosen = i == suggested
+            if isChosen || isPointed(line) { canvas.fill(line, Palette.primary, alpha: isChosen ? 0.16 : 0.08, radius: 4) }
+            let detail = canvas.fit(item.detail, 150), room = line.w - 24 - canvas.width(detail)
+            canvas.text(canvas.fit(item.title, room), line.x + 8, line.y + 3, Palette.primary)
+            canvas.text(detail, line.right - 8, line.y + 3, Palette.tertiary, align: .right)
+            hits.append((line, .suggestion(i)))
         }
     }
 
@@ -140,11 +159,17 @@ extension Monitor {
         _ = button(label, pauseX, 9, .pause)
         let status = isPaused ? "Paused" : isSimulated ? "Simulated traffic" : "Live"
         canvas.text(status, pauseX - 16, 14, isPaused || isSimulated ? Palette.amber : Palette.green, align: .right)
+        var right = pauseX - 28 - canvas.width(status)
+        if hidesNames {
+            let label = "Privacy mode"
+            _ = button(label, right - buttonWidth(label), 9, .hideNames, Palette.amber)
+            right -= buttonWidth(label) + 12
+        }
         if case .recording(let since) = recorder.state {
             let label = "Stop recording, \(Format.duration(Date().timeIntervalSince(since)))"
-            _ = button(label, pauseX - 28 - canvas.width(status) - buttonWidth(label), 9, .stopRecording, Palette.red)
+            _ = button(label, right - buttonWidth(label), 9, .stopRecording, Palette.red)
         } else if recorder.state == .stopping {
-            canvas.text("Still recording, stopping…", pauseX - 28 - canvas.width(status), 14, Palette.red, align: .right)
+            canvas.text("Still recording, stopping…", right, 14, Palette.red, align: .right)
         }
     }
 
@@ -181,7 +206,12 @@ extension Monitor {
             return
         }
         if case .filter = mode {
-            if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
+            if !suggestions.isEmpty {
+                for (key, label) in [("tab", "Complete"), ("↑ ↓", "Choose"), ("enter", suggested == nil ? "Done" : "Take it"), ("esc", "Show everything")] {
+                    x = canvas.text(key, x, y, Palette.secondary) + 5
+                    x = canvas.text(label, x, y, Palette.tertiary) + 18
+                }
+            } else if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
                 canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  list:  to:  encrypted:  sent:>10MB     or  ( )  ! leaves out     in (a, b)", x, y, Palette.secondary)
             }
             return
@@ -337,7 +367,7 @@ extension Monitor {
                     let port = c.flow.port == 0 || c.flow.otherPeers > 0 ? "" : ":\(c.flow.port)"
                     // Most connections are opened by this Mac, so only the others are marked.
                     var start = c.flow.opener == .there ? canvas.text("← ", x, y, soft) : x
-                    if !watchlist.isEmpty, watchlist.isFavourite(c) { start = canvas.text("★ ", start, y, soft) }
+                    if !hidesNames, !watchlist.isEmpty, watchlist.isFavourite(c) { start = canvas.text("★ ", start, y, soft) }
                     let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, x + field.width - start - canvas.width(port), keepEnd: true)
                     let end = canvas.text(port, canvas.text(host, start, y, strong), y, selected ? soft : Palette.tertiary) + 8
                     if let listed = c.flow.listed {
@@ -534,7 +564,7 @@ extension Monitor {
             ("Open for", c.endedAt.map { "\(lasted), ended \(Format.ago(tracker.clock - $0))" } ?? lasted, Palette.primary),
             ("Rule", ruleText, match?.action == .block ? Palette.red : Palette.primary),
         ]
-        if !isSimulated { facts.removeAll { $0.0 == "Rule" } }
+        if !isSimulated || hidesNames { facts.removeAll { $0.0 == "Rule" } }
         if !knowsCountries { facts.removeAll { $0.0 == "Country" } }
         if !knowsOwners { facts.removeAll { $0.0 == "Owner" } }
         if isSimulated { facts.removeAll { $0.0 == "Encryption" || $0.0 == "Interface" } }
@@ -595,6 +625,7 @@ extension Monitor {
 
     /// Where the program is, who vouches for it and what started it.
     private func programRows(_ f: Flow) -> [(String, String, SIMD3<Float>)] {
+        guard !hidesNames else { return [("Program", "Hidden", Palette.secondary)] }
         guard !f.path.isEmpty else { return [("Program", "Ended before it could be looked up", Palette.secondary)] }
         let home = NSHomeDirectory() + "/"
         let place = ("Program", f.path.hasPrefix(home) ? "~/" + f.path.dropFirst(home.count) : f.path, Palette.primary)
@@ -883,7 +914,7 @@ extension Monitor {
             ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
             ("e", "Explain what is selected in plain words"), ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
-            ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"),
+            ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"), ("z", "Privacy mode, with made-up names"),
             ("i", "Names or addresses"), ("w", "In Graphs, Health and Privacy, how far back to look"), ("x", "Clear the statistics"),
             ("v", "Trace the route to the server"),
             (":", "Type a command, such as  block facebook.com"),

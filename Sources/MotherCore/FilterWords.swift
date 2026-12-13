@@ -130,13 +130,16 @@ extension ConnectionFilter {
         var text: String {
             let pieces = values.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             guard !pieces.isEmpty else { return "" }
-            return (isNot ? "!" : "") + (field == .any ? "" : "\(field == .process ? "app" : field == .host ? "site" : field.rawValue):") + pieces.map { piece in
-                // Words that mean something by themselves, and what would end it early.
-                let isPlain = !piece.contains { " ,\"()!/\\:{}".contains($0) } && !["and", "or", "not"].contains(piece.lowercased())
-                let isAddress = field == .host && !piece.contains { " ,\"()!\\{}".contains($0) } && piece.first != "/"
-                return isPlain || isAddress ? piece : "\"" + piece.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-            }.joined(separator: ",")
+            return (isNot ? "!" : "") + (field == .any ? "" : "\(field == .process ? "app" : field == .host ? "site" : field.rawValue):") + pieces.map { ConnectionFilter.written($0, field) }.joined(separator: ",")
         }
+    }
+
+    /// A value the way it has to be written in a filter, in quotes when it needs them.
+    static func written(_ piece: String, _ field: Field) -> String {
+        // Words that mean something by themselves, and what would end it early.
+        let isPlain = !piece.contains { " ,\"()!/\\:{}".contains($0) } && !["and", "or", "not"].contains(piece.lowercased())
+        let isAddress = field == .host && !piece.contains { " ,\"()!\\{}".contains($0) } && piece.first != "/"
+        return isPlain || isAddress ? piece : "\"" + piece.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     /// The lines of a form. All of one group have to match, and one of the groups. Nil when it is put together in a way that such a form cannot show.

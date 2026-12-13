@@ -89,7 +89,7 @@ final class Monitor {
         case tab(Tab), connection(UInt64), process(String), rule(RuleTarget), sort(SortKey)
         case own(UUID), measured(String), newRule, editRule, switchRule, deleteRule
         case hold(RuleAction, remember: Bool), choice(Int), chooseRule, filterProcess(String), dismiss
-        case filterField, clearFilter, pause
+        case filterField, clearFilter, suggestion(Int), hideNames, pause
         case groupBy(Grouping), traceRoute, copyRoute, explain, copyExplanation, showExplained, alert(Alert), period(Int), toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), showAbsence, dismissAbsence, bar(Int), focus(UseLog.Focus)
@@ -115,8 +115,11 @@ final class Monitor {
     // Traffic
     /// One of these is running: real traffic, which cannot be blocked yet, or made-up traffic, which can.
     private var capture: KernelCapture?
-    private(set) var listeners: [Listener] = []
-    private(set) var interfaces = InterfaceTracker(step: 1)
+    // What has names in it has two of each from here on: the real one, which is private, and the one to show.
+    private var openPorts: [Listener] = []
+    private var cards = InterfaceTracker(step: 1)
+    var listeners: [Listener] { hidesNames ? openPorts.map { veil.cover($0) } : openPorts }
+    var interfaces: InterfaceTracker { hidesNames ? veil.cover(cards) : cards }
     private var sinceInterfaces = 0.0
     /// Where real traffic is saved. Nil when trying things out.
     private var archive: Archive?
@@ -135,14 +138,26 @@ final class Monitor {
     var knowsOwners: Bool { isSimulated || capture?.ownersFrom != nil }
     var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
     private var simulator: TrafficSimulator?
-    private var live: ConnectionTracker
-    private var snapshot: ConnectionTracker?
+    private var live: ConnectionTracker { didSet { if hidesNames { covered = nil } } }
+    private var snapshot: ConnectionTracker? { didSet { covered = nil } }
+    /// Shows made-up names instead of real ones, for when others are looking. Only changes what is shown.
+    private(set) var hidesNames = false
+    var onHidesNames: ((Bool) -> Void)?
+    private var veil = Veil()
+    /// Made again when something has happened.
+    private var covered: ConnectionTracker?
     private var sinceSimulation = 0.0
-    var tracker: ConnectionTracker { snapshot ?? live }
+    var tracker: ConnectionTracker {
+        guard hidesNames else { return snapshot ?? live }
+        if let covered { return covered }
+        let new = (snapshot ?? live).covered(by: &veil)
+        covered = new
+        return new
+    }
     var isPaused: Bool { snapshot != nil }
     var isSimulated: Bool { simulator != nil }
     var rules: RuleStore { simulator?.rules ?? RuleStore() }
-    var held: Flow? { simulator?.pending }
+    var held: Flow? { simulator?.pending.map { hidesNames ? veil.cover($0) : $0 } }
     /// Seconds between readings of the traffic.
     let step: Double
     private var heldSince = 0.0
@@ -150,7 +165,8 @@ final class Monitor {
     private struct ProgramKey: Hashable { let path: String, pid: Int32 }
     // What is new
     /// Told about since Mother started, the latest last.
-    private(set) var alerts: [Alert] = []
+    private var told: [Alert] = []
+    var alerts: [Alert] { hidesNames ? told.map { veil.cover($0) } : told }
     /// Called with those that have just come.
     var onAlerts: (([Alert]) -> Void)?
     private var novelty = Novelty(), knownPrograms: KnownPrograms?
@@ -165,10 +181,12 @@ final class Monitor {
     private var hasRecalledWatchlist = false, triedWatchlist = 0.0, today = ""
     private var absence: Absence?
     /// What happened while the user was away, until the next time.
-    private(set) var awayReport: Absence.Report?
+    private var report: Absence.Report?
+    var awayReport: Absence.Report? { hidesNames ? report.map { veil.cover($0) } : report }
     /// Whether it is shown above everything else.
     private(set) var tellsOfAbsence = false
-    private(set) var surroundings = Surroundings(), usage = NetworkUsage()
+    private var surroundings = Surroundings(), usage = NetworkUsage()
+    var devices: [Device] { hidesNames ? surroundings.devices.map { veil.cover($0) } : surroundings.devices }
     private let reader: NetworkReader?
     private var sinceReading = 0.0, harmfulUntil = -Double.infinity
     private var toldHarmful: Set<String> = []
@@ -210,7 +228,14 @@ final class Monitor {
     /// How far back Graphs looks: one of `Span.all`.
     private(set) var timeline = 0
     /// What was used hour by hour. Nil until it has been fetched.
-    private(set) var useLog: UseLog?
+    private var past: UseLog? { didSet { shownPast = nil } }
+    private var shownPast: UseLog?
+    var useLog: UseLog? {
+        guard hidesNames, let past else { return past }
+        if let shownPast { return shownPast }
+        shownPast = past.covered(by: &veil)
+        return shownPast
+    }
     private var logVersion = 0, sinceLog = Double.infinity, isFetchingLog = false
     /// The steps of time that have been chosen in the graph, or nil for all of it.
     private(set) var chosenSteps: Range<Int>?
@@ -238,6 +263,10 @@ final class Monitor {
     private(set) var filterText = ""
     var filter = ConnectionFilter()
     var input = ""
+    /// Ways to go on with the filter that is being written, and the one chosen with the arrows.
+    private(set) var suggestions: [ConnectionFilter.Suggestion] = [], suggested: Int?
+    /// What has been seen in each field, read once for every time the filter is opened.
+    private var knownValues: [ConnectionFilter.Field: [String]] = [:]
     private var pastCommands: [String] = []
     private var recallIndex: Int?
     var pointer: SIMD2<Float>?
@@ -254,7 +283,8 @@ final class Monitor {
 
     /// Why there is nothing to show.
     private(set) var failure: String?
-    private(set) var log: [(verb: String, flow: Flow, color: SIMD3<Float>)] = []
+    private var events: [(verb: String, flow: Flow, color: SIMD3<Float>)] = []
+    var log: [(verb: String, flow: Flow, color: SIMD3<Float>)] { hidesNames ? events.map { ($0.verb, veil.cover($0.flow), $0.color) } : events }
     private(set) var message: (text: String, color: SIMD3<Float>, until: Double)?
     /// Something changed that the canvas does not show yet.
     private(set) var isDirty = true { didSet { if isDirty { onChange?() } } }
@@ -479,13 +509,13 @@ final class Monitor {
         snapshot = nil
         live.clear()
         historyCache = HistoryCache()
-        useLog = nil
+        past = nil
         (habits, habitsDay) = (nil, "")
         trials = [:]
         sinceTrials = .infinity
         logVersion += 1
         sinceLog = .infinity
-        alerts = []
+        told = []
         novelty = Novelty()
         knownPrograms = KnownPrograms([], now: live.date)
         usage.forget()
@@ -494,7 +524,7 @@ final class Monitor {
         watchlist.forget()
         saveWatchlist()
         showWatchlist()
-        awayReport = nil
+        report = nil
         tellsOfAbsence = false
         absence = nil
         isDirty = true
@@ -504,7 +534,8 @@ final class Monitor {
 
     private func tell(_ new: [Alert]) {
         guard !new.isEmpty else { return }
-        alerts = Array((alerts + new).suffix(200))
+        told = Array((told + new).suffix(200))
+        let new = hidesNames ? new.map { veil.cover($0) } : new
         say(new.count == 1 ? new[0].title : "\(new.last!.title), and \(new.count - 1) more. See Health.", Palette.amber)
         onAlerts?(new)
     }
@@ -587,15 +618,15 @@ final class Monitor {
     func comeBack(at date: Double = Date().timeIntervalSince1970, tells: Bool = true) {
         guard let absence else { return }
         self.absence = nil
-        let report = absence.report(live, alerts, at: date)
-        guard report.isWorthTelling else { return }
-        awayReport = report
+        let new = absence.report(live, told, at: date)
+        guard new.isWorthTelling else { return }
+        report = new
         tellsOfAbsence = tells
         isDirty = true
     }
 
     func showAbsence() {
-        guard awayReport != nil else { return }
+        guard report != nil else { return }
         tellsOfAbsence = false
         mode = .away
         isDirty = true
@@ -607,7 +638,8 @@ final class Monitor {
         localtime_r(&seconds, &parts)
         return String(format: "%04d-%02d-%02d", parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday)
     }
-    var networks: [NetworkUsage.Network] { usage.sorted(month: month) }
+    var networks: [NetworkUsage.Network] { let all = usage.sorted(month: month); return hidesNames ? all.map { veil.cover($0) } : all }
+    var currentNetworks: Set<String> { usage.current }
     var month: String { String(Self.day(live.date).prefix(7)) }
     func choose(_ network: String, name: String? = nil, limit: Double? = nil) {
         usage.choose(network, name: name, limit: limit)
@@ -626,10 +658,10 @@ final class Monitor {
     /// Only while it is being looked at, as a month takes a moment to read.
     private func fetchLog(_ dt: Double) {
         sinceLog += dt
-        guard tab == .graphs && span.recent == nil || tab == .privacy, sinceLog >= 30, !isFetchingLog, !isPaused || useLog == nil else { return }
+        guard tab == .graphs && span.recent == nil || tab == .privacy, sinceLog >= 30, !isFetchingLog, !isPaused || past == nil else { return }
         sinceLog = 0
         guard let archive else {
-            if isSimulated, useLog == nil { useLog = .sample(until: Date().timeIntervalSince1970); logVersion += 1 }
+            if isSimulated, past == nil { past = .sample(until: Date().timeIntervalSince1970); logVersion += 1 }
             return
         }
         isFetchingLog = true
@@ -639,7 +671,7 @@ final class Monitor {
             let new = await archive.useLog()
             guard let self else { return }
             isFetchingLog = false
-            useLog = new ?? UseLog()
+            past = new ?? UseLog()
             logVersion += 1
             isDirty = true
         }
@@ -659,7 +691,7 @@ final class Monitor {
     static func measuring(_ app: String) -> String { "process:\(Alert.quoted(app.lowercased())) kind in (telemetry, analytics, advertising)" }
 
     var whyNoPast: String {
-        if useLog == nil, archive != nil { return "Reading…" }
+        if past == nil, archive != nil { return "Reading…" }
         if let archiveTrouble { return "Nothing is being saved: \(archiveTrouble)" }
         return archive?.days == 0 ? "Nothing is being saved. Choose how long to keep history in Settings." : "Nothing has been saved yet. It fills up while Mother is open."
     }
@@ -689,6 +721,7 @@ final class Monitor {
 
     /// Says what is selected is, and whether it is worth caring about.
     private func explain() {
+        guard mayName() else { return }
         if tab == .health { return explainFinding() }
         var app: String?, path = "", process = "", pid: Int32 = 0, one: Connection?
         switch tab {
@@ -732,6 +765,7 @@ final class Monitor {
     }
 
     private func explain(_ alert: Alert) {
+        guard mayName() else { return }
         explained = (alert.title, .of(alert), alert.filter)
         mode = .explain
         isDirty = true
@@ -763,6 +797,7 @@ final class Monitor {
 
     /// Mother sends something itself here, so it is only done when asked for.
     private func trace() {
+        guard mayName() else { return }
         guard let flow = connection.flatMap({ tracker.connection($0)?.flow ?? subject?.flow }) else { return say("Select a connection first.", Palette.amber) }
         guard let ip = traceable(flow) else { return say(isSimulated ? "Only with real traffic." : "There is no route to show on the local network.", Palette.amber) }
         tracing?.cancel()
@@ -819,24 +854,24 @@ final class Monitor {
             }
         }
         sinceInterfaces += dt
-        if !isPaused { listeners = capture!.listeners }
+        if !isPaused { openPorts = capture!.listeners }
         // Costs more than all connections together, and once a second is plenty.
-        guard sinceInterfaces >= 0.95 || interfaces.all.isEmpty else { return }
+        guard sinceInterfaces >= 0.95 || cards.all.isEmpty else { return }
         let readings = capture!.readInterfaces()
         // A paused picture stands still, but what is new is told anyway.
-        if !isPaused { interfaces.take(readings, sinceInterfaces) }
+        if !isPaused { cards.take(readings, sinceInterfaces) }
         lookForNews(readings)
         sinceInterfaces = 0
     }
 
     /// What is known now, also when the picture is paused.
     var watch: Watch {
-        var watch = Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
+        var watch = Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: cards.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
         let month = month
-        watch.alerts = alerts
+        watch.alerts = told
         watch.devices = surroundings.devices
         watch.own = watchlist.all.map { ($0, watchlist.used($0, day: today, date: live.date), watchlist.hits($0, day: today)) }
-        watch.networks = networks.map { ($0.label, $0.used(in: month), $0.limit, usage.current.contains($0.id)) }
+        watch.networks = usage.sorted(month: month).map { ($0.label, $0.used(in: month), $0.limit, usage.current.contains($0.id)) }
         return watch
     }
 
@@ -846,6 +881,7 @@ final class Monitor {
     /// What is known about the program behind a connection. Nil while it is being looked up, which takes a moment as its
     /// signature is checked.
     func facts(of flow: Flow) -> ProgramFacts? {
+        guard !hidesNames else { return nil }
         let key = ProgramKey(path: flow.path, pid: flow.pid)
         if let known = programs[key] { return known }
         guard lookedUp.insert(key).inserted else { return nil }
@@ -919,8 +955,8 @@ final class Monitor {
     }
 
     private func record(_ verb: String, _ flow: Flow, _ color: SIMD3<Float>) {
-        log.append((verb, flow, color))
-        if log.count > 40 { log.removeFirst(log.count - 40) }
+        events.append((verb, flow, color))
+        if events.count > 40 { events.removeFirst(events.count - 40) }
     }
 
     func say(_ text: String, _ color: SIMD3<Float> = Palette.secondary) {
@@ -941,9 +977,10 @@ final class Monitor {
 
     // For the menu bar. What goes on now, also when the picture is paused.
     var totalRates: (down: Double, up: Double) { (live.totalIn, live.totalOut) }
-    func rate(of app: String) -> Double { live.processes[app]?.rate.sum ?? 0 }
+    private var now: ConnectionTracker { hidesNames ? tracker : live }
+    func rate(of app: String) -> Double { now.processes[app]?.rate.sum ?? 0 }
     func busiest(_ count: Int) -> [String] {
-        live.processes.values.filter { $0.rate.sum >= 1 }.sorted { ($1.rate.sum, $0.name) < ($0.rate.sum, $1.name) }.prefix(count).map(\.name)
+        now.processes.values.filter { $0.rate.sum >= 1 }.sorted { ($1.rate.sum, $0.name) < ($0.rate.sum, $1.name) }.prefix(count).map(\.name)
     }
     func show(app: String) { open(.process(app)) }
 
@@ -1111,6 +1148,7 @@ final class Monitor {
     func copySelection() {
         switch tab {
         case _ where isTyping: if !input.isEmpty { copy(input) }
+        case .rules where !mayName(): break
         case .rules: if let rule { copy(rule.host ?? name(of: rule)) } else if let item = ownRule { copy(item.filter) }
         case .activity: if let process { copy(process) }
         case .privacy: if let measured { copy(measured) }
@@ -1238,6 +1276,7 @@ final class Monitor {
             sort(by: keys[(keys.firstIndex(of: sortKey)! + 1) % keys.count])
         case "r": sortDescending.toggle()
         case "p": togglePause()
+        case "z": hideNames(!hidesNames)
         case "d" where tab == .rules: deleteRule()
         case " " where tab == .rules && own != nil: switchRule()
         case " " where tab == .rules:
@@ -1253,9 +1292,9 @@ final class Monitor {
         snapshot = nil
         archive?.saveAndRestart(live)
         live.clear()
-        interfaces.clear()
+        cards.clear()
         historyCache = HistoryCache()
-        log.removeAll()
+        events.removeAll()
         say("Statistics cleared.")
     }
 
@@ -1291,16 +1330,73 @@ final class Monitor {
         show(.overview)
         mode = .filter
         input = filterText
+        knownValues = [:]
+        (suggestions, suggested) = ([], nil)
+    }
+
+    private func suggest() {
+        suggested = nil
+        suggestions = input.count >= Self.maxInput ? [] : ConnectionFilter.suggestions(for: input) { field in
+            if let known = knownValues[field] { return known }
+            let known = tracker.known(field)
+            knownValues[field] = known
+            return known
+        }
+    }
+
+    private func accept(_ index: Int) {
+        guard suggestions.indices.contains(index), suggestions[index].text.count <= Self.maxInput else { return }
+        mode = .filter
+        input = suggestions[index].text
+        setFilter(input)
+        suggest()
+    }
+
+    // MARK: - Names
+
+    /// Everything that has been chosen by name is let go of, as the names are others now.
+    func hideNames(_ hides: Bool) {
+        guard hides != hidesNames else { return }
+        closePanel()
+        hidesNames = hides
+        (covered, shownPast) = (nil, nil)
+        filterText = ""
+        filter = ConnectionFilter()
+        input = ""
+        (suggestions, suggested, knownValues) = ([], nil, [:])
+        pastCommands.removeAll()
+        recallIndex = nil
+        subject = nil
+        (group, process, measured, focus, evidence) = (nil, nil, nil, nil, nil)
+        expanded.removeAll()
+        groupNames.removeAll()
+        historyCache = HistoryCache()
+        // Made from names as well.
+        measuring = nil
+        graphed = Graphed()
+        programs.removeAll()
+        say(hides ? "Privacy mode on" : "Privacy mode off", hides ? Palette.amber : Palette.secondary)
+        onHidesNames?(hides)
+    }
+
+    /// For what would not work with made-up names, or would give away the real ones.
+    private func mayName() -> Bool {
+        if hidesNames { say("Not in privacy mode", Palette.amber) }
+        return !hidesNames
     }
 
     private func togglePause() { snapshot = snapshot == nil ? live : nil }
 
     private func editFilter(_ key: Key) {
         switch key {
+        case .tab: accept(suggested ?? 0)
+        case .enter where suggested != nil: accept(suggested!)
+        case .down where !suggestions.isEmpty: suggested = min((suggested ?? -1) + 1, suggestions.count - 1)
+        case .up where suggested != nil: suggested = suggested == 0 ? nil : suggested! - 1
         case .enter: mode = .normal; if connection == nil { select(0) }
         case .escape: mode = .normal; setFilter("")
         case .up, .down: mode = .normal; navigate(key)
-        default: if edit(key) { setFilter(input) }
+        default: if edit(key) { setFilter(input); suggest() }
         }
     }
 
@@ -1425,6 +1521,8 @@ final class Monitor {
         case .dismiss: closePanel()
         case .filterField: startFilter()
         case .clearFilter: setFilter("")
+        case .suggestion(let index): accept(index)
+        case .hideNames: hideNames(!hidesNames)
         case .pause: togglePause()
         }
         return true
@@ -1448,6 +1546,7 @@ final class Monitor {
     /// Offers the changes that make sense for what is selected, narrowest first.
     private func chooseRule() {
         guard isSimulated else { return say(Self.cannotBlock, Palette.amber) }
+        guard mayName() else { return }
         if tab == .activity, let process { return chooseRule(forApp: process) }
         if let group {
             switch grouping {
@@ -1483,6 +1582,7 @@ final class Monitor {
 
     /// Offers to tell about what is selected, or to stop doing so.
     private func chooseWatch() {
+        guard mayName() else { return }
         var app: String?, host: String?
         if tab == .activity { app = process } else if tab == .graphs {
             if focus?.part == .app { app = focus?.name } else if focus?.part == .place { host = focus?.name }
@@ -1542,7 +1642,7 @@ final class Monitor {
     }
 
     private func deleteRule() {
-        guard tab == .rules else { return }
+        guard tab == .rules, mayName() else { return }
         let index = selectedRow ?? 0
         if let item = ownRule {
             unwatch(item.id)
@@ -1563,17 +1663,19 @@ final class Monitor {
     var ownRule: Watched? { own.flatMap { id in watchlist.all.first { $0.id == id } } }
 
     private func putBack() {
+        guard mayName() else { return }
         guard let item = removed, watch(item) else { return }
         removed = nil
         own = item.id; rule = nil
     }
 
     /// Beginning with what is selected, if anything is.
-    private func newRule() { onEditRule?(tab == .privacy ? measured.map { Watched(name: "What \($0) tells others", filter: Self.measuring($0), action: .block) } : nil) }
+    private func newRule() { guard mayName() else { return }; onEditRule?(tab == .privacy ? measured.map { Watched(name: "What \($0) tells others", filter: Self.measuring($0), action: .block) } : nil) }
 
-    private func editRule() { if let item = ownRule { onEditRule?(item) } }
+    private func editRule() { guard mayName() else { return }; if let item = ownRule { onEditRule?(item) } }
 
     private func switchRule() {
+        guard mayName() else { return }
         guard var item = ownRule else { return }
         item.isOn.toggle()
         watch(item)
@@ -1648,6 +1750,7 @@ final class Monitor {
         switch command {
         case .rule, .ask:
             guard simulator != nil else { return say(Self.cannotBlock, Palette.amber) }
+            guard mayName() else { return }
             runSimulated(command)
         case .filter(let text):
             setFilter(text)
