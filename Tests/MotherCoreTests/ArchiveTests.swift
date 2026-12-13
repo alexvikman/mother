@@ -44,7 +44,7 @@ import Testing
         defer { clean() }
         let a = archive()
         var t = tracker(at: now - 100)
-        t.handle(.opened(flow(1))); t.handle(.opened(flow(2, "open.example", localPort: 50_001)))
+        t.handle(.opened(flow(1))); t.handle(.opened(flow(2, "api.mixpanel.com", localPort: 50_001)))
         var stats = FlowStats(); stats.bytesIn = 1234; stats.bytesOut = 56
         t.handle(.updated(1, stats)); t.handle(.closed(1, .reset))
         for _ in 0..<15 { t.date += 1; t.advance(1) }
@@ -58,6 +58,7 @@ import Testing
         #expect(first.flow.app == "Hush" && first.flow.process == "HushHelper" && first.flow.path == "/opt/hidden/Hush" && first.flow.ip == "9.8.7.6" && first.flow.country == "SE")
         #expect(first.status == .closed(.reset) && first.stats.bytesIn == 1234 && first.stats.bytesOut == 56 && first.flow.security == flow(1).security && first.isRestored)
         #expect(abs(first.openedOn - (now - 100)) < 0.01)
+        #expect(saved.first { $0.flow.host == "api.mixpanel.com" }?.flow.service?.name == "Mixpanel" && first.flow.service == nil, "Worked out anew, not saved")
         var names: [String] = []
         try reader().lookups(from: 0, to: .greatestFiniteMagnitude) { time, answer in names.append("\(answer.host) \(answer.outcome.rawValue) \(answer.addresses)"); return true }
         #expect(names == ["asked.example No such name [\"4.4.4.4\"]"])

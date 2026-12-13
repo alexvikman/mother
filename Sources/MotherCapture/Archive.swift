@@ -407,6 +407,7 @@ final class ArchiveReader {
     private let sealer: Sealer
     private var session: Int64 = 0
     private var opened: [String: [Int: [String]]] = [:]
+    private var services: [Int: Service?] = [:]
     /// The file may not have been written by this version yet.
     private let hasNewer: Bool
     private var newer: [String] { hasNewer ? Archive.newer : Archive.newer.map { _ in "NULL" } }
@@ -458,8 +459,13 @@ final class ArchiveReader {
     }
 
     private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil, opener: Opener?) throws -> Flow {
-        let program = try names("programs", program), place = try names("places", place)
-        return Flow(listed: place[4].isEmpty ? nil : Listed(rawValue: place[4]), id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
+        let number = place, program = try names("programs", program), place = try names("places", place)
+        let service: Service?
+        if let known = services[number] { service = known } else {
+            service = ServiceBook.standard.find(host: place[0].isEmpty ? nil : place[0], address: place[1], owner: place[3])
+            services[number] = .some(service)
+        }
+        return Flow(listed: place[4].isEmpty ? nil : Listed(rawValue: place[4]), service: service, id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
                     host: place[0].isEmpty ? nil : place[0], ip: place[1], port: UInt16(truncatingIfNeeded: port), localPort: UInt16(truncatingIfNeeded: localPort),
                     country: place[2], owner: place[3], path: program[0], security: security, opener: opener)
     }

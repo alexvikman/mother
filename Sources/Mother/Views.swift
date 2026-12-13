@@ -178,7 +178,7 @@ extension Monitor {
         }
         if case .filter = mode {
             if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  list:  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
+                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  service:  list:  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
             }
             return
         }
@@ -230,7 +230,7 @@ extension Monitor {
     }
 
     private struct Field {
-        enum Kind { case app, remote, local, proto, country, state, latency, resent, trend, down, up }
+        enum Kind { case app, remote, kind, local, proto, country, state, latency, resent, trend, down, up }
         let kind: Kind
         let title: String
         var sort: SortKey?
@@ -264,16 +264,20 @@ extension Monitor {
         let gap: Float = 14, inset: Float = 8
         var fields = [
             Field(kind: .app, title: isGrouped && tab == .overview ? grouping.title : "App", sort: .process, width: 104), Field(kind: .remote, title: "Destination", sort: .remote, width: 190),
-            Field(kind: .local, title: "Local address", width: 150, priority: 6),
-            Field(kind: .proto, title: "Protocol", sort: .proto, width: 100, priority: 1), Field(kind: .country, title: "Country", width: 46, priority: 4),
-            Field(kind: .state, title: "State", sort: .state, width: 76), Field(kind: .latency, title: "Latency", sort: .roundTrip, width: 60, right: true, priority: 2),
-            Field(kind: .resent, title: "Resent", width: 58, right: true, priority: 3), Field(kind: .trend, title: "Last minute", width: 90, priority: 5),
+            Field(kind: .kind, title: "Kind", width: 112, priority: 2), Field(kind: .local, title: "Local address", width: 150, priority: 7),
+            Field(kind: .proto, title: "Protocol", sort: .proto, width: 100, priority: 1), Field(kind: .country, title: "Country", width: 46, priority: 5),
+            Field(kind: .state, title: "State", sort: .state, width: 76), Field(kind: .latency, title: "Latency", sort: .roundTrip, width: 60, right: true, priority: 3),
+            Field(kind: .resent, title: "Resent", width: 58, right: true, priority: 4), Field(kind: .trend, title: "Last minute", width: 90, priority: 6),
             Field(kind: .down, title: "Down", sort: .down, width: 76, right: true), Field(kind: .up, title: "Up", sort: .up, width: 76, right: true),
         ]
         if !knowsCountries { fields.removeAll { $0.kind == .country } }
+        // The same on every line of a group.
+        if isGrouped, grouping == .kind, tab == .overview { fields.removeAll { $0.kind == .kind } }
         func spare() -> Float { r.w - 2 * inset - fields.reduce(-gap) { $0 + $1.width + gap } }
         while spare() < 0, let drop = fields.indices.max(by: { fields[$0].priority < fields[$1].priority }),
               fields[drop].priority > 0 { fields.remove(at: drop) }
+        // Without room for a column of its own, what a connection is for stands after where it goes.
+        let hasKinds = fields.contains { $0.kind == .kind } || isGrouped && grouping == .kind && tab == .overview
         // Long names need only so much. The graph makes better use of the rest.
         let extra = max(spare(), 0), remote = fields.firstIndex { $0.kind == .remote }!
         if let trend = fields.firstIndex(where: { $0.kind == .trend }) {
@@ -338,7 +342,12 @@ extension Monitor {
                     // An address says nothing by itself.
                     if c.flow.host == nil || showsAddresses, !c.flow.owner.isEmpty, x + field.width - end > 40 {
                         canvas.text(canvas.fit(c.flow.owner, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
+                    } else if let service = c.flow.service, !hasKinds, x + field.width - end > 60 {
+                        canvas.text(canvas.fit(service.kind.title, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
                     }
+                case .kind:
+                    let kind = c.flow.service?.kind
+                    put(kind?.title ?? "–", kind == nil ? Palette.tertiary : soft)
                 case .local: put(canvas.fit(c.flow.localAddress, field.width, keepEnd: true), selected ? soft : Palette.tertiary)
                 case .proto: put(c.flow.protocolName, c.flow.isCleartext && !ended ? Palette.amber : soft)
                 case .country:
@@ -392,6 +401,7 @@ extension Monitor {
             case .trend: canvas.graph(g.trend, Rect(x: x, y: row.y + 3, w: field.width, h: row.h - 6), Palette.green, alpha: 0.85)
             case .down: rate(g.rate.down, Palette.green)
             case .up: rate(g.rate.up, Palette.blue)
+            case .kind: if let kind = g.kinds.first { canvas.text(g.kinds.count == 1 ? kind.title : "\(g.kinds.count) kinds", x, y, Palette.secondary) }
             case .country, .latency, .local: break
             }
         }
@@ -531,6 +541,9 @@ extension Monitor {
         }
         if !isSimulated, f.transport == .tcp, let at = facts.firstIndex(where: { $0.0 == "Protocol" }) {
             facts.insert(("Opened by", f.opener.map { $0 == .here ? "This Mac" : "The other side" } ?? "Not known", f.opener == nil ? Palette.secondary : Palette.primary), at: at)
+        }
+        if let service = f.service, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
+            facts.insert(("Service", service.description + (f.host == nil ? ", going by the address" : ""), Palette.primary), at: at + 1)
         }
         if let listed = f.listed, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
             facts.insert(("Known as", listed.isHarmful ? "\(listed.title), on a public list that may be wrong" : "Tracker or advertising", listed.isHarmful ? Palette.red : Palette.primary), at: at + 1)
@@ -966,7 +979,7 @@ extension Monitor {
         let keys: [(String, String)] = [
             ("1–9, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
             ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
-            ("c", "Copy what is selected"), ("a / A", "Group, or group by domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
+            ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
             ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"),
             ("i", "Names or addresses"), ("w", "In Graphs and Health, how far back to look"), ("x", "Clear the statistics"),

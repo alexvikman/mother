@@ -215,6 +215,8 @@ public struct ConnectionTracker: Sendable {
     private let step: Double
     /// What public lists say about a host.
     public var lists: @Sendable (String) -> Listed? = { _ in nil } { didSet { markListed() } }
+    /// What hosts are for.
+    public var services = ServiceBook() { didSet { markListed() } }
 
     /// `step` is the time between calls to `advance`.
     public init(step: Double = 0.1, seesPackets: Bool = true) {
@@ -232,6 +234,7 @@ public struct ConnectionTracker: Sendable {
         new.leastLatency = leastLatency
         new.fastest = fastest
         new.lists = lists
+        new.services = services
         for c in connections.values where c.isOpen {
             new.add(c.flow, c.status, age: clock - c.openedAt)
             new.connections[c.id]?.stats = c.stats
@@ -256,7 +259,10 @@ public struct ConnectionTracker: Sendable {
         trimmed += 1
     }
 
-    private func mark(_ flow: inout Flow) { flow.listed = flow.host.flatMap(lists) }
+    private func mark(_ flow: inout Flow) {
+        flow.listed = flow.host.flatMap(lists)
+        flow.service = services.find(host: flow.host, address: flow.ip, owner: flow.owner)
+    }
 
     /// Everything seen since watching started, without what was restored.
     public var watched: [Connection] { Array(connections.values) + history.filter { !$0.isRestored } }
@@ -443,6 +449,7 @@ public struct ConnectionTracker: Sendable {
         guard var item = connections[id] ?? past.map({ history[$0] }) else { return }
         let before = item.flow
         item.flow.apply(identity)
+        if item.flow.host == nil, item.flow.ip != before.ip { mark(&item.flow) }
         if item.flow.host != before.host {
             mark(&item.flow)
             if item.flow.listed?.isHarmful == true { harmful.append((clock, item.flow)) }

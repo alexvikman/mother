@@ -67,8 +67,8 @@ public struct HostList: Sendable {
     }
 
     /// FNV-1a, mixed once more as names are alike at the end.
-    private static func number(_ name: ArraySlice<UInt8>) -> UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+    static func number(_ name: some Sequence<UInt8>, seed: UInt64 = 0xcbf2_9ce4_8422_2325) -> UInt64 {
+        var h = seed
         for c in name { h = (h ^ UInt64(c)) &* 0x100_0000_01b3 }
         h = (h ^ h >> 33) &* 0xff51_afd7_ed55_8ccd
         return h ^ h >> 33

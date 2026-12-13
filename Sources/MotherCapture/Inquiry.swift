@@ -41,7 +41,7 @@ public final class Inquiry {
         var parameters: [(String, String, String)] = []
     }
 
-    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: list: (tracker, phishing, malware or harmful for the last two, when the user has turned lists on) owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP). "
+    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: list: (tracker, phishing, malware or harmful for the last two, when the user has turned lists on) kind: (what the destination is for: \(Kind.allCases.map(\.rawValue).joined(separator: ", "))) service: (who is at the other end, such as Datadog) owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP). "
         + "Every term has to match, ! leaves out, quotes hold spaces and /.../ is a regular expression. Example: process:safari !country:us"
 
     static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
@@ -52,9 +52,9 @@ public final class Inquiry {
                 + "steady calls home, shells with connections, open ports, visitors from the internet, and what starts by itself. Start here for questions such as "
                 + "\"have we been hacked?\". Each sign is a reason to look closer, not proof. Also says what cannot be seen."),
         Tool(name: "network_overview", title: "Overview of the network",
-             description: "What is going on right now and since watching started: busiest apps, countries, owners of networks, network interfaces, health, what is new, other devices on the local network and how much each network has been used this month."),
+             description: "What is going on right now and since watching started: busiest apps, what kinds of services they use, countries, owners of networks, network interfaces, health, what is new, other devices on the local network and how much each network has been used this month."),
         Tool(name: "list_connections", title: "List connections",
-             description: "Connections of apps on this Mac, open and ended, with destination, country, owner of the network, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
+             description: "Connections of apps on this Mac, open and ended, with destination, what it is for, country, owner of the network, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
              parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
                           ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
         Tool(name: "history", title: "Look back",
@@ -203,10 +203,13 @@ public final class Inquiry {
         }
         let countries = Dictionary(grouping: open.filter { !$0.flow.country.isEmpty }, by: \.flow.country).mapValues(\.count)
         let owners = Dictionary(grouping: open.filter { !$0.flow.owner.isEmpty }, by: { Self.clean($0.flow.owner) }).mapValues(\.count)
+        let kinds = Dictionary(grouping: open, by: { $0.flow.service?.kind.rawValue ?? ($0.flow.isNearby ? "local network" : "not known") }).mapValues(\.count)
         var answer: Object = [
             "now": ["down": Self.size(t.totalIn) + "/s", "up": Self.size(t.totalOut) + "/s", "open_connections": open.count],
             "busiest_apps": t.processes.values.sorted { ($1.total.sum, $0.name) < ($0.total.sum, $1.name) }.prefix(20).map(total),
             "open_connections_by_country": countries,
+            "open_connections_by_kind": kinds,
+            "kind_note": "What the destinations are mostly used for, going by their names. A guess, not a verdict on the connection",
             "open_connections_by_owner": owners,
             "owner_note": "Who runs the network that an address belongs to. Anyone can rent a server from the large ones",
             "country_note": "Where an address is registered, which for large services is often not where the server is",
@@ -327,6 +330,7 @@ public final class Inquiry {
             if !flow.owner.isEmpty { o["owner"] = flow.owner }
             if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
             if let longest = items.map(\.longest).max(), longest >= 3600 { o["longest_connection_hours"] = (longest / 360).rounded() / 10 }
+            if let service = flow.service { o["kind"] = service.kind.rawValue; if !service.name.isEmpty { o["service"] = service.name } }
             if let listed = flow.listed { o["list"] = Self.describe(listed) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
@@ -375,6 +379,7 @@ public final class Inquiry {
         if f.host != nil { o["address"] = f.remoteAddress }
         if !f.country.isEmpty { o["country"] = country(f, w) }
         if !f.owner.isEmpty { o["owner"] = f.owner }
+        if let service = f.service { o["kind"] = service.kind.rawValue; if !service.name.isEmpty { o["service"] = service.name } }
         if let listed = f.listed { o["list"] = Self.describe(listed) }
         if c.isStalled(at: w.tracker.clock) { o["note"] = "Waits for a receiver that is full" }
         if let encryption = f.encryption { o["encryption"] = encryption }

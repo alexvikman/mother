@@ -3,7 +3,7 @@ import MotherCore
 
 /// Connections as a file that other programs can read.
 public enum Export {
-    private static let columns = ["app", "process", "pid", "transport", "protocol", "host", "address", "port", "local_address", "local_port", "country", "owner", "list",
+    private static let columns = ["app", "process", "pid", "transport", "protocol", "host", "address", "port", "local_address", "local_port", "country", "owner", "service", "kind", "list",
                                   "encryption", "weak_encryption", "key_exchange", "encryption_failed", "opened_by", "state", "opened", "ended", "bytes_down", "bytes_up", "packets_in", "packets_out", "bytes_resent", "latency_ms"]
 
     /// Nil where something is not known.
@@ -12,7 +12,7 @@ public enum Export {
         func whole(_ value: Double) -> Int { Int(min(max(value, 0), 1e18)) }
         let f = c.flow, s = c.stats
         return [text(f.app), text(f.process), Int(f.pid), f.transport.rawValue, f.proto == .unknown ? nil : f.proto.rawValue, text(f.host), text(f.ip), f.port == 0 ? nil : Int(f.port),
-                text(f.localIP), Int(f.localPort), text(f.country), text(f.owner), f.listed?.rawValue, f.encryption, f.weakness, f.security?.keyExchange, f.refusal?.description, f.opener.map { $0 == .here ? "this Mac" : "the other side" }, c.stateName, Inquiry.time(c.openedOn), c.endedOn.map(Inquiry.time),
+                text(f.localIP), Int(f.localPort), text(f.country), text(f.owner), text(f.service?.name), f.service?.kind.rawValue, f.listed?.rawValue, f.encryption, f.weakness, f.security?.keyExchange, f.refusal?.description, f.opener.map { $0 == .here ? "this Mac" : "the other side" }, c.stateName, Inquiry.time(c.openedOn), c.endedOn.map(Inquiry.time),
                 whole(s.bytesIn), whole(s.bytesOut), whole(s.packetsIn), whole(s.packetsOut), whole(s.resentBytes), s.roundTrip.map { ($0 * 100).rounded() / 100 }]
     }
 

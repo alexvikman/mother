@@ -101,6 +101,17 @@ The owner, such as Cloudflare, Inc., is shown beside addresses that have no name
 
 Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
 
+### What traffic is for
+
+The column **Kind** says what a destination is mostly used for: telemetry, analytics, advertising, AI, development, communication, social media, music and video, games, file storage, work, sign-in, security, remote access, updates, system services, network services, content delivery, cloud hosting, finance, shopping, news, search or smart home. Details also says whose service it is, such as *Datadog, telemetry*. Group by it, or filter with `kind:telemetry` or `service:datadog`.
+
+It goes by the name, and all of it is looked up on this Mac in two files that come with the app:
+
+- `Resources/services.txt` is written by hand, and names the services that Mac apps often talk to. Add those you miss, and send them in.
+- `Resources/kinds.txt` has around 12,000 domains from [domain-list-community](https://github.com/v2fly/domain-list-community), with the MIT licence. `scripts/update-kinds.sh` makes it anew. Look through what has changed before you commit it.
+
+A name such as `telemetry.example.com` tells what it is for whoever it belongs to. Without a name, the owner of the network can be enough, as for Netflix, but for most addresses at Amazon or Cloudflare it only says where the server is. It is a guess about the service, not about what is in the connection, and says nothing about whether it is safe.
+
 ### Trackers and harmful sites
 
 Mother can mark names that are on public lists. Choose which to use in Settings. All are off until you turn them on.
@@ -226,7 +237,7 @@ The check looks for things that back doors tend to have in common: programs that
 
 | Key | View | Shows |
 |---|---|---|
-| `1` | Overview | Every connection, live, one by one or grouped by app, domain, owner or country, with system status and events beside it |
+| `1` | Overview | Every connection, live, one by one or grouped by app, kind, domain, owner or country, with system status and events beside it |
 | `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
@@ -248,7 +259,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `enter`, `esc` | Open, step back |
 | `b` | Block the selected connection or app, or change its rule |
 | `a` | Group, or show every connection again. `space` or `←` `→` opens and closes a group |
-| `A` | Group by app, domain, owner or country |
+| `A` | Group by app, kind, domain, owner or country |
 | `v` | Trace the route to the server |
 | `t` | Show or hide the history |
 | `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
@@ -284,6 +295,7 @@ Words are searched for everywhere. These fields narrow it down, and every term h
 | `proto:`, `state:` | For example `quic`, `reset` |
 | `country:`, `pid:` | Country code, process id |
 | `direction:` | `in` or `out`, for TCP: who opened the connection |
+| `kind:`, `service:` | What the destination is for, such as `ai` or `telemetry`, and who it belongs to, such as `openai` |
 | `owner:` | Who runs the network of the address, part of it is enough |
 | `list:` | `tracker`, `phishing` or `malware`, or `harmful` for both of the last two, if the lists are on |
 

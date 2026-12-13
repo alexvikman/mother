@@ -99,6 +99,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var place: Place
     /// What public lists say about the host. Missing when they say nothing, or are not used.
     public internal(set) var listed: Listed?
+    /// Who is at the other end and what for. Missing when it is not known.
+    public internal(set) var service: Service?
     public var country: String { place.country }
     public var owner: String { place.owner }
 
@@ -121,13 +123,14 @@ public struct Flow: Sendable, Identifiable, Equatable {
     }
 
     /// The same, with what was learned about it later.
-    public init(listed: Listed? = nil, id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
+    public init(listed: Listed? = nil, service: Service? = nil, id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
                 localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil) {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
                   localPort: localPort, country: country, owner: owner, path: path)
         self.security = security
         self.opener = opener
         self.listed = listed
+        self.service = service
     }
 
     mutating func apply(_ identity: Identity) {

@@ -493,6 +493,8 @@ enum About {
             link("ip-location-db", "https://github.com/sapics/ip-location-db")
             text.append(NSAttributedString(string: ", \(made.formatted(date: .abbreviated, time: .omitted))", attributes: plain))
         }
+        text.append(NSAttributedString(string: "\nKinds of services partly from ", attributes: plain))
+        link("domain-list-community", "https://github.com/v2fly/domain-list-community")
         let chosen = Lists.sources.filter { Preferences.lists.contains($0.id) }
         for (i, source) in chosen.enumerated() {
             text.append(NSAttributedString(string: i == 0 ? "\nTrackers and harmful sites from " : i == chosen.count - 1 ? " and " : ", ", attributes: plain))

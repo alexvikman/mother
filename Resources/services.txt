@@ -1,0 +1,476 @@
+# Services that programs on a Mac often talk to, and what they are for. Written by hand for Mother, and goes before what is in
+# kinds.txt. The most exact name wins, so a part of a company's domain can be something else than the rest.
+#
+# Name: domain domain …      Everything under a domain counts. With = before it, only the name itself.
+# The kinds are those in Kind.swift. Under [owners] is what a whole network is for, used when only an address is known.
+
+[telemetry]
+Datadog: datadoghq.com datadoghq.eu ddog-gov.com browser-intake-datadoghq.com browser-intake-datadoghq.eu browser-intake-us3-datadoghq.com browser-intake-us5-datadoghq.com browser-intake-ap1-datadoghq.com browser-intake-ap2-datadoghq.com
+Sentry: sentry.io sentry-cdn.com
+New Relic: newrelic.com nr-data.net
+Honeycomb: honeycomb.io
+Bugsnag: bugsnag.com
+Honeybadger: honeybadger.io
+Rollbar: rollbar.com
+Raygun: raygun.io raygun.com
+Splunk: splunkcloud.com signalfx.com
+Dynatrace: dynatrace.com live.dynatrace.com
+AppDynamics: appdynamics.com eum-appdynamics.com
+Grafana Cloud: grafana.net
+Elastic Cloud: elastic-cloud.com
+Better Stack: logs.betterstack.com betterstackdata.com logtail.com
+Loggly: loggly.com
+Papertrail: papertrailapp.com
+Sumo Logic: sumologic.com
+Logz.io: logz.io
+Axiom: axiom.co
+Instabug: instabug.com
+Embrace: emb-api.com
+BugSplat: bugsplat.com
+Backtrace: backtrace.io
+App Center: appcenter.ms
+TelemetryDeck: telemetrydeck.com
+Crashlytics: crashlytics.com crashlyticsreports-pa.googleapis.com firebase-settings.crashlytics.com
+Firebase: firebaselogging-pa.googleapis.com firebaselogging.googleapis.com firebaseinstallations.googleapis.com
+Microsoft: events.data.microsoft.com vortex.data.microsoft.com telemetry.microsoft.com watson.microsoft.com dc.services.visualstudio.com applicationinsights.azure.com applicationinsights.microsoft.com monitor.azure.com
+Apple: metrics.apple.com xp.apple.com metrics.icloud.com iphonesubmissions.apple.com radarsubmissions.apple.com diagassets.apple.com securemetrics.apple.com
+Mozilla: telemetry.mozilla.org crash-reports.mozilla.com crash-stats.mozilla.org
+Google: crash-reports.google.com clientcrashreport-pa.googleapis.com
+
+[analytics]
+Google Analytics: google-analytics.com analytics.google.com app-measurement.com
+Google Tag Manager: googletagmanager.com
+Segment: segment.io segment.com
+Mixpanel: mixpanel.com mxpnl.com
+Amplitude: amplitude.com
+PostHog: posthog.com
+Statsig: statsig.com statsigapi.net featuregates.org featureassets.org prodregistryv2.org
+LaunchDarkly: launchdarkly.com
+Split: split.io
+Optimizely: optimizely.com
+Heap: heapanalytics.com heap.io
+Hotjar: hotjar.com hotjar.io
+FullStory: fullstory.com
+LogRocket: logrocket.com logrocket.io lr-ingest.io lr-in-prod.com
+Plausible: plausible.io
+Fathom: usefathom.com
+Matomo: matomo.cloud
+Umami: umami.is
+Microsoft Clarity: clarity.ms
+Adobe Analytics: omtrdc.net 2o7.net demdex.net
+RudderStack: rudderstack.com rudderlabs.com
+Pendo: pendo.io
+Countly: count.ly
+Flurry: flurry.com
+Snowplow: snowplowanalytics.com
+Chartbeat: chartbeat.com chartbeat.net
+Comscore: scorecardresearch.com
+Cloudflare Web Analytics: cloudflareinsights.com
+Aptabase: aptabase.com
+Braze: braze.com braze.eu appboy.com
+OneSignal: onesignal.com
+Customer.io: customer.io customerioforms.com
+
+[advertising]
+Google Ads: doubleclick.net googlesyndication.com googleadservices.com adservice.google.com ads.google.com googletagservices.com 2mdn.net
+Meta: an.facebook.com
+Amazon Ads: amazon-adsystem.com
+Apple Ads: iadsdk.apple.com iad.apple.com iad-apis.apple.com
+Microsoft Advertising: bat.bing.com ads.microsoft.com adnxs.com
+AppsFlyer: appsflyer.com appsflyersdk.com
+Adjust: adjust.com adjust.io
+Branch: branch.io app.link
+Kochava: kochava.com
+Singular: singular.net
+AppLovin: applovin.com applvn.com
+Criteo: criteo.com criteo.net
+Taboola: taboola.com
+Outbrain: outbrain.com
+The Trade Desk: adsrvr.org
+Rubicon: rubiconproject.com
+PubMatic: pubmatic.com
+OpenX: openx.net
+LinkedIn Ads: ads.linkedin.com px.ads.linkedin.com
+TikTok Ads: analytics.tiktok.com ads.tiktok.com
+
+[ai]
+Anthropic: anthropic.com claude.ai claude.com claudeusercontent.com
+OpenAI: openai.com chatgpt.com oaistatic.com oaiusercontent.com sora.com
+Google Gemini: gemini.google.com generativelanguage.googleapis.com aiplatform.googleapis.com aistudio.google.com notebooklm.google.com
+GitHub Copilot: githubcopilot.com copilot-proxy.githubusercontent.com
+Microsoft Copilot: copilot.microsoft.com copilot.cloud.microsoft
+Cursor: cursor.sh cursor.com cursorapi.com
+Windsurf: codeium.com windsurf.com
+Perplexity: perplexity.ai
+Mistral: mistral.ai
+xAI: x.ai grok.com
+Groq: groq.com
+Hugging Face: huggingface.co hf.co
+Replicate: replicate.com
+OpenRouter: openrouter.ai
+Ollama: ollama.com ollama.ai
+LM Studio: lmstudio.ai
+ElevenLabs: elevenlabs.io
+Cohere: cohere.com cohere.ai
+DeepSeek: deepseek.com
+Together AI: together.ai together.xyz
+Midjourney: midjourney.com
+DeepL: deepl.com
+Grammarly: grammarly.com grammarly.io
+Zed: zed.dev
+
+[development]
+GitHub: github.com githubusercontent.com githubassets.com github.io ghcr.io github.dev
+GitLab: gitlab.com gitlab.io gitlab-static.net
+Bitbucket: bitbucket.org
+npm: npmjs.org npmjs.com
+Yarn: yarnpkg.com
+PyPI: pypi.org pythonhosted.org
+crates.io: crates.io rust-lang.org rustup.rs
+RubyGems: rubygems.org
+Go: golang.org go.dev
+Packagist: packagist.org
+Maven Central: maven.org maven.apache.org
+Gradle: gradle.org
+Homebrew: brew.sh
+Docker: docker.com docker.io
+JetBrains: jetbrains.com jetbrains.space
+Visual Studio Code: visualstudio.com vscode-cdn.net vscode.dev vscode-unpkg.net
+Postman: getpostman.com postman.com pstmn.io
+Stack Overflow: stackoverflow.com stackexchange.com sstatic.net
+Vercel: vercel.com vercel.app now.sh
+Netlify: netlify.com netlify.app
+Heroku: heroku.com herokuapp.com
+Supabase: supabase.co supabase.com
+Cloudflare Workers: workers.dev pages.dev
+CircleCI: circleci.com
+Expo: expo.dev expo.io
+CocoaPods: cocoapods.org
+Firebase: firebaseio.com firebase.googleapis.com firebase.google.com
+Laravel: laravel.com
+Figma: figma.com
+
+[communication]
+Slack: slack.com slack-edge.com slack-msgs.com slackb.com slack-imgs.com slack-files.com
+Microsoft Teams: teams.microsoft.com teams.live.com teams.cloud.microsoft skype.com
+Outlook: outlook.com outlook.office.com outlook.office365.com outlook.live.com hotmail.com
+Discord: discord.com discord.gg discordapp.com discordapp.net discord.media
+Zoom: zoom.us zoom.com zoomgov.com
+WhatsApp: whatsapp.com whatsapp.net
+Messenger: messenger.com
+Telegram: telegram.org t.me telegram.me
+Signal: signal.org whispersystems.org
+Webex: webex.com wbx2.com ciscospark.com
+Google Meet: meet.google.com
+Google Chat: chat.google.com
+Gmail: mail.google.com gmail.com =imap.gmail.com =smtp.gmail.com
+iCloud Mail: mail.me.com mail.icloud.com
+iMessage and FaceTime: ess.apple.com identity.ess.apple.com
+Proton Mail: mail.proton.me protonmail.com
+Fastmail: fastmail.com fastmailusercontent.com messagingengine.com
+Yahoo Mail: mail.yahoo.com
+Intercom: intercom.io intercom.com intercomcdn.com
+Zendesk: zendesk.com zdassets.com
+Twilio: twilio.com
+Pusher: pusher.com pusherapp.com
+Ably: ably.io ably.com ably-realtime.com
+
+[social]
+Facebook: facebook.com fbcdn.net fb.com facebook.net
+Instagram: instagram.com cdninstagram.com
+X: x.com twitter.com twimg.com t.co
+LinkedIn: linkedin.com licdn.com
+Reddit: reddit.com redd.it redditstatic.com redditmedia.com
+TikTok: tiktok.com tiktokcdn.com tiktokv.com
+Bluesky: bsky.app bsky.network
+Mastodon: mastodon.social mastodon.online
+Threads: threads.net threads.com
+Pinterest: pinterest.com pinimg.com
+Snapchat: snapchat.com sc-cdn.net
+Tumblr: tumblr.com
+
+[media]
+Spotify: spotify.com scdn.co spotifycdn.com spotifycdn.net
+YouTube: youtube.com googlevideo.com ytimg.com youtu.be youtubei.googleapis.com
+Apple Music and TV: itunes.apple.com music.apple.com tv.apple.com mzstatic.com aod.itunes.apple.com
+Apple Podcasts: podcasts.apple.com
+Netflix: netflix.com nflxvideo.net nflximg.net nflxso.net nflxext.com
+Disney+: disneyplus.com disney-plus.net dssott.com bamgrid.com
+Prime Video: primevideo.com aiv-cdn.net
+Max: max.com hbomax.com
+Twitch: twitch.tv ttvnw.net jtvnw.net
+Vimeo: vimeo.com vimeocdn.com
+SoundCloud: soundcloud.com sndcdn.com
+Tidal: tidal.com
+Deezer: deezer.com dzcdn.net
+Plex: plex.tv plex.direct
+Sonos: sonos.com
+SVT: svt.se svtplay.se svtstatic.se
+Sveriges Radio: sverigesradio.se sr.se
+TV4: tv4.se tv4play.se
+Viaplay: viaplay.com viaplay.se
+
+[games]
+Steam: steampowered.com steamcommunity.com steamcontent.com steamstatic.com steamserver.net steamusercontent.com
+Epic Games: epicgames.com epicgames.dev unrealengine.com
+Game Center: gc.apple.com
+Xbox: xboxlive.com xbox.com
+PlayStation: playstation.com playstation.net
+Nintendo: nintendo.com nintendo.net
+Battle.net: battle.net blizzard.com
+Riot Games: riotgames.com riotcdn.net leagueoflegends.com
+Roblox: roblox.com rbxcdn.com
+Minecraft: minecraft.net mojang.com minecraftservices.com
+EA: ea.com origin.com
+Ubisoft: ubisoft.com ubi.com
+GOG: gog.com
+GeForce Now: nvidiagrid.net
+
+[storage]
+iCloud: icloud.com icloud-content.com
+Dropbox: dropbox.com dropboxapi.com dropboxstatic.com dropboxusercontent.com dropbox-dns.com
+Google Drive: drive.google.com drive.usercontent.google.com
+OneDrive: onedrive.com onedrive.live.com 1drv.com 1drv.ms livefilestore.com
+SharePoint: sharepoint.com sharepointonline.com
+Box: box.com boxcdn.net boxcloud.com
+Backblaze: backblaze.com backblazeb2.com
+WeTransfer: wetransfer.com wetransfer.net
+Proton Drive: drive.proton.me
+pCloud: pcloud.com
+Mega: mega.nz mega.co.nz mega.io
+Arq: arqbackup.com
+Carbonite: carbonite.com
+
+[work]
+Microsoft 365: office.com office.net office365.com microsoft365.com cloud.microsoft
+Google Docs: docs.google.com sheets.google.com slides.google.com
+Google Calendar: calendar.google.com calendar-pa.googleapis.com
+Notion: notion.so notion.com notion.site notion-static.com notionusercontent.com
+Atlassian: atlassian.com atlassian.net atl-paas.net jira.com trello.com
+Linear: linear.app
+Asana: asana.com
+Monday: monday.com
+ClickUp: clickup.com
+Todoist: todoist.com doist.com todoist.net
+Things: culturedcode.com
+Evernote: evernote.com
+Obsidian: obsidian.md
+Airtable: airtable.com
+Miro: miro.com realtimeboard.com
+Canva: canva.com
+Adobe: adobe.com adobe.io adobelogin.com adobecc.com typekit.net
+Salesforce: salesforce.com force.com
+HubSpot: hubspot.com hubapi.com hsforms.com
+Calendly: calendly.com
+Zapier: zapier.com
+Raycast: raycast.com
+Fortnox: fortnox.se
+
+[identity]
+Apple: appleid.apple.com idmsa.apple.com gsa.apple.com account.apple.com appleid.cdn-apple.com
+Google: accounts.google.com oauth2.googleapis.com securetoken.googleapis.com identitytoolkit.googleapis.com
+Microsoft: login.microsoftonline.com login.live.com login.windows.net login.microsoft.com msauth.net msftauth.net aadcdn.msftauth.net account.live.com
+Okta: okta.com oktacdn.com okta-emea.com
+Auth0: auth0.com
+Clerk: clerk.com clerk.dev clerk.accounts.dev
+WorkOS: workos.com
+Duo: duosecurity.com
+BankID: bankid.com
+
+[security]
+1Password: 1password.com 1password.eu 1password.ca 1passwordservices.com 1passwordusercontent.com agilebits.com
+Bitwarden: bitwarden.com bitwarden.net bitwarden.eu
+LastPass: lastpass.com
+Dashlane: dashlane.com
+Certificates: ocsp.apple.com ocsp2.apple.com crl.apple.com valid.apple.com certs.apple.com lencr.org letsencrypt.org digicert.com sectigo.com usertrust.com globalsign.com globalsign.net entrust.net pki.goog amazontrust.com identrust.com comodoca.com ocsp.verisign.com
+Google Safe Browsing: safebrowsing.googleapis.com safebrowsing.google.com
+Apple Safe Browsing: token.safebrowsing.apple safebrowsing.apple
+Mullvad: mullvad.net
+NordVPN: nordvpn.com
+Proton: proton.me protonvpn.com protonvpn.net
+ExpressVPN: expressvpn.com
+iCloud Private Relay: mask.icloud.com mask-h2.icloud.com mask-api.icloud.com
+CrowdStrike: crowdstrike.com cloudsink.net
+SentinelOne: sentinelone.net
+Jamf: jamf.com jamfcloud.com
+Malwarebytes: malwarebytes.com mwbsys.com
+hCaptcha: hcaptcha.com
+reCAPTCHA: recaptcha.net
+Cloudflare Turnstile: challenges.cloudflare.com
+Objective-See: objective-see.com objective-see.org
+
+[remote]
+TeamViewer: teamviewer.com
+AnyDesk: anydesk.com net.anydesk.com
+RustDesk: rustdesk.com
+Splashtop: splashtop.com
+LogMeIn: logmein.com logmeininc.com gotomypc.com
+Screens: edovia.com
+Chrome Remote Desktop: remotedesktop.google.com remotedesktop-pa.googleapis.com
+Tailscale: tailscale.com tailscale.io ts.net
+ZeroTier: zerotier.com
+ngrok: ngrok.com ngrok.io ngrok-agent.com ngrok-free.app
+Cloudflare Tunnel: argotunnel.com trycloudflare.com cfargotunnel.com
+Parsec: parsec.app parsecgaming.com
+
+[updates]
+macOS updates: swcdn.apple.com swscan.apple.com swdist.apple.com swdownload.apple.com updates.cdn-apple.com updates-http.cdn-apple.com mesu.apple.com gdmf.apple.com gs.apple.com gg.apple.com skl.apple.com xp-cdn.apple.com oscdn.apple.com osrecovery.apple.com appldnld.apple.com
+App Store: apps.apple.com itunesconnect.apple.com buy.itunes.apple.com amp-api.apps.apple.com amp-api-edge.apps.apple.com osxapps.itunes.apple.com iosapps.itunes.apple.com
+Google updates: update.googleapis.com dl.google.com tools.google.com clients2.google.com clients2.googleusercontent.com edgedl.me.gvt1.com redirector.gvt1.com gvt1.com
+Mozilla: aus5.mozilla.org download.mozilla.org download-installer.cdn.mozilla.net addons.mozilla.org
+Microsoft updates: officecdn.microsoft.com officecdn-microsoft-com.akamaized.net officecdnmac.microsoft.com update.microsoft.com windowsupdate.com delivery.mp.microsoft.com msedge.api.cdp.microsoft.com
+Setapp: setapp.com
+MacUpdater: corecode.io
+
+[system]
+Apple: apple.com cdn-apple.com aaplimg.com apple-cloudkit.com apple-dns.net apple.news
+Apple push notifications: push.apple.com
+Find My: fmip.icloud.com fmf.icloud.com
+iCloud: gateway.icloud.com
+Apple Maps: ls.apple.com gspe1-ssl.ls.apple.com apple-mapkit.com
+Apple Weather: weatherkit.apple.com weather-data.apple.com
+Siri: guzzoni.apple.com smoot.apple.com siri.apple.com
+Apple captive portal check: captive.apple.com
+Microsoft: microsoft.com windows.com windows.net live.com msn.com
+Google: google.com googleapis.com googleusercontent.com gstatic.com
+Google push notifications: mtalk.google.com fcm.googleapis.com
+Mozilla: mozilla.org mozilla.com mozilla.net firefox.com mozgcp.net
+
+[network]
+Apple time: time.apple.com time.euro.apple.com
+Network time: ntp.org time.google.com time.cloudflare.com time.windows.com time.nist.gov ntp.se
+Cloudflare DNS: cloudflare-dns.com one.one.one.one =1.1.1.1 =1.0.0.1 =2606:4700:4700::1111 =2606:4700:4700::1001
+Google DNS: dns.google =8.8.8.8 =8.8.4.4 =2001:4860:4860::8888 =2001:4860:4860::8844
+Quad9: quad9.net =9.9.9.9 =149.112.112.112 =2620:fe::fe =2620:fe::9
+NextDNS: nextdns.io
+AdGuard DNS: adguard-dns.com
+Speedtest: speedtest.net ooklaserver.net
+Fast.com: fast.com
+ipify: ipify.org
+ipinfo: ipinfo.io
+ifconfig: ifconfig.me ifconfig.co icanhazip.com
+
+[delivery]
+Cloudflare: cloudflare.com cloudflare.net cdnjs.com cdnjs.cloudflare.com
+CloudFront: cloudfront.net
+Akamai: akamai.net akamaized.net akamaiedge.net akamaihd.net akadns.net edgekey.net edgesuite.net akamaitechnologies.com
+Fastly: fastly.net fastlylb.net fastly.com fastly-edge.com
+jsDelivr: jsdelivr.net
+unpkg: unpkg.com
+Bunny: b-cdn.net bunnycdn.com bunny.net
+KeyCDN: kxcdn.com
+CDN77: cdn77.org cdn77.com
+Edgio: edgecastcdn.net llnwd.net
+Azure CDN: azureedge.net azurefd.net
+Google static content: fonts.gstatic.com fonts.googleapis.com
+Imgix: imgix.net
+Cloudinary: cloudinary.com
+
+[cloud]
+Amazon Web Services: amazonaws.com aws.amazon.com awsstatic.com awsglobalaccelerator.com on.aws
+Google Cloud: run.app cloudfunctions.net appspot.com cloud.google.com storage.googleapis.com
+Microsoft Azure: azure.com azurewebsites.net azure-api.net cloudapp.net cloudapp.azure.com trafficmanager.net core.windows.net azure.net
+DigitalOcean: digitalocean.com digitaloceanspaces.com ondigitalocean.app
+Hetzner: hetzner.com hetzner.de hetzner.cloud your-server.de
+Fly.io: fly.dev fly.io
+Render: render.com onrender.com
+Railway: railway.app
+Linode: linode.com linodeobjects.com
+OVH: ovh.net ovh.com ovhcloud.com
+Oracle Cloud: oraclecloud.com
+
+[finance]
+Stripe: stripe.com stripe.network stripecdn.com
+PayPal: paypal.com paypalobjects.com
+Klarna: klarna.com klarna.net klarnacdn.net
+Swish: swish.nu
+Apple Pay: apple-pay-gateway.apple.com smp-device-content.apple.com nc-pod1-smp-device.apple.com
+Wise: wise.com
+Revolut: revolut.com
+Paddle: paddle.com
+Coinbase: coinbase.com
+Binance: binance.com
+Avanza: avanza.se
+Nordnet: nordnet.se
+Swedbank: swedbank.se
+SEB: seb.se
+Nordea: nordea.se nordea.com
+Handelsbanken: handelsbanken.se
+
+[shopping]
+Amazon: amazon.com amazon.se amazon.de amazon.co.uk media-amazon.com ssl-images-amazon.com
+eBay: ebay.com ebaystatic.com ebayimg.com
+Shopify: shopify.com myshopify.com shopifycdn.com shopifysvc.com
+IKEA: ikea.com
+Blocket: blocket.se
+Tradera: tradera.com tradera.net
+Temu: temu.com
+AliExpress: aliexpress.com
+
+[news]
+Aftonbladet: aftonbladet.se
+Dagens Nyheter: dn.se
+Svenska Dagbladet: svd.se
+Expressen: expressen.se
+Feedly: feedly.com
+Substack: substack.com
+Medium: medium.com
+
+[search]
+Google Search: =www.google.com =google.com =www.google.se =google.se suggestqueries.google.com
+Bing: bing.com bing.net
+DuckDuckGo: duckduckgo.com
+Kagi: kagi.com
+Ecosia: ecosia.org
+Brave Search: search.brave.com
+
+[home]
+Philips Hue: meethue.com
+IKEA Dirigera: dirigera.com
+Nest: nest.com smartdevicemanagement.googleapis.com
+Ring: ring.com
+Tuya: tuya.com tuyaus.com tuyaeu.com
+Shelly: shelly.cloud
+Home Assistant: home-assistant.io nabucasa.com
+Homey: homey.app athom.com
+Tibber: tibber.com
+Netatmo: netatmo.com netatmo.net
+Tado: tado.com
+
+[owners]
+# The owner of the network exactly as it is registered = name, kind. Only those whose servers are all for much the same.
+Datadog, Inc. = Datadog, telemetry
+Cloudflare, Inc. = Cloudflare, delivery
+Fastly, Inc. = Fastly, delivery
+Akamai Technologies, Inc. = Akamai, delivery
+Akamai International B.V. = Akamai, delivery
+Datacamp Limited = CDN77, delivery
+Amazon.com, Inc. = Amazon Web Services, cloud
+Amazon Technologies, Inc. = Amazon Web Services, cloud
+Amazon Web Services, Inc. = Amazon Web Services, cloud
+Microsoft Corporation = Microsoft, cloud
+DigitalOcean, LLC = DigitalOcean, cloud
+Hetzner Online GmbH = Hetzner, cloud
+Oracle Corporation = Oracle Cloud, cloud
+Linode, LLC = Linode, cloud
+Akamai Connected Cloud = Linode, cloud
+Anthropic, PBC = Anthropic, ai
+OpenAI OpCo, LLC = OpenAI, ai
+GitHub, Inc. = GitHub, development
+Facebook, Inc. = Meta, social
+Meta Platforms, Inc. = Meta, social
+Twitter Inc. = X, social
+Telegram Messenger Inc = Telegram, communication
+Cisco Webex LLC = Webex, communication
+Zoom Video Communications, Inc = Zoom, communication
+Netflix Streaming Services Inc. = Netflix, media
+Valve Corporation = Steam, games
+Riot Games, Inc = Riot Games, games
+Blizzard Entertainment, Inc = Battle.net, games
+Dropbox, Inc. = Dropbox, storage
+Apple Inc. = Apple, system
+Tailscale Inc. = Tailscale, remote
+Quad9 = Quad9, network
+Quad9 Stiftung = Quad9, network
+NextDNS, Inc. = NextDNS, network
+Cisco OpenDNS, LLC = OpenDNS, network

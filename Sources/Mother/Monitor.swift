@@ -32,7 +32,7 @@ enum TableLine {
 
 /// What the connections in Overview are folded by.
 enum Grouping: CaseIterable {
-    case app, domain, owner, country
+    case app, kind, domain, owner, country
     var title: String { "\(self)".capitalized }
 }
 
@@ -52,9 +52,12 @@ struct ConnectionGroup {
     var open = 0, tcp = 0, blocked = 0
     var resent = 0.0
     var isHeld = false
+    /// What they are for, as far as that is known.
+    var kinds: Set<Kind> = []
 
     mutating func add(_ c: Connection) {
         members.append(c)
+        if let service = c.flow.service { kinds.insert(service.kind) }
         rate += Usage(down: c.stats.rateIn, up: c.stats.rateOut)
         resent += c.stats.resentBytes
         if c.isOpen { open += 1 }
@@ -234,6 +237,7 @@ final class Monitor {
             live.leastLatency = capture?.leastLatency ?? [:]
             live.lists = { Lists.standard.look(up: $0) }
         }
+        live.services = .standard
         rebuild()
     }
 
@@ -658,6 +662,7 @@ final class Monitor {
         }
         switch grouping {
         case .app: return f.app
+        case .kind: return f.service?.kind.title ?? (f.isNearby ? "Local network" : "Not known")
         case .domain:
             if let host = f.host { return named(host) { TargetResolver.baseDomain(host) } }
             return f.isNearby ? "Local network" : "No domain name"
