@@ -2,6 +2,21 @@ import Testing
 @testable import MotherCore
 
 @Suite struct RuleTests {
+    @Test func aFilterGivesUpInTime() {
+        func item(_ host: String) -> Connection {
+            var t = ConnectionTracker(step: 1)
+            t.handle(.opened(Flow(id: 1, app: "App", pid: 7, host: host, ip: "9.9.9.9", port: 443)))
+            return t.connection(1)!
+        }
+        let evil = ConnectionFilter("host:/^(a+)+$/"), name = item(String(repeating: "a", count: 60) + ".example"), start = ContinuousClock.now
+        #expect(evil.issue == nil)
+        for _ in 0..<100 { #expect(!evil.matches(name)) }
+        #expect(ContinuousClock.now - start < .seconds(5) && evil.issue?.contains("too long") == true)
+        let good = ConnectionFilter("host:/^a+\\.example$/")
+        for _ in 0..<10_000 { _ = good.matches(name) }
+        #expect(good.matches(name) && good.issue == nil)
+    }
+
     @Test func hostRuleCoversSubdomainsOnly() {
         var rules = RuleStore()
         rules.set(RuleTarget(host: "facebook.com"), .block)

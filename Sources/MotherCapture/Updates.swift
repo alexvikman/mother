@@ -21,7 +21,7 @@ public enum Updates {
     public struct Problem: LocalizedError, Equatable {
         public let text: String
         public var errorDescription: String? { text }
-        init(_ text: String) { self.text = text }
+        public init(_ text: String) { self.text = text }
     }
 
     public struct Release: Sendable, Equatable {
@@ -115,7 +115,7 @@ public enum Updates {
         try await install(release, over: app, fetch: Download.fetch, progress: progress)
     }
 
-    static func install(_ release: Release, over app: URL, fetch: Fetch, progress: @escaping @Sendable (Double) -> Void) async throws {
+    static func install(_ release: Release, over app: URL, keys: [String] = keys, proofFile: String = Fingerprint.Proof.standard, fetch: Fetch, progress: @escaping @Sendable (Double) -> Void) async throws {
         if let obstacle = obstacle(app) { throw Problem(obstacle) }
         let data = try await fetch(file(archive(release.version), of: release.version), mostArchive, progress)
         guard hex(data) == release.checksum else { throw Problem("What was downloaded is not what was released. Nothing has been changed.") }
@@ -134,7 +134,19 @@ public enum Updates {
         ditto.waitUntilExit()
         guard ditto.terminationStatus == 0 else { throw Problem("The new version could not be unpacked. Nothing has been changed.") }
         try check(new, is: release.version, like: app)
+        // Without it, the new version asks for the password.
+        let proof = await proof(of: new, release.version, keys: keys, fetch: fetch)
         _ = try files.replaceItemAt(app, withItemAt: new, options: .usingNewMetadataOnly)
+        try? proof?.save(proofFile)
+    }
+
+    /// The signature that tells the helper to let the new version in, if it is good.
+    static func proof(of app: URL, _ version: String, keys: [String], fetch: Fetch) async -> Fingerprint.Proof? {
+        guard let fingerprint = Fingerprint.of(app), let data = try? await fetch(file("FINGERPRINT.sig", of: version), mostText, { _ in }) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        guard SSHSignature.isValid(text, for: Data(Fingerprint.statement(version, fingerprint).utf8), namespace: Fingerprint.namespace, keys: keys),
+              let signature = SSHSignature.bare(text) else { return nil }
+        return Fingerprint.Proof(version: version, signature: signature)
     }
 
     /// That the app is whole, and is the one it should be.
@@ -205,6 +217,12 @@ enum SSHSignature {
         return Data(base64Encoded: String(parts[1])).flatMap(key)
     }
 
+    /// The last 64 bytes, which are the signature itself.
+    static func bare(_ armored: String) -> Data? {
+        let text = armored.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
+        return Data(base64Encoded: text).flatMap { $0.count > 64 ? Data($0.suffix(64)) : nil }
+    }
+
     static func isValid(_ armored: String, for message: Data, namespace: String, keys: [String]) -> Bool {
         let text = armored.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
         guard let all = Data(base64Encoded: text), all.starts(with: Data("SSHSIG".utf8)) else { return false }
@@ -238,8 +256,8 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     @Sendable static func fetch(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 30
-        // GitHub wants a name. Which version this is, is nobody's business.
-        settings.httpAdditionalHeaders = ["User-Agent": "Mother"]
+        // GitHub wants a name. Which version this is, and which language the Mac speaks, is nobody's business.
+        settings.httpAdditionalHeaders = ["User-Agent": "Mother", "Accept-Language": "en"]
         let download = Download(most, progress), session = URLSession(configuration: settings, delegate: download, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let task = session.dataTask(with: url)

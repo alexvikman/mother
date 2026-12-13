@@ -1,5 +1,6 @@
-# Publishes a release when a tag such as v0.2.0 is pushed: Mother.app in a zip, what has changed (RELEASE_NOTES.md), the
-# checksums of both (SHA256SUMS) with a signature (SHA256SUMS.sig), and proof on GitHub of how they were built
+# Publishes a release when a tag such as v0.2.0 is pushed: Mother.app in a zip, what has changed (RELEASE_NOTES.md), what the
+# helper knows this build by (FINGERPRINT) with a signature, so that it lets an updated Mother in without the password, the
+# checksums of all (SHA256SUMS) with a signature (SHA256SUMS.sig), and proof on GitHub of how they were built
 # (`gh attestation verify <file> -R alexvikman/mother`). Mother updates itself from here.
 #
 # What is built and what is signed are kept apart: the job that runs the code has no secrets and a token that can only
@@ -59,6 +60,7 @@ jobs:
           codesign --verify --deep --strict build/Mother.app
           mkdir dist
           ditto -c -k --keepParent build/Mother.app "dist/Mother-$VERSION.zip"
+          echo "Mother $VERSION $(codesign -dvvv build/Mother.app 2>&1 | sed -n 's/^CDHash=//p')" > dist/FINGERPRINT
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,17 +109,22 @@ jobs:
       - name: Sign
         env:
           KEY: ${{ secrets.MOTHER_RELEASE_KEY }}
+          TAG: ${{ github.ref_name }}
         run: |
           [ -n "$KEY" ] || { echo "There is no MOTHER_RELEASE_KEY in the environment release. Run scripts/release-key.sh."; exit 1; }
-          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          # One line, about this version, or the key would sign whatever the build came up with.
+          [ "$(wc -l < dist/FINGERPRINT)" = 1 ] && grep -qxE "Mother ${TAG#v} [0-9a-f]{40}" dist/FINGERPRINT || { echo "FINGERPRINT is wrong"; cat dist/FINGERPRINT; exit 1; }
           umask 077
           trap 'rm -f "$RUNNER_TEMP/key"' EXIT
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n mother-fingerprint dist/FINGERPRINT
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS && cat SHA256SUMS)
           ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n mother-release dist/SHA256SUMS
           rm -f "$RUNNER_TEMP/key"
           # With the keys that this very version trusts, or it could never be updated from.
           grep -oE '"ssh-ed25519 [A-Za-z0-9+/=]+[^"]*"' Sources/MotherCapture/Updates.swift | tr -d '"' | sed 's/^/mother-release /' > "$RUNNER_TEMP/signers"
           ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I mother-release -n mother-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I mother-release -n mother-fingerprint -s dist/FINGERPRINT.sig < dist/FINGERPRINT
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

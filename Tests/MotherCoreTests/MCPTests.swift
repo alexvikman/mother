@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import MotherCapture
@@ -88,15 +89,20 @@ import Testing
     @Test func asksTheMotherThatIsOpen() throws {
         let path = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))/ask.sock", w = watch()
         #expect(InquiryDesk.ask(path, "network_overview", [:]) == nil)
-        let desk = try #require(InquiryDesk(path: path, inquiry: Inquiry { [] }) { w })
+        let sealer = Sealer(SymmetricKey(size: .bits256)), claude = Asker(identity: "team:X:claude", name: "claude", signature: "", pid: 7, session: 1), permits = Permits { _ in true }
+        func make() -> InquiryDesk? { InquiryDesk(path: path, inquiry: Inquiry { [] }, permits: permits, key: { sealer }) { w } }
+        func ask(_ tool: String, _ arguments: [String: Any]) -> Result<String, Inquiry.Mistake>? { InquiryDesk.ask(path, tool, arguments, sealer: sealer, asker: claude) }
+        _ = permits.look(claude)
+        permits.answer(claude, true)
+        let desk = try #require(make())
         defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) } }
-        for _ in 0..<3 { #expect(try #require(InquiryDesk.ask(path, "list_connections", ["filter": "mail"])).get().contains("mail.test")) }
-        #expect(throws: Inquiry.Mistake.self) { try #require(InquiryDesk.ask(path, "list_connections", ["limit": -1])).get() }
+        for _ in 0..<3 { #expect(try #require(ask("list_connections", ["filter": "mail"])).get().contains("mail.test")) }
+        #expect(throws: Inquiry.Mistake.self) { try #require(ask("list_connections", ["limit": -1])).get() }
         // Another Mother does not take its place.
-        #expect(InquiryDesk(path: path, inquiry: Inquiry { [] }) { w } == nil)
+        #expect(make() == nil)
         // Someone who hangs up without asking does not stop the next.
         _ = LocalSocket.connect(path)
-        #expect(InquiryDesk.ask(path, "network_overview", [:]) != nil)
+        #expect(try #require(ask("network_overview", [:])).get().contains("a test"))
         let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
         #expect(mode == 0o600)
     }

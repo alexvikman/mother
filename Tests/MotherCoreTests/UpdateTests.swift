@@ -138,6 +138,24 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path) == ["Mother.app"], "Nothing is left behind")
     }
 
+    /// So that the helper lets the new version in without the password.
+    @Test func bringsProofOfTheNewVersion() async throws {
+        let shop = try Workshop(), ours = try shop.key("ours"), file = shop.folder.appending(path: "proof").path
+        _ = try shop.key("other")
+        let app = try shop.app("Applications", version: "0.1.0", says: "old"), new = try shop.app("new", version: "0.2.0", says: "new"), data = try shop.zip(new)
+        let fingerprint = try #require(Fingerprint.of(new)), statement = Data(Fingerprint.statement("0.2.0", fingerprint).utf8)
+        func proof(_ signature: Data?) async -> Fingerprint.Proof? {
+            await Updates.proof(of: new, "0.2.0", keys: [ours], fetch: Self.github("", signature.map { ["FINGERPRINT.sig": $0] } ?? [:]))
+        }
+        #expect(await proof(nil) == nil)
+        #expect(await proof(try shop.sign(statement, with: "other", for: Fingerprint.namespace)) == nil)
+        #expect(await proof(try shop.sign(statement, with: "ours")) == nil, "Signed for something else")
+        #expect(await proof(try shop.sign(Data(Fingerprint.statement("0.2.0", "ab").utf8), with: "ours", for: Fingerprint.namespace)) == nil, "Another program")
+        let good = try shop.sign(statement, with: "ours", for: Fingerprint.namespace)
+        try await Updates.install(.init(version: "0.2.0", notes: "", checksum: Updates.hex(data)), over: app, keys: [ours], proofFile: file, fetch: Self.github("", ["Mother-0.2.0.zip": data, "FINGERPRINT.sig": good])) { _ in }
+        #expect(Fingerprint.of(app) == fingerprint && Fingerprint.Proof.saved(file, for: "0.2.0")?.count == 128)
+    }
+
     @Test func knowsWhenItCannotBeReplaced() {
         #expect(Updates.obstacle(URL(filePath: "/private/var/folders/x/AppTranslocation/y/d/Mother.app")) != nil)
         #expect(Updates.obstacle(URL(filePath: "/System/Applications/Mother.app")) != nil)

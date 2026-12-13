@@ -6,11 +6,11 @@ import Testing
 
 @Suite struct ArchiveTests {
     private final class Keys: @unchecked Sendable {
-        var key: SymmetricKey?, isRefused = false
+        var key: SymmetricKey?, isRefused = false, isCertain = false
         var store: KeyStore {
             KeyStore {
                 if self.isRefused { throw KeyStore.Refused() }
-                return self.key
+                return self.key.map { KeyStore.Found(key: $0, isCertain: self.isCertain) }
             } make: { self.key = SymmetricKey(size: .bits256); return self.key! }
         }
     }
@@ -71,7 +71,6 @@ import Testing
         t.handle(.opened(flow(1)))
         a.add(DNSAnswer(host: "asked.example", outcome: .ok, latency: 3, server: "1.1.1.1", addresses: ["4.4.4.4"]), at: now)
         a.save(t, open: true)
-        a.remember(Asker(identity: "team:X:claude", name: "claude", signature: ""), mayRead: true)
         #expect(a.finish(seconds: 10))
         for file in try FileManager.default.contentsOfDirectory(atPath: folder) {
             let data = try Data(contentsOf: URL(filePath: folder + "/" + file))
@@ -178,14 +177,12 @@ import Testing
         var t = tracker(at: now)
         t.handle(.opened(flow(1)))
         a.save(t, open: true)
-        a.remember(Asker(identity: "x", name: "x", signature: ""), mayRead: true)
         #expect(a.finish(seconds: 10))
         let old = try #require(keys.key)
         a.erase()
         #expect(a.finish(seconds: 10) && a.trouble == nil)
         #expect(keys.key != old)
         #expect(try all(reader()).isEmpty)
-        #expect(try reader().askers.isEmpty)
         t.clear()
         a.save(t, open: true)
         #expect(a.finish(seconds: 10))
@@ -224,24 +221,85 @@ import Testing
         #expect(try all(reader()).count == 1)
     }
 
-    @Test func onlyThoseAllowedMayRead() throws {
+    @Test func aYesLastsAsLongAsTheProgram() {
+        final class Running: @unchecked Sendable { var ended: Set<UInt64> = [] }
+        let running = Running(), permits = Permits { !running.ended.contains($0.session) }
+        func claude(_ session: UInt64) -> Asker { Asker(identity: "team:X:claude", name: "claude", signature: "", pid: 7, session: session) }
+        #expect(permits.look(claude(1)) == .waiting && permits.look(claude(1)) == .waiting && permits.answered.isEmpty)
+        permits.answer(claude(1), true)
+        #expect(permits.look(claude(1)) == .yes && permits.look(claude(2)) == .waiting, "Another session of the same program has to ask too")
+        permits.answer(claude(2), false)
+        #expect(permits.look(claude(2)) == .no && permits.answered.map(\.id) == [1, 2])
+        running.ended = [1]
+        #expect(permits.answered.map(\.id) == [2])
+        running.ended = []
+        #expect(permits.look(claude(1)) == .waiting, "It is not remembered")
+        // Nobody can fill the window with questions.
+        for i in 10..<12 { #expect(permits.look(claude(UInt64(i))) == .waiting) }
+        #expect(permits.look(claude(20)) == nil && permits.look(claude(2)) == .no)
+        permits.answer(claude(30), true)
+        #expect(!permits.answered.contains { $0.id == 30 }, "Only those that have asked")
+        permits.forgetAll()
+        #expect(permits.answered.isEmpty && permits.look(claude(2)) == .waiting)
+        #expect(!claude(1).isRunning)
+    }
+
+    @Test func theHelperTakesOverTheKey() throws {
         defer { clean() }
-        let a = archive(), claude = Asker(identity: "team:X:claude", name: "claude", signature: ""), other = Asker(identity: "file:1234", name: "claude", signature: "")
-        a.remember(claude, mayRead: true)
-        #expect(a.finish(seconds: 10))
-        #expect(try reader().mayRead(claude) == true)
-        #expect(try reader().mayRead(other) == nil, "A name is not enough")
-        a.remember(claude, mayRead: false)
-        #expect(a.finish(seconds: 10))
-        #expect(try reader().mayRead(claude) == false)
-        // Someone who writes yes without the key gets nowhere.
-        let forger = Sealer(SymmetricKey(size: .bits256)), file = try Database(path)
-        try file.run("INSERT INTO askers VALUES(?, ?)", [.data(Sealer(keys.key!).mark([other.identity], "askers")), .data(forger.close([other.identity, "claude", "yes"], "askers"))])
-        #expect(try reader().mayRead(other) == nil)
-        #expect(try reader().askers.map { "\($0.key.name) \($0.value)" } == ["claude false"])
-        a.forget(claude)
-        #expect(a.finish(seconds: 10))
-        #expect(try reader().mayRead(claude) == nil)
+        final class Place: @unchecked Sendable { var helper: HelperDoor.Reply = .noHelper, keychain: SymmetricKey?, isWithHelper = false }
+        let place = Place()
+        func kept(_ reply: HelperDoor.Reply) -> Data? { if case .key(let key) = reply { key } else { nil } }
+        func data(_ key: SymmetricKey?) -> Data? { key?.withUnsafeBytes { Data($0) } }
+        func archive(_ session: Int64) -> Archive {
+            let store = KeyStore(keychain: .init(find: { place.keychain }, put: { place.keychain = $0 }, remove: { place.keychain = nil }), isWithHelper: { place.isWithHelper }, remember: { place.isWithHelper = $0 }) { want in
+                switch (want, place.helper) {
+                case (.renew, .none), (.renew, .key): place.helper = .key(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+                case (.keep(let key), .none): place.helper = .key(key)
+                default: break
+                }
+                return place.helper
+            }
+            return Archive(path: path, keys: store, session: session) { _ in .adHoc }
+        }
+        func save(_ a: Archive, _ id: UInt64) { var t = tracker(at: now); t.handle(.opened(flow(id, localPort: 50_000 + UInt16(id)))); a.save(t, open: true) }
+        func count(_ a: Archive) throws -> Int? { try a.reader().map { try all($0).count } }
+        // Without a helper, the key is in the keychain.
+        let first = archive(1)
+        save(first, 1)
+        #expect(first.finish(seconds: 10) && first.trouble == nil && place.keychain != nil && !place.isWithHelper)
+        let key = data(place.keychain)
+        // The helper is installed while Mother runs, and takes care of the same key.
+        place.helper = .none
+        first.helperIsReady()
+        #expect(first.finish(seconds: 10) && kept(place.helper) == key && place.keychain == nil && place.isWithHelper)
+        let second = archive(2)
+        save(second, 2)
+        #expect(try second.finish(seconds: 10) && count(second) == 2 && !second.isLost)
+        // Nothing is thrown away while the helper does not answer, or takes this Mother for another.
+        for reply in [HelperDoor.Reply.stranger, .trouble("x"), .noHelper] {
+            let before = place.helper
+            place.helper = reply
+            let third = archive(3)
+            #expect(third.finish(seconds: 10) && third.trouble != nil && !third.isLost && third.reader() == nil)
+            place.helper = before
+            third.helperIsReady()
+            #expect(try third.finish(seconds: 10) && third.trouble == nil && count(third) == 2)
+        }
+        // Someone puts both a key and a file of their own in place.
+        let theirs = SymmetricKey(size: .bits256)
+        try FileManager.default.removeItem(atPath: folder)
+        keys.key = theirs; keys.isCertain = false
+        _ = { let a = self.archive(); a.save(tracker(at: now), open: true); a.finish(seconds: 10) }()
+        place.keychain = keys.key
+        let fourth = archive(4)
+        #expect(try fourth.finish(seconds: 10) && fourth.isLost && fourth.trouble == nil && count(fourth) == 0)
+        #expect(kept(place.helper) != data(keys.key) && kept(place.helper) != key)
+        // Or only takes the file away
+        try FileManager.default.removeItem(atPath: folder)
+        let fifth = archive(5)
+        #expect(fifth.finish(seconds: 10) && fifth.isLost)
+        fifth.erase()
+        #expect(fifth.finish(seconds: 10) && !fifth.isLost && fifth.trouble == nil)
     }
 
     @Test func letsFewAsk() throws {
@@ -293,31 +351,39 @@ import Testing
         let w = Watch(tracker: t, listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
         final class Asked: @unchecked Sendable { var all: [Asker] = [] }
         let asked = Asked()
-        let desk = try #require(InquiryDesk(path: socket, inquiry: Inquiry { [] }, archive: a, wantsToRead: { asked.all.append($0) }) { w })
+        let permits = Permits { _ in true }
+        let desk = try #require(InquiryDesk(path: socket, inquiry: Inquiry { [] }, archive: a, permits: permits, key: { a.key }, wantsIn: { asked.all.append($0) }) { w })
         defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (socket as NSString).deletingLastPathComponent) } }
-        let sealer = Sealer(try #require(keys.key)), claude = Asker(identity: "team:X:claude", name: "claude", signature: "")
-        func ask(_ tool: String, _ arguments: [String: Any] = [:]) throws -> String { try #require(InquiryDesk.ask(socket, tool, arguments, sealer: sealer, asker: claude)).get() }
+        let sealer = Sealer(try #require(keys.key)), claude = Asker(identity: "team:X:claude", name: "claude", signature: "", pid: 7, session: 42)
+        func ask(_ tool: String, _ arguments: [String: Any] = [:], as asker: Asker? = nil) throws -> String { try #require(InquiryDesk.ask(socket, tool, arguments, sealer: sealer, asker: asker ?? claude)).get() }
+        func refusal(_ body: () throws -> String) -> Inquiry.Mistake? { if case .failure(let error) = Result(catching: body) { error as? Inquiry.Mistake } else { nil } }
         let earlier: [String: Any] = ["from": "2020-01-01"]
-        #expect(try ask("network_overview").contains("today.example") == false && asked.all.isEmpty, "Only asks when it matters")
-        let before = try ask("list_connections", earlier)
-        #expect(before.contains("today.example") && !before.contains("yesterday.example") && before.contains("asking the user"))
-        a.remember(try #require(asked.all.first), mayRead: false)
-        #expect(a.finish(seconds: 10))
-        #expect(try !ask("list_connections", earlier).contains("yesterday.example"))
-        #expect(throws: Inquiry.Mistake.self) { try ask("history") }
-        a.remember(asked.all[0], mayRead: true)
-        #expect(a.finish(seconds: 10))
+        // Nothing at all before the user has said yes
+        for tool in Inquiry.tools { #expect(refusal { try ask(tool.name) }?.isWaiting == true, "\(tool.name)") }
+        #expect(Set(asked.all) == [claude])
+        permits.answer(claude, false)
+        #expect(refusal { try ask("network_overview") }.map { !$0.isWaiting && $0.description.contains("told Mother not to") } == true)
+        permits.answer(claude, true)
         let after = try ask("list_connections", earlier)
-        #expect(after.contains("today.example") && after.contains("yesterday.example") && asked.all == [claude])
-        // Those without the key get what is happening now, whoever they say they are.
-        let plain = try #require(InquiryDesk.ask(socket, "list_connections", earlier, asker: claude)).get()
-        #expect(plain.contains("today.example") && !plain.contains("yesterday.example"))
-        let forged = try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: Sealer(SymmetricKey(size: .bits256)), asker: claude)).get()
-        #expect(!forged.contains("yesterday.example"))
-        let nobody = try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: sealer)).get()
-        #expect(!nobody.contains("yesterday.example") && nobody.contains("cannot be sure"))
+        #expect(after.contains("today.example") && after.contains("yesterday.example"))
+        // Another session of the same program
+        #expect(refusal { try ask("network_overview", as: Asker(identity: claude.identity, name: "claude", signature: "", pid: 8, session: 43)) }?.isWaiting == true)
+        // The answer comes as soon as the user has said yes.
+        let later = Asker(identity: claude.identity, name: "claude", signature: "", pid: 9, session: 44)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { permits.answer(later, true) }
+        let patient = InquiryDesk.patiently(seconds: 5) { InquiryDesk.ask(socket, "list_connections", [:], sealer: sealer, asker: later) }
+        #expect(try #require(patient).get().contains("today.example"))
+        let unanswered = InquiryDesk.patiently(seconds: 0.3) { InquiryDesk.ask(socket, "list_connections", [:], sealer: sealer, asker: Asker(identity: "x", name: "x", signature: "", pid: 9, session: 45)) }
+        #expect(throws: Inquiry.Mistake.self) { try #require(unanswered).get() }
+        // Those without the key get nothing, whoever they say they are.
+        let plain = refusal { try #require(InquiryDesk.ask(socket, "list_connections", earlier, asker: claude)).get() }
+        #expect(plain?.description == InquiryDesk.noKey)
+        let wrong = Sealer(SymmetricKey(size: .bits256))
+        #expect(throws: Inquiry.Mistake.self) { try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: wrong, asker: claude)).get() }
+        #expect(try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: wrong, asker: claude) { sealer }).get().contains("yesterday.example"), "Reads the key again")
+        #expect(refusal { try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: sealer)).get() }?.description.contains("cannot be sure") == true)
         // Someone who listens in on the socket sees neither question nor answer.
-        let wire = try #require(LocalSocket.connect(socket)), question = try sealer.close(["1", "list_connections", "{\"from\":\"2020-01-01\"}", claude.identity, "claude", ""], "question")
+        let wire = try #require(LocalSocket.connect(socket)), question = try sealer.close(["1", "list_connections", "{\"from\":\"2020-01-01\"}", claude.identity, "claude", "", "7", "42"], "question")
         try wire.write(contentsOf: Data("{\"sealed\":\"\(question.base64EncodedString())\"}\n".utf8))
         let heard = String(decoding: try #require(try wire.readToEnd()), as: UTF8.self)
         #expect(heard.contains("sealed") && !heard.contains("example") && !heard.contains("Hush"))
@@ -325,6 +391,72 @@ import Testing
         #expect(try ask("inspect_program", ["name": "hush"]).contains("yesterday.example"))
         #expect(try ask("history", ["from": "2020-01-01"]).contains("\"first_seen_in_period_count\":1"))
         #expect(throws: Inquiry.Mistake.self) { try ask("history", ["from": "last tuesday"]) }
+    }
+
+    @Test func nobodyElseCanAnswerForMother() throws {
+        let path = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))", listener = try #require(LocalSocket.listen(path))
+        defer { unlink(path) }
+        Thread {
+            while let client = LocalSocket.accept(listener) {
+                let asked = String(decoding: client.availableData, as: UTF8.self)
+                try? client.write(contentsOf: Data((asked.contains("sealed") ? "{\"unsealed\":true}" : "{\"answer\":\"no signs\"}").utf8))
+            }
+        }.start()
+        let sealer = Sealer(SymmetricKey(size: .bits256))
+        #expect(throws: Inquiry.Mistake.self) { try #require(InquiryDesk.ask(path, "security_check", [:], sealer: sealer) { sealer }).get() }
+    }
+
+    @Test func neverUsesAKeyThatDoesNotFitTheFile() throws {
+        defer { clean() }
+        // Before the first start
+        let planted = SymmetricKey(size: .bits256)
+        func same(_ a: SymmetricKey?, _ b: SymmetricKey?) -> Bool { a == b }
+        keys.key = planted
+        let first = archive()
+        first.save({ var t = tracker(at: now); t.handle(.opened(flow(1))); return t }(), open: true)
+        #expect(first.finish(seconds: 10) && first.trouble == nil && !first.isLost && !same(keys.key, planted))
+        #expect(try all(reader()).count == 1)
+        // The right one is kept.
+        let right = keys.key, second = archive(session: 2)
+        #expect(second.finish(seconds: 10) && !second.isLost && same(keys.key, right))
+        #expect(try all(reader()).count == 1)
+        // Swapped afterwards
+        keys.key = planted
+        let third = archive(session: 3)
+        #expect(third.finish(seconds: 10) && third.isLost && !same(keys.key, planted) && !same(keys.key, right))
+        #expect(try all(reader()).isEmpty)
+        third.erase()
+        #expect(third.finish(seconds: 10) && !third.isLost && third.trouble == nil)
+    }
+
+    @Test func aFloodOfLookupsDoesNotPushOutConnections() throws {
+        defer { clean() }
+        let a = archive()
+        a.mostBytes = 600_000
+        var t = tracker(at: now - 5 * 86400)
+        t.handle(.opened(flow(1))); t.handle(.closed(1, .finished))
+        a.save(t, open: true)
+        for round in 0..<6 {
+            for i in 0..<5000 { a.add(DNSAnswer(host: "made-up-\(round)-\(i).example", outcome: .timeout, latency: 5000, server: "1.1.1.1"), at: now - 7200 + Double(round)) }
+            a.save(tracker(at: now - 7200 + Double(round)), open: false)
+        }
+        a.keep(days: 30)
+        #expect(a.finish(seconds: 20) && a.trouble == nil)
+        var count = 0
+        try reader().lookups(from: 0, to: .greatestFiniteMagnitude) { _, _ in count += 1; return true }
+        #expect(count < 6 * Archive.mostLookups, "\(count)")
+        #expect(try all(reader()).count == 1)
+    }
+
+    @Test func noticesProgramsThatAreMadeToRunOtherCode() {
+        func bytes(_ arguments: [String], _ settings: [String]) -> ArraySlice<UInt8> {
+            ([UInt8(arguments.count), 0, 0, 0] + Array("/bin/claude".utf8) + [0, 0, 0] + (arguments + settings).flatMap { Array($0.utf8) + [0] })[...]
+        }
+        #expect(!Asker.isLedAstray(by: bytes(["claude", "BUN_OPTIONS=x"], ["HOME=/Users/x", "PATH=/bin", "NODE_ENV=production"])))
+        for bad in ["BUN_OPTIONS=--preload=x.js", "BUN_BE_BUN=1", "NODE_OPTIONS=-r x", "ELECTRON_RUN_AS_NODE=1", "DYLD_INSERT_LIBRARIES=x"] {
+            #expect(Asker.isLedAstray(by: bytes(["claude", ""], ["HOME=/Users/x", bad])))
+        }
+        #expect(!Asker.isLedAstray(getpid()) || ProcessInfo.processInfo.environment.keys.contains { $0.hasPrefix("DYLD_") || $0.hasPrefix("NODE_") || $0.hasPrefix("BUN_") })
     }
 
     @Test func remembersWhoOpenedAlsoInOldFiles() throws {

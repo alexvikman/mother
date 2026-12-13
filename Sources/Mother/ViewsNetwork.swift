@@ -204,6 +204,9 @@ extension Monitor {
         case .outdated:
             _ = button("Update the helper…", x, y, .readPackets)
             explain("The helper installed is of another version than this Mother. macOS asks for an administrator's password.")
+        case .stranger:
+            _ = button("Let this Mother in…", x, y, .readPackets)
+            explain("The helper was installed by another copy of Mother, and only talks to that one. macOS asks for an administrator's password.")
         case .failed(let reason):
             canvas.text(canvas.fit(reason, w), x, y, Palette.amber)
             let next = button(hasHelper ? "Try again" : "Try again…", x, y + 24, .readPackets)

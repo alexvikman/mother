@@ -54,10 +54,24 @@ public final class ProgramInspector {
             var info = stat()
             guard stat(place.path, &info) == 0 else { return true }
             let others = mode_t(S_IWOTH), isSticky = info.st_mode & mode_t(S_ISVTX) != 0
-            if info.st_uid != 0 || info.st_mode & others != 0 && !isSticky { return false }
+            if info.st_uid != 0 || info.st_mode & others != 0 && !isSticky || letsOthersIn(place.path) { return false }
             if place.path == "/" { return true }
             place.deleteLastPathComponent()
         }
+    }
+
+    /// Whether someone has been given the right to change a file or folder beside the ordinary rights, as `chmod +a` does.
+    static func letsOthersIn(_ path: String) -> Bool {
+        guard let list = acl_get_file(path, ACL_TYPE_EXTENDED) else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(list)) }
+        var entry: acl_entry_t?, next = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(list, next, &entry) == 0, let item = entry {
+            next = ACL_NEXT_ENTRY.rawValue
+            var tag = ACL_UNDEFINED_TAG, rights: acl_permset_t?
+            guard acl_get_tag_type(item, &tag) == 0, tag == ACL_EXTENDED_ALLOW, acl_get_permset(item, &rights) == 0, let rights else { continue }
+            for right in [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER] where acl_get_perm_np(rights, right) == 1 { return true }
+        }
+        return false
     }
 
     static func signature(_ path: String) -> (Signature, String) {

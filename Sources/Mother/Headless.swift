@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import MotherCapture
 import MotherCore
 
 /// Renders without a window, for checking the picture and measuring GPU time. Uses simulated traffic, which can run
@@ -8,7 +9,14 @@ import MotherCore
 ///     Mother --snapshot out.png --size 1512x945 --seconds 6 --keys "/safari enter" --pointer 300,400
 @MainActor
 enum Headless {
+    /// Any program can start Mother.app, which the helper gives names to, and tell it what to do. So the app cannot be steered from outside
+    /// while it shows real traffic, only the bare program that `swift build` makes.
+    static var isAllowed: Bool { Updates.current == nil || CommandLine.arguments.contains("--demo") }
+
     static func run(_ arguments: [String]) throws {
+        if Updates.current != nil, arguments.contains("--live") {
+            throw Updates.Problem("Mother.app does not make pictures of real traffic, as any program could ask it to. Use .build/debug/Mother.")
+        }
         func value(_ name: String) -> String? {
             arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }

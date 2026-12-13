@@ -1,4 +1,5 @@
 import Testing
+@testable import MotherCapture
 @testable import MotherCore
 
 @Suite struct HealthTests {
@@ -108,6 +109,39 @@ import Testing
         // A guess that it was this Mac is corrected.
         door.opener = .here
         #expect(run([.opened(door)], [visit]).1.connection(1)?.flow.opener == .there)
+    }
+
+    @Test func somethingBetterDoesNotHideSomethingWorse() {
+        let weak = "secure\t\(ends)\t0301\t0005\t0000\t", good = "secure\t\(ends)\t0304\t1301\t001d\t"
+        for lines in [[weak, good], [good, weak]] { #expect(run([.opened(flow())], lines).1.connection(1)?.flow.weakness != nil) }
+    }
+
+    @Test func aForgedResetExplainsNothingLater() {
+        func reason(closedAt time: Double) -> FlowEvent? {
+            var a = Annotator()
+            _ = a.take([.opened(flow())], [.reset(Endpoints(.tcp, "10.0.0.2", 5000, "9.9.9.9", 2222))], time: 1)
+            _ = a.take([.opened(flow())], [.reset(Endpoints(.tcp, "10.0.0.2", 5000, "9.9.9.9", 2222))], time: 1.5)
+            return a.take([.closed(1, .finished)], [], time: time).first
+        }
+        if case .closed(_, let reason)? = reason(closedAt: 2) { #expect(reason == .reset) } else { Issue.record("Not closed") }
+        if case .closed(_, let reason)? = reason(closedAt: 60) { #expect(reason == .finished) } else { Issue.record("Not closed") }
+    }
+
+    @Test func readsWhichServersAreInUse() {
+        #expect(KernelCapture.resolvers(["1.1.1.1", "2001:4860:4860:0:0:0:0:8888", "FE80::1%en0", "nonsense"], own: ["10.0.0.2"]) == ["1.1.1.1", "2001:4860:4860::8888", "fe80::1"])
+        // A program on this Mac asks others in its turn, and it is not known whom.
+        for local in ["127.0.0.1", "::1", "10.0.0.2"] { #expect(KernelCapture.resolvers(["1.1.1.1", local], own: ["10.0.0.2"]).isEmpty) }
+    }
+
+    @Test func onlyServersInUseNameAddresses() {
+        func name(_ server: String, _ resolvers: Set<String>) -> String? {
+            var a = Annotator(), t = ConnectionTracker(step: 1, seesPackets: true)
+            a.resolvers = resolvers
+            for event in a.take([.opened(flow())], [.dns(DNSAnswer(host: "www.apple.com", outcome: .ok, latency: 1, server: server, addresses: ["9.9.9.9"]))], time: 1) { t.handle(event) }
+            return t.connection(1)?.flow.host
+        }
+        #expect(name("1.1.1.1", ["1.1.1.1"]) == "www.apple.com" && name("1.1.1.1", []) == "www.apple.com")
+        #expect(name("6.6.6.6", ["1.1.1.1"]) == nil)
     }
 
     @Test func tellsWhatWasTurnedAway() {

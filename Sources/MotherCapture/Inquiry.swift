@@ -15,7 +15,7 @@ public struct Watch: Sendable {
     }
 }
 
-/// What was saved before watching started, if the one asking may have it.
+/// What was saved before watching started.
 enum Past {
     case open(ArchiveReader)
     /// Why not.
@@ -26,7 +26,11 @@ enum Past {
 
 /// Answers questions about the traffic in JSON, for AI assistants. It can only look, never change anything.
 public final class Inquiry {
-    public struct Mistake: Error, CustomStringConvertible { public let description: String }
+    public struct Mistake: Error, CustomStringConvertible {
+        public let description: String
+        /// The user has been asked, and has not answered yet.
+        var isWaiting = false
+    }
     typealias Object = [String: Any]
 
     struct Tool {
@@ -71,7 +75,7 @@ public final class Inquiry {
         Say what was found, how likely an innocent explanation is and what to check next. Never say that the Mac is clean: say that no signs were seen, \
         for how long Mother has watched and what it cannot see. If Mother has only watched for a short time, say so and suggest leaving it open.
         Mother saves what it sees for 30 days. Under watching, history says how far back the answer goes, or why what is saved is not part of it. \
-        If Mother is asking the user for permission, tell them to answer in Mother's window, and then ask again.
+        Mother asks the user for permission once in each session. If it has had no answer yet, tell them to answer in Mother's window, and then ask again.
         Keep apart what was observed, what it may mean and what is only unfamiliar. Let the answer be as calm or as serious as the evidence, and begin with the conclusion.
         - An address or country you do not recognise is not a sign. Large services move between addresses all the time, and your knowledge of who has which is old. \
         Before calling a destination wrong, verify it, for example that its certificate is valid for the name. If you cannot, say that it is unverified, not that it is suspicious.
@@ -229,7 +233,7 @@ public final class Inquiry {
         var matching = all.count
         if wantsEnded {
             try reader?.connections(from: period.lowerBound, to: period.upperBound, now: w.tracker.date) { c in
-                guard filter.matches(c) else { return true }
+                guard filter.matches(c) else { return filter.issue == nil }
                 matching += 1
                 all.append(c)
                 // A month can be more than a million. Only the first are needed in the end.
@@ -237,6 +241,7 @@ public final class Inquiry {
                 return true
             }
         }
+        if let issue = filter.issue { throw Mistake(description: issue) }
         all.sort(by: order)
         return ["matching": matching, "from": Self.time(max(period.lowerBound, 0)), "to": Self.time(period.upperBound), "connections": all.prefix(limit).map { describe($0, w) }]
     }

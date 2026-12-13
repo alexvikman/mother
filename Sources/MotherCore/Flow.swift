@@ -131,7 +131,7 @@ public struct Flow: Sendable, Identifiable, Equatable {
         if let host = identity.host { self.host = host }
         // Mail and databases are also encrypted with TLS, which says less about them.
         if let proto = identity.proto, proto != .tls || self.proto == .unknown { self.proto = proto }
-        if let security = identity.security { self.security = security }
+        if let security = identity.security { Security.learn(security, &self.security) }
         if let shell = identity.shell { self.shell = shell }
         if let refusal = identity.refusal { self.refusal = refusal }
         if let opener = identity.opener { Opener.learn(opener, &self.opener) }

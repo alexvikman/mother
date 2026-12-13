@@ -33,6 +33,9 @@ public struct Security: Sendable, Equatable {
         self.version = version; self.cipher = cipher; self.group = group; self.flaws = flaws
     }
 
+    /// Something worse that has been seen is not forgotten for something better that comes after, which may be made up.
+    static func learn(_ new: Security, _ known: inout Security?) { if known?.weakness == nil || new.weakness != nil { known = new } }
+
     /// What should not be used any more. Nil when all is well.
     public var weakness: String? {
         var all: [String] = []
@@ -264,8 +267,13 @@ public struct Annotator: Sendable {
     private var early: [Endpoints: Early] = [:]
     /// The latest name each address was given as an answer for.
     private var names: [String: String] = [:]
-    /// Connections that were cut by the other side.
-    private var cut: Set<UInt64> = []
+    /// Connections that were cut by the other side, and when. Anyone can send something that looks like it, so it only explains why
+    /// a connection ended if it did so at once.
+    private var cut: [UInt64: Double] = [:]
+    private static let cutPatience = 10.0
+    /// The servers that this Mac is set to ask about names. Only their answers give names to addresses, as a program could otherwise
+    /// ask a server of its own, and have it call an address anything. Empty when it is not known.
+    public var resolvers: Set<String> = []
     private struct Loose { let pid: Int32, localIP: String; var seen: [String] = [] }
     /// Connections without a known other end, by local port.
     private var loose: [UInt16: [UInt64: Loose]] = [:]
@@ -330,14 +338,14 @@ public struct Annotator: Sendable {
             }
         case .conflict(let conflict): result.append(.conflict(conflict))
         case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
-        case .secure(let key, let security): identify(key) { $0.security = security }
+        case .secure(let key, let security): identify(key) { Security.learn(security, &$0.security) }
         case .refused(let key, let refusal):
             identify(key) { $0.refusal = refusal }
             notice(key, .refused(refusal))
         case .opened(let key, let opener): identify(key) { Opener.learn(opener, &$0.opener) }
         case .hidden(let key): identify(key) { $0.isNameHidden = true }
         case .reset(let key):
-            if let known = flows[key] { cut.insert(known.id) } else { early[key, default: Early(time: time)].isCut = true }
+            if let known = flows[key] { cut[known.id] = time } else { early[key, default: Early(time: time)].isCut = true }
         case .peer(let key):
             if loose[key.localPort] == nil, flows[key] == nil { strangers[key.localPort] = (key, time) }
             guard let sockets = loose[key.localPort]?.filter({ $0.value.localIP.isEmpty || $0.value.localIP == key.localIP }),
@@ -352,7 +360,7 @@ public struct Annotator: Sendable {
                 result.append(.identified(id, Identity(host: item.seen.count == 1 ? names[key.remoteIP] : nil, peer: peer)))
             }
         case .dns(let answer):
-            for address in answer.addresses { remember(answer.host, for: address) }
+            if resolvers.isEmpty || resolvers.contains(answer.server) { for address in answer.addresses { remember(answer.host, for: address) } }
             result.append(.dns(answer))
         case .version, .reading, .failed: break
         }
@@ -362,7 +370,7 @@ public struct Annotator: Sendable {
         switch event {
         case .opened(var flow):
             let key = Endpoints(flow), known = early.removeValue(forKey: key)
-            if known?.isCut == true { cut.insert(flow.id) }
+            if let known, known.isCut { cut[flow.id] = known.time }
             // What the app itself asked for is certain. What the address was last called is a good guess.
             flow.apply(known?.identity ?? Identity())
             if flow.host == nil { flow.host = names[flow.ip] }
@@ -387,7 +395,7 @@ public struct Annotator: Sendable {
                 loose[key.localPort]?[id] = nil
                 if loose[key.localPort]?.isEmpty == true { loose[key.localPort] = nil }
             }
-            let wasCut = cut.remove(id) != nil
+            let wasCut = cut.removeValue(forKey: id).map { time - $0 < Self.cutPatience } ?? false
             result.append(.closed(id, !wasCut ? reason : reason == .finished ? .reset : .refused))
         default: result.append(event)
         }

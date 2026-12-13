@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
+    private let permits = Permits()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Otherwise macOS slows the app down when it is hidden, and the graphs get holes.
@@ -33,16 +34,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.minSize = NSSize(width: 1180, height: 720)
         window.collectionBehavior = .fullScreenPrimary
         window.isReleasedWhenClosed = false
+        // macOS would save pictures of it.
+        window.isRestorable = false
         window.delegate = self
         do {
             let view = try ConsoleView(frame: NSRect(origin: .zero, size: window.contentLayoutRect.size),
                                     scale: screen?.backingScaleFactor ?? 2)
-            if CommandLine.arguments.contains("--stats") {
+            if Headless.isAllowed, CommandLine.arguments.contains("--stats") {
                 let stats = stats
                 view.onFrame = { stats.frame($0) }
                 stats.start()
             }
-            if let i = CommandLine.arguments.firstIndex(of: "--keys"), i + 1 < CommandLine.arguments.count {
+            if Headless.isAllowed, let i = CommandLine.arguments.firstIndex(of: "--keys"), i + 1 < CommandLine.arguments.count {
                 CommandLine.arguments[i + 1].split(separator: " ").forEach { Headless.press(String($0), view.model) }
             }
             window.contentView = view
@@ -55,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return NSApp.terminate(nil)
         }
         // For measuring while someone else is using the keyboard.
-        if CommandLine.arguments.contains("--no-focus") {
+        if Headless.isAllowed, CommandLine.arguments.contains("--no-focus") {
             // On top, as a window that is covered draws nothing.
             window.level = .floating
             window.orderFrontRegardless()
@@ -72,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             model.keep(in: archive)
             model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
             updateMenuBar()
-            desk = InquiryDesk(archive: archive) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
+            desk = InquiryDesk(archive: archive, permits: permits) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
             // Left by a Mother that did not end as it should, unless there is another one open.
             if desk != nil { model.recorder.discard() }
             let updater = Updater { [weak self] in
@@ -200,23 +203,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func lookForUpdates(_ sender: Any?) { updater?.lookByHand() }
 
-    // MARK: - Who may read the history
+    // MARK: - Who may ask
 
-    /// Whether a program, such as Claude, may read what is saved.
+    /// Whether a program, such as Claude, may see the traffic and what is saved.
     private func ask(about asker: Asker) {
         guard let window, let archive, !waiting.contains(asker) else { return }
         waiting.append(asker)
         let alert = NSAlert()
-        alert.messageText = "Let “\(asker.name)” read your network history?"
-        alert.informativeText = "It wants to see which apps have used the network during the last \(archive.days == 0 ? Archive.mostDays : archive.days) days, and which sites and services they have contacted. "
-            + "If it is an AI assistant, what it reads is sent to the company behind it.\n\nSigned by: \(asker.signature)\n\nMother remembers your answer. Change it in Settings."
+        alert.messageText = "Let “\(asker.name)” see your network traffic?"
+        alert.informativeText = "It wants to see which apps use the network and which sites and services they contact, now and during the last \(archive.days == 0 ? Archive.mostDays : archive.days) days. "
+            + "If it is an AI assistant, what it reads is sent to the company behind it.\n\nSigned by: \(asker.signature)\n\nYour answer lasts until it ends, and Mother asks again the next time it runs. If you have not just asked it about your traffic, say no."
         // Return should not say yes to something this private.
         alert.addButton(withTitle: "Don’t Allow")
-        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Allow This Session")
         if !window.isVisible { window.orderFront(nil) }
         NSApp.requestUserAttention(.informationalRequest)
         alert.beginSheetModal(for: window) { [weak self] answer in
-            archive.remember(asker, mayRead: answer == .alertSecondButtonReturn)
+            self?.permits.answer(asker, answer == .alertSecondButtonReturn)
             self?.waiting.removeAll { $0 == asker }
         }
     }
@@ -225,7 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func showSettings(_ sender: Any?) {
         if settings == nil {
-            let contents = SettingsModel(model, archive, updater)
+            let contents = SettingsModel(model, archive, updater, permits)
             contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
             settings = SettingsWindow(contents)
         }

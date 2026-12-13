@@ -13,6 +13,9 @@ public final class Archive: @unchecked Sendable {
     static let standard = NSHomeDirectory() + "/Library/Application Support/Mother/history.sqlite"
     /// The oldest is thrown away early if the file grows beyond this, such as after someone has scanned a whole network.
     static let mostBytes = 1_000_000_000.0
+    var mostBytes = Archive.mostBytes
+    /// How many lookups are saved at a time, which is every half minute. Only someone who floods the network makes more.
+    static let mostLookups = 2000
 
     static let layout = """
         CREATE TABLE IF NOT EXISTS proof(sealed BLOB NOT NULL);
@@ -27,7 +30,7 @@ public final class Archive: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS connections_open ON connections(pid, local_port) WHERE ended IS NULL;
         CREATE TABLE IF NOT EXISTS lookups(time REAL NOT NULL, sealed BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS lookups_time ON lookups(time);
-        CREATE TABLE IF NOT EXISTS askers(mark BLOB PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;
+        DROP TABLE IF EXISTS askers;
         """
 
     /// Columns that files from older versions of Mother lack: who opened the connection, and more about its encryption.
@@ -46,7 +49,9 @@ public final class Archive: @unchecked Sendable {
     private var cleaned = -Double.infinity
     /// The user has said no. Asking again every time there is something to save would be rude.
     private var isRefused = false
-    private struct State { var trouble: String?, sealer: Sealer?, days: Int }
+    /// A key that could not be moved to the helper yet.
+    private var unsettled: SymmetricKey?
+    private struct State { var trouble: String?, sealer: Sealer?, days: Int, isLost = false }
     private let state: OSAllocatedUnfairLock<State>
     // Only touched by the one who saves
     private var taken = 0
@@ -55,12 +60,15 @@ public final class Archive: @unchecked Sendable {
     /// Why nothing is being saved. Nil when all is well.
     public var trouble: String? { state.withLock { $0.trouble } }
 
+    /// Whether what had been saved had to be thrown away when Mother started, as the key to it was gone or had been replaced.
+    public var isLost: Bool { state.withLock { $0.isLost } }
+
     /// How long to keep what is seen. With 0, nothing new is saved, and what is there goes when it is 30 days old.
     public var days: Int { state.withLock { $0.days } }
 
     public convenience init(days: Int) {
         let inspector = ProgramInspector()
-        self.init(path: Self.standard, keys: .keychain(mayAsk: true), days: days, session: Int64(Date().timeIntervalSince1970 * 1000)) { inspector.facts($0, 0).signature }
+        self.init(path: Self.standard, keys: .standard(mayAsk: true), days: days, session: Int64(Date().timeIntervalSince1970 * 1000)) { inspector.facts($0, 0).signature }
     }
 
     init(path: String, keys: KeyStore, days: Int = Archive.mostDays, session: Int64, sign: @escaping (String) -> Signature) {
@@ -86,20 +94,27 @@ public final class Archive: @unchecked Sendable {
     private func open() throws {
         let folder = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Any program can put a key of its own in the keychain, and then read all that is saved with it. So only the one that fits
+        // the file is used again, and otherwise there is a new one. Someone who replaces the file as well is only noticed when the helper
+        // keeps the key. Without its key, nobody can ever read what is there.
+        let found = try keys.find(), known = found.map { Sealer($0.key) }, isThere = FileManager.default.fileExists(atPath: path)
+        var new = isThere ? try make() : nil, proof: Data?
+        try new?.run("SELECT sealed FROM proof") { proof = $0.data(0); return false }
         let sealer: Sealer
-        if let key = try keys.find() { sealer = Sealer(key) } else {
-            // Without its key, nobody can ever read what is there.
+        if let known, let proof, known.open(proof, "proof") != nil {
+            sealer = known
+            unsettled = found!.isCertain || keys.settle(found!.key) ? nil : found!.key
+        } else {
+            new = nil
             try removeFiles()
-            sealer = Sealer(try keys.make())
-        }
-        var new = try make(), proof: Data?
-        try new.run("SELECT sealed FROM proof") { proof = $0.data(0); return false }
-        if let old = proof, sealer.open(old, "proof") == nil {
-            try removeFiles()
+            let key = try keys.make()
+            sealer = Sealer(key)
+            unsettled = key
             new = try make()
-            proof = nil
+            try new!.run("INSERT INTO proof VALUES(?)", [.data(sealer.close(["mother"], "proof"))])
+            // With a key that only Mother can have made, there was a file too.
+            if proof != nil || found?.isCertain == true { state.withLock { $0.isLost = true } }
         }
-        if proof == nil { try new.run("INSERT INTO proof VALUES(?)", [.data(sealer.close(["mother"], "proof"))]) }
         database = new
         self.sealer = sealer
         ids.removeAll()
@@ -129,7 +144,7 @@ public final class Archive: @unchecked Sendable {
 
     // MARK: - Saving
 
-    public func add(_ answer: DNSAnswer, at time: Double) { lookups.append((time, answer)) }
+    public func add(_ answer: DNSAnswer, at time: Double) { if lookups.count < Self.mostLookups { lookups.append((time, answer)) } }
 
     /// Saves what has ended since last time. With `open`, also how far the open ones have come.
     public func save(_ tracker: ConnectionTracker, open: Bool) {
@@ -165,11 +180,12 @@ public final class Archive: @unchecked Sendable {
         lookups.removeAll()
         queue.async {
             self.isRefused = false
-            self.state.withLock { $0.sealer = nil }
+            self.state.withLock { $0.sealer = nil; $0.isLost = false }
             self.attempt {
                 try self.removeFiles()
-                _ = try self.keys.make()
                 try self.open()
+                // It was meant to be gone.
+                self.state.withLock { $0.isLost = false }
             }
         }
     }
@@ -185,6 +201,16 @@ public final class Archive: @unchecked Sendable {
         queue.async {
             self.isRefused = false
             self.attempt { if self.database == nil { try self.open() } }
+        }
+    }
+
+    /// The helper has let Mother in, and may have the key, or take care of it from now on.
+    public func helperIsReady() {
+        queue.async {
+            if self.database == nil {
+                self.isRefused = false
+                self.attempt { try self.open() }
+            } else if let key = self.unsettled, self.keys.settle(key) { self.unsettled = nil }
         }
     }
 
@@ -209,8 +235,10 @@ public final class Archive: @unchecked Sendable {
                 try database.run("INSERT INTO lookups VALUES(?, ?)", [.number(time), .data(sealed)])
             }
         }
-        if now - cleaned > 3600 { try clean(now) }
+        if try now - cleaned > 3600 || now - cleaned > 60 && size(database) > mostBytes { try clean(now) }
     }
+
+    private func size(_ database: Database) throws -> Double { try database.number("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size") ?? 0 }
 
     /// Who signed a program, as it may be gone when someone asks. Nil when it is known already.
     private func signature(_ f: Flow, _ sealer: Sealer) -> Signature? {
@@ -267,10 +295,19 @@ public final class Archive: @unchecked Sendable {
             ids.removeAll()
         }
         try forget()
-        while oldest < now - 86400, (try database.number("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size") ?? 0) > Self.mostBytes {
-            oldest += 86400
-            try forget()
+        // The oldest goes first, a day at a time and then an hour. Lookups first, as others can cause them and they say the least.
+        func shrink(_ forget: (Double) throws -> Void) throws {
+            var before = oldest
+            while before < now - 3600, try size(database) > mostBytes {
+                before += before < now - 86400 ? 86400 : 3600
+                try forget(before)
+            }
         }
+        try shrink {
+            try database.run("DELETE FROM lookups WHERE time < ?", [.number($0)])
+            try database.execute("PRAGMA incremental_vacuum")
+        }
+        try shrink { oldest = $0; try forget() }
     }
 
     // MARK: - Reading
@@ -289,33 +326,11 @@ public final class Archive: @unchecked Sendable {
     /// Nil when nothing is saved, or not yet.
     func reader() -> ArchiveReader? { state.withLock { $0.sealer }.flatMap { try? ArchiveReader(path, $0) } }
 
-    /// Remembers whether a program may read the history. It is encrypted too, so that no program can say yes to itself.
-    public func remember(_ asker: Asker, mayRead: Bool) {
-        queue.async {
-            self.attempt {
-                guard let database = self.database, let sealer = self.sealer else { return }
-                try database.run("INSERT OR REPLACE INTO askers VALUES(?, ?)", [.data(sealer.mark([asker.identity], "askers")),
-                                                                               .data(sealer.close([asker.identity, asker.name, mayRead ? "yes" : "no"], "askers"))])
-            }
-        }
-    }
-
-    /// Asks again the next time.
-    public func forget(_ asker: Asker) {
-        queue.async {
-            self.attempt {
-                guard let database = self.database, let sealer = self.sealer else { return }
-                try database.run("DELETE FROM askers WHERE mark = ?", [.data(sealer.mark([asker.identity], "askers"))])
-            }
-        }
-    }
-
-    /// `programs` are those that have asked, and whether they may read.
-    public struct Summary: Sendable { public let since: Double?, bytes: Int, programs: [Asker: Bool] }
+    public struct Summary: Sendable { public let since: Double?, bytes: Int }
     public func summary() -> Summary {
         let reader = reader()
         let bytes = ["", "-wal"].reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: path + $1)[.size] as? Int) ?? 0) }
-        return Summary(since: reader?.since, bytes: bytes, programs: reader?.askers ?? [:])
+        return Summary(since: reader?.since, bytes: bytes)
     }
 }
 
@@ -479,26 +494,5 @@ final class ArchiveReader {
             return visit(r.number(0), DNSAnswer(host: f[0], kind: f[1], outcome: DNSAnswer.Outcome(rawValue: f[2]) ?? .ok, latency: Double(f[4]) ?? 0, server: f[3],
                                                 addresses: f[5].split(separator: ",").map(String.init)))
         }
-    }
-
-    // MARK: - Who may read
-
-    /// Nil when the user has not been asked.
-    func mayRead(_ asker: Asker) -> Bool? {
-        var answer: Bool?
-        try? database.run("SELECT sealed FROM askers WHERE mark = ?", [.data(sealer.mark([asker.identity], "askers"))]) { r in
-            if let f = sealer.open(r.data(0), "askers"), f.count == 3, f[0] == asker.identity { answer = f[2] == "yes" }
-            return false
-        }
-        return answer
-    }
-
-    var askers: [Asker: Bool] {
-        var all: [Asker: Bool] = [:]
-        try? database.run("SELECT sealed FROM askers") { r in
-            if let f = sealer.open(r.data(0), "askers"), f.count == 3, f[0].hasPrefix("team:") { all[Asker(identity: f[0], name: f[1], signature: "")] = f[2] == "yes" }
-            return true
-        }
-        return all
     }
 }

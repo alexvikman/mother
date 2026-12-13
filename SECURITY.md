@@ -8,13 +8,14 @@ Only the latest version gets fixes. **Check for Updates…** in Mother's menu in
 
 ## What Mother protects
 
-- **The helper has as few rights as possible.** It is the only part that starts as root. It opens the network for reading and becomes the user `nobody` before it reads anything that strangers have sent. It hands out names and facts, never packets. When it is installed, root checks that it is the one Mother asked for.
-- **What is saved is encrypted**, with a key in the keychain that macOS only gives to Mother. No program may read it without your yes.
-- **Updates are signed.** Mother only installs a version whose checksums are signed with the release key. The private key is only on GitHub, where each use needs the owner's approval. Someone who can push code or change a release cannot make an update that Mother accepts.
+- **The helper has as few rights as possible.** It is the only part that starts as root. It opens the network for reading and becomes the user `nobody` before it reads anything that strangers have sent. It hands out names and facts, never packets, and only to the Mother that installed it or a newer release signed with the release key. The kernel tells it which program is asking. When it is installed, root copies only its contents and checks that it is the one Mother asked for.
+- **What is saved is encrypted**, with a key that the helper keeps where only root can read it, and only gives to Mother. Without the helper it is in the keychain, where another program can replace it.
+- **No program gets to know anything without your yes**, which lasts until that program ends.
+- **Updates are signed.** Mother only installs a version whose checksums are signed with the release key. The private key is only on GitHub, where each use needs the owner's approval. Someone who can push code or change a release cannot make an update that Mother accepts. This protects updates. The first copy you download is only checked if you do it by hand, as the README tells.
 
 ## What it does not protect against
 
-- **Your own account.** A program that runs as you can change `Mother.app`, if it lies where you can write. It can also connect to the helper and see which names your apps ask for.
+- **Your own account.** A program that runs as you can change `Mother.app`, if it lies where you can write. A changed Mother gets nothing from the helper, but could ask you for the password to be let in. It can also throw the history away. Without the helper, it can read what is saved from then on if it replaces both the history and its key with its own.
 - **A Mother from elsewhere.** Mother is not signed with a Developer ID, so macOS cannot tell who made it. Only install it from this repository's releases, or build it yourself.
-- **An assistant that you have allowed.** Whatever can make it ask Mother can also read the answer.
+- **An assistant that you have allowed.** Whatever can make it ask Mother, or run code in it, can also read the answer. Mother refuses programs started with the known settings for that, but cannot know all ways, so it asks you about each new session.
 - **Malware with control over the kernel**, which can hide from every program on the Mac.

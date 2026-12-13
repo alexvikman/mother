@@ -1,21 +1,24 @@
 //! Reading packets from the kernel through BPF.
 //!
-//! Only opening a BPF device needs administrator rights. `serve` is started by launchd as root when Mother connects. It
-//! opens the devices, gives up its rights for good and only then looks at what strangers send.
+//! Only opening a BPF device needs administrator rights. `serve` is started by launchd as root when someone connects. It
+//! makes sure that it is Mother, opens the devices, gives up its rights for good and only then looks at what strangers send.
 
-use crate::{analysis::Analysis, filter};
-use std::collections::BTreeSet;
+use crate::{analysis::Analysis, filter, identity::{self, Want}};
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, c_int, c_ulong, c_void};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Error, Write};
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Devices without an interface, for those that appear later, such as a VPN.
-const SPARES: usize = 6;
+const SPARES: usize = 4;
+/// How many can run at a time. macOS has 256 devices for all programs.
+const MOST: usize = 6;
 const BUFFER: u32 = 256 * 1024;
 
 const fn io_code(direction: u32, number: u32, size: usize) -> c_ulong {
@@ -36,7 +39,7 @@ fn control<T>(device: &OwnedFd, request: c_ulong, value: &mut T) -> io::Result<(
     if result < 0 { Err(Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Talks to Mother on stdin and stdout, which launchd has made the two ends of one connection. Only `owner` is let in.
+/// Talks to Mother on stdin and stdout, which launchd has made the two ends of one connection. Only the Mother of `owner` is let in.
 pub fn serve(owner: u32) -> io::Result<()> {
     let (mut user, mut group) = (0, 0);
     // SAFETY: both pointers are valid.
@@ -47,7 +50,16 @@ pub fn serve(owner: u32) -> io::Result<()> {
         return Err(Error::other("Names are only shown to the user who installed the helper."));
     }
     say(&format!("version\t{}", crate::VERSION))?;
+    let folder = Path::new(identity::FOLDER);
+    let Some(want) = identity::let_in(0, folder, |number| say(&format!("question\t{number}")))? else {
+        return say("stranger");
+    };
+    if want != Want::Packets {
+        let key = identity::key(&want, folder, owner)?;
+        return say(&format!("key\t{}", key.map_or("none".into(), |k| identity::hex(&k))));
+    }
 
+    let _place = take_place()?;
     let (mut opened, mut spares) = (vec![], vec![]);
     for name in interfaces() {
         let device = open_device()?;
@@ -62,6 +74,17 @@ pub fn serve(owner: u32) -> io::Result<()> {
 
     // Without a network there is nothing to read yet, but one may come.
     run(opened.into_iter().filter_map(|(device, name)| prepare(device, name)).collect(), spares)
+}
+
+/// Held until the process ends. `/var/run` can only be written to by root, and is emptied when the Mac starts.
+fn take_place() -> io::Result<File> {
+    for i in 0..MOST {
+        let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW).open(format!("/var/run/local.mother.engine.{i}"))?;
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+    }
+    Err(Error::other("The helper is already used by too many programs."))
 }
 
 /// Becomes `nobody`, who owns nothing and whom the user's other programs cannot look into.
@@ -140,6 +163,8 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
             checked = now;
             analysis.clean_up(now);
             analysis.set_own(addresses().into_iter().map(|(_, address)| address).collect());
+            let (cards, networks) = network();
+            analysis.set_network(cards, networks);
             let present = interfaces();
             for name in &present {
                 if unknown.contains(name) || sources.iter().any(|s| s.interface == *name) {
@@ -181,7 +206,13 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
             let time = start.elapsed().as_secs_f64();
             records(&buffer[..length as usize], |frame| {
                 let Some(packet) = frame.get(source.link..) else { return };
-                if source.link == 14 && frame[12..14] == [8, 6] { analysis.arp(packet, time) } else { analysis.take(packet, time) }
+                if source.link != 14 {
+                    analysis.take(packet, time)
+                } else if frame[12..14] == [8, 6] {
+                    analysis.arp(packet, time)
+                } else {
+                    analysis.take_from(frame[6..12].try_into().expect("six bytes"), packet, time)
+                }
             });
         }
         // A VPN that is turned off takes its interface with it. The device can be used again.
@@ -294,6 +325,41 @@ fn addresses() -> Vec<(String, IpAddr)> {
     found
 }
 
+/// The network cards of this computer, and the IPv4 networks it is on.
+fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
+    let (mut cards, mut networks) = (HashSet::new(), vec![]);
+    let mut list = std::ptr::null_mut();
+    // SAFETY: as in `addresses`. An address of a card says how long its name is, and the number comes after it.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return (cards, networks);
+        }
+        let mut item = list;
+        while let Some(i) = item.as_ref() {
+            item = i.ifa_next;
+            if i.ifa_addr.is_null() || i.ifa_flags as c_int & libc::IFF_LOOPBACK != 0 {
+                continue;
+            }
+            match c_int::from((*i.ifa_addr).sa_family) {
+                libc::AF_LINK => {
+                    let link = i.ifa_addr.cast::<libc::sockaddr_dl>();
+                    let at = std::mem::offset_of!(libc::sockaddr_dl, sdl_data) + usize::from((*link).sdl_nlen);
+                    if (*link).sdl_alen == 6 && at + 6 <= usize::from((*link).sdl_len) {
+                        cards.insert(i.ifa_addr.cast::<u8>().add(at).cast::<[u8; 6]>().read_unaligned());
+                    }
+                }
+                libc::AF_INET if !i.ifa_netmask.is_null() => {
+                    let number = |a: *mut libc::sockaddr| u32::from_be(a.cast::<libc::sockaddr_in>().read_unaligned().sin_addr.s_addr);
+                    networks.push((number(i.ifa_addr), number(i.ifa_netmask)));
+                }
+                _ => {}
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    (cards, networks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +397,8 @@ mod tests {
     #[test]
     fn finds_interfaces() {
         assert!(!interfaces().iter().any(|n| n == "lo0"));
+        let (cards, networks) = network();
+        assert!(!cards.contains(&[0; 6]));
+        assert!(networks.iter().all(|(_, mask)| mask.leading_ones() + mask.trailing_zeros() == 32));
     }
 }

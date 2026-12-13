@@ -66,22 +66,25 @@ public final class InquiryDesk: @unchecked Sendable {
 
     private let listener: FileHandle
     private let inquiry: Inquiry
-    private let archive: Archive?
-    private let wantsToRead: @Sendable (Asker) -> Void
+    private let archive: Archive?, permits: Permits
+    private let key: @Sendable () -> Sealer?
+    private let wantsIn: @Sendable (Asker) -> Void
 
-    /// `watch` is asked for on any thread. `wantsToRead` is called when a program asks for the history and the user has not said whether it may have it.
+    /// `watch` is asked for on any thread. `wantsIn` is called when a program asks and the user has not said whether it may.
     /// Nil when it is not possible to listen.
-    public convenience init?(archive: Archive?, wantsToRead: @escaping @Sendable (Asker) -> Void, watch: @escaping @Sendable () async -> Watch) {
-        self.init(path: Self.standard, inquiry: Inquiry(), archive: archive, wantsToRead: wantsToRead, watch: watch)
+    public convenience init?(archive: Archive, permits: Permits, wantsIn: @escaping @Sendable (Asker) -> Void, watch: @escaping @Sendable () async -> Watch) {
+        self.init(path: Self.standard, inquiry: Inquiry(), archive: archive, permits: permits, key: { archive.key }, wantsIn: wantsIn, watch: watch)
     }
 
-    init?(path: String, inquiry: Inquiry, archive: Archive? = nil, wantsToRead: @escaping @Sendable (Asker) -> Void = { _ in }, watch: @escaping @Sendable () async -> Watch) {
+    init?(path: String, inquiry: Inquiry, archive: Archive? = nil, permits: Permits, key: @escaping @Sendable () -> Sealer?, wantsIn: @escaping @Sendable (Asker) -> Void = { _ in }, watch: @escaping @Sendable () async -> Watch) {
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let listener = LocalSocket.listen(path) else { return nil }
         self.listener = listener
         self.inquiry = inquiry
         self.archive = archive
-        self.wantsToRead = wantsToRead
+        self.permits = permits
+        self.key = key
+        self.wantsIn = wantsIn
         let thread = Thread { [weak self] in
             while true {
                 guard let client = LocalSocket.accept(listener) else {
@@ -103,72 +106,95 @@ public final class InquiryDesk: @unchecked Sendable {
     private final class Box: @unchecked Sendable { var watch: Watch? }
 
     private func serve(_ client: FileHandle, _ watch: Watch) {
-        LocalSocket.patience(client, seconds: 5)
+        // For all of it, as someone who sends a letter now and then would otherwise keep everyone else waiting.
+        LocalSocket.patience(client, seconds: 2)
+        let end = ContinuousClock.now + .seconds(5)
         var question = Data()
         var part = [UInt8](repeating: 0, count: 4096)
-        while !question.contains(10), question.count < Self.longestQuestion {
+        while !question.contains(10), question.count < Self.longestQuestion, ContinuousClock.now < end {
             // Takes what there is. FileHandle would wait until all 4096 bytes had come.
             let length = read(client.fileDescriptor, &part, part.count)
             guard length > 0 else { return }
             question += part[..<length]
         }
-        guard let end = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<end]) as? [String: Any],
+        guard let length = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<length]) as? [String: Any],
               let reply = reply(to: asked, watch) else { return }
-        if let data = try? JSONSerialization.data(withJSONObject: reply) { try? client.write(contentsOf: data) }
+        guard let data = try? JSONSerialization.data(withJSONObject: reply) else { return }
+        let last = ContinuousClock.now + .seconds(10)
+        var sent = 0
+        while sent < data.count, ContinuousClock.now < last {
+            let length = data.withUnsafeBytes { write(client.fileDescriptor, $0.baseAddress! + sent, min(data.count - sent, 65_536)) }
+            guard length > 0 else { return }
+            sent += length
+        }
     }
 
-    /// What is saved is only given in answer to questions sealed with Mother's key, and the answer is sealed too. Who is at the other end of
-    /// the socket is then of no importance: those without the key cannot ask, and learn nothing from listening in or passing it on.
+    /// Only questions sealed with Mother's key are answered, and the answer is sealed too. Who is at the other end of the socket is then of
+    /// no importance: those without the key cannot ask, and learn nothing from listening in or passing it on.
     private func reply(to asked: [String: Any], _ watch: Watch) -> [String: Any]? {
-        guard let sealed = asked["sealed"] as? String else {
-            guard let tool = asked["tool"] as? String else { return nil }
-            let past = Past.closed("Not included, as the one asking has no key to it. If Mother has been updated, start a new session with the assistant")
-            return answer(tool, asked["arguments"] as? [String: Any] ?? [:], watch, past)
-        }
-        guard let sealer = archive?.key, let data = Data(base64Encoded: sealed), let f = sealer.open(data, "question"), f.count == 6,
+        guard let sealed = asked["sealed"] as? String else { return ["mistake": Self.noKey] }
+        guard let sealer = key(), let data = Data(base64Encoded: sealed), let f = sealer.open(data, "question"), f.count == 8, let pid = pid_t(f[6]), let session = UInt64(f[7]),
               let arguments = try? JSONSerialization.jsonObject(with: Data(f[2].utf8)) as? [String: Any] else { return ["unsealed": true] }
-        let reply = answer(f[1], arguments, watch, past(f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5]), watch))
-        let isAnswer = reply["answer"] != nil
+        let (kind, text) = answer(f[1], arguments, watch, f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5], pid: pid, session: session))
         // With the number of the question, so that an old answer cannot be given to a new one.
-        guard let closed = try? sealer.close([f[0], isAnswer ? "answer" : "mistake", reply[isAnswer ? "answer" : "mistake"] as? String ?? ""], "answer") else { return nil }
+        guard let closed = try? sealer.close([f[0], kind, text], "answer") else { return nil }
         return ["sealed": closed.base64EncodedString()]
     }
 
-    private func answer(_ tool: String, _ arguments: [String: Any], _ watch: Watch, _ past: @autoclosure () -> Past) -> [String: Any] {
-        do { return ["answer": try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past() : .none)] } catch { return ["mistake": "\(error)"] }
+    static let noKey = "This copy of Mother has no key, so the Mother that is open cannot tell who is asking. Ask the user to open Mother and look under History in its settings, and then to start a new session with the assistant"
+
+    private func answer(_ tool: String, _ arguments: [String: Any], _ watch: Watch, _ asker: Asker?) -> (String, String) {
+        guard let asker else {
+            return ("mistake", "Mother gives nothing out, as it cannot be sure which program is asking. Only programs signed by a known developer can be let in, and no scripts, such as those run by Python or Node")
+        }
+        switch permits.look(asker) {
+        case .yes?: break
+        case .no?: return ("mistake", "The user has told Mother not to let \(asker.name) see the traffic in this session. They can change this in Mother's settings")
+        case .waiting?:
+            wantsIn(asker)
+            return ("waiting", "Mother is asking the user right now, in its window, whether \(asker.name) may see the traffic. Tell the user, and ask again once they have answered")
+        case nil: return ("mistake", "Other programs are waiting for the user to let them in. Tell the user to answer in Mother's window, and then ask again")
+        }
+        do { return ("answer", try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past(watch) : .none)) } catch { return ("mistake", "\(error)") }
     }
 
-    private func past(_ asker: Asker?, _ watch: Watch) -> Past {
+    private func past(_ watch: Watch) -> Past {
         guard let archive, let reader = archive.reader() else { return .closed(archive?.trouble ?? "Nothing has been saved yet") }
-        guard let asker else { return .closed("Not included, as Mother cannot be sure which program is asking. Only programs signed by a known developer can be let in, and no scripts, such as those run by Python or Node") }
-        switch reader.mayRead(asker) {
-        case true?: break
-        case false?: return .closed("Not included, as the user has told Mother not to let \(asker.name) read it. They can change this under Saved… in Mother")
-        case nil:
-            wantsToRead(asker)
-            return .closed("Not included yet. Mother is asking the user right now, in its window, whether \(asker.name) may read it. Tell the user, and ask again once they have answered")
-        }
         do { try reader.leaveOut(watch.tracker.watched, session: archive.session) } catch { return .closed("Could not be read: \(error)") }
         return .open(reader)
     }
 
-    /// Nil when no Mother is open. With `sealer`, what is saved can be part of the answer, if `asker` may have it.
-    static func ask(_ path: String, _ tool: String, _ arguments: [String: Any], sealer: Sealer? = nil, asker: Asker? = nil) -> Result<String, Inquiry.Mistake>? {
+    /// Asks again for a while when the user has to answer first, so that the assistant gets what it asked for.
+    static func patiently(seconds: Double = 45, _ ask: () -> Result<String, Inquiry.Mistake>?) -> Result<String, Inquiry.Mistake>? {
+        let end = ContinuousClock.now + .seconds(seconds)
+        while true {
+            let reply = ask()
+            guard case .failure(let mistake)? = reply, mistake.isWaiting, ContinuousClock.now < end else { return reply }
+            Thread.sleep(forTimeInterval: min(1, seconds / 10))
+        }
+    }
+
+    /// Nil when no Mother is open. With `sealer`, only Mother can answer, and does if `asker` may know.
+    /// `renew` reads the key again.
+    static func ask(_ path: String, _ tool: String, _ arguments: [String: Any], sealer: Sealer? = nil, asker: Asker? = nil, renew: () -> Sealer? = { nil }) -> Result<String, Inquiry.Mistake>? {
         let number = UUID().uuidString, plain: [String: Any] = ["tool": tool, "arguments": arguments]
         var question = plain
         if let sealer {
             guard let text = try? JSONSerialization.data(withJSONObject: arguments),
-                  let closed = try? sealer.close([number, tool, String(decoding: text, as: UTF8.self), asker?.identity ?? "", asker?.name ?? "", asker?.signature ?? ""], "question") else { return nil }
+                  let closed = try? sealer.close([number, tool, String(decoding: text, as: UTF8.self), asker?.identity ?? "", asker?.name ?? "", asker?.signature ?? "", "\(asker?.pid ?? 0)", "\(asker?.session ?? 0)"], "question") else { return nil }
             question = ["sealed": closed.base64EncodedString()]
         }
         guard let reply = send(path, question) else { return nil }
         if let sealer {
-            // The history was erased a moment ago, and has a new key.
-            if reply["unsealed"] != nil { return ask(path, tool, arguments) }
+            if reply["unsealed"] != nil {
+                // The history was erased a moment ago, and has a new key. Asking without one instead would let any program answer.
+                if let new = renew() { return ask(path, tool, arguments, sealer: new, asker: asker) }
+                return .failure(Inquiry.Mistake(description: "The Mother that is open has another key than this one, or someone else is answering in its place. Restart Mother, and start a new session with the assistant"))
+            }
             guard let sealed = (reply["sealed"] as? String).flatMap({ Data(base64Encoded: $0) }), let f = sealer.open(sealed, "answer"), f.count == 3, f[0] == number else {
                 return .failure(Inquiry.Mistake(description: "The answer did not come from Mother"))
             }
-            return f[1] == "answer" ? .success(f[2]) : .failure(Inquiry.Mistake(description: f[2]))
+            return f[1] == "answer" ? .success(f[2]) : .failure(Inquiry.Mistake(description: f[2], isWaiting: f[1] == "waiting"))
         }
         if let answer = reply["answer"] as? String { return .success(answer) }
         return .failure(Inquiry.Mistake(description: reply["mistake"] as? String ?? "No answer"))

@@ -14,11 +14,11 @@ Needs macOS 15 and Apple silicon.
 
 ### Updates
 
-Mother asks GitHub for newer versions when it starts and once a day. It sends nothing about you or the Mac, not even which version you have, but GitHub sees your IP address as with any download. Turn it off in Settings. **Check for Updates…** in the Mother menu asks at once.
+Mother asks GitHub for newer versions when it starts and once a day. It sends nothing about you or the Mac, not even which version or language you have, but GitHub sees your IP address as with any download. Turn it off in Settings. **Check for Updates…** in the Mother menu asks at once.
 
-Nothing is installed until you say so. Mother then downloads the new version, checks it, takes its place and opens again. macOS asks if the new version may use the key to the history: choose Always Allow.
+Nothing is installed until you say so. Mother then downloads the new version, checks it, takes its place and opens again. The helper lets it in, as its fingerprint is signed with the same key (`FINGERPRINT.sig`). Without the helper, macOS asks if the new version may use the key to the history: choose Always Allow.
 
-Only releases signed with Mother's own key are offered. Each lists the checksums of its files in `SHA256SUMS`, with a signature in `SHA256SUMS.sig` that is checked against the public key in `Updates.swift`. The private key is a secret on GitHub, where each use needs the owner's approval. To check a download by hand, with the public key from `Updates.swift`:
+Only releases signed with Mother's own key are offered. Each lists the checksums of its files in `SHA256SUMS`, with a signature in `SHA256SUMS.sig` that is checked against the public key in `Updates.swift`. The private key is a secret on GitHub, where each use needs the owner's approval. Mother checks this itself when it updates, but nothing has checked the copy that you download first. To do it by hand, with the public key from `Updates.swift`:
 
 ```bash
 echo "mother-release ssh-ed25519 AAAA…" > signers
@@ -60,23 +60,26 @@ The helper is `mother-engine`, written in Rust:
 
 - It lies in `/Library/PrivilegedHelperTools`, where only an administrator can change it. `launchd` starts it when Mother connects, and it ends when Mother does. Nothing runs in between.
 - It starts as root, opens the network for reading (`/dev/bpf*`), and becomes the user `nobody` for good before it reads anything that strangers have sent.
-- When it is installed, root checks that it is the one that Mother asked for, in case another program changes it while you type the password.
-- Only the user who installed it can connect. Mother gets names and facts about connections, never the packets.
+- When it is installed, root copies only what is in the file, not the rights that someone may have put on it, and checks that it is the one that Mother asked for, in case another program changes it while you type the password.
+- It only talks to the Mother that installed it, and to newer releases signed with Mother's key. Mother gets names and facts about connections, never the packets.
 
-**Remove…** in Settings takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts. To remove the helper by hand:
+**Remove…** in Settings takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts, and so does one that you have built yourself, as the helper does not know it. To remove the helper by hand, and with it the key to the saved history:
 
 ```bash
 sudo launchctl bootout system/local.mother.engine
 sudo rm /Library/LaunchDaemons/local.mother.engine.plist /Library/PrivilegedHelperTools/local.mother.engine
+sudo rm -r "/Library/Application Support/local.mother.engine"
 ```
 
-Two things to know. Any program you run can connect to the helper and see which names your apps ask for, as it cannot tell Mother from others without a Developer ID signature. And the helper is copied from `Mother.app` when it is installed, so install it only from a copy you trust.
+How it knows Mother: the kernel has a fingerprint of every signed program that runs, and the helper asks it who is at the other end. The fingerprint of the Mother you gave the password in is kept where only root can write. A program could connect and then turn into Mother, so the helper also sends a random number, and the kernel has to say that it was Mother that sent it back.
+
+The helper is copied from `Mother.app` when it is installed, and lets that copy of Mother in. So only give the password to a copy you trust, and be wary if Mother asks for it when you have not installed or updated anything.
 
 A filter in the kernel lets through only what can tell something: the first packets of connections, DNS, web requests and errors sent without encryption, who opened a connection, resets, which device has which address on the local network, and a sample of other UDP. The rest, such as a large download, is never copied to the helper.
 
 Protocols are recognised by what is said, on any port: TLS, QUIC, HTTP, SSH, MySQL, PostgreSQL, Redis, MQTT, WireGuard and OpenVPN. Others are guessed from the port. If a password is sent without encryption, the helper says that it happened and how, never which password.
 
-- The name an app asks for in its first packet is certain. Without one, the latest DNS answer for the address is used, which is a good guess.
+- The name an app asks for in its first packet is what it says that it wants, which a program that means harm can make up. Without one, the latest DNS answer for the address is used, which is a good guess. Only answers from the servers that the Mac is set to ask count, unless one of them is a program on the Mac itself.
 - Apps can hide the name with Encrypted Client Hello. Mother can tell when it goes through Cloudflare, and then says in Details that the name is hidden. Elsewhere it shows the name of the outer server, as hiding a name is made to look like not hiding one.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
 - Devices on the local network, such as printers, are called what they call themselves over Bonjour. Mother only listens and never asks, so it can take a while before a name is known.
@@ -88,11 +91,11 @@ Details also tells how the two ends agreed on the keys, read from the first pack
 
 ### Who opened a connection
 
-Details tells whether this Mac or the other side opened a TCP connection, and `←` in the table marks those that the other side opened. With names on, it is read from the first packets. Otherwise, and for connections that were open before Mother started, it is worked out from which ports are open on this Mac, which is right except for a few programs that use the same port both ways. UDP has no beginning, so nothing is said about it.
+Details tells whether this Mac or the other side opened a TCP connection, and `←` in the table marks those that the other side opened. With names on, it is read from the first packets. Otherwise, and for connections that were open before Mother started, it is worked out from which ports are open on this Mac, which is right except for a few programs that use the same port both ways. Once a connection is marked as opened by the other side it stays so, as a false alarm is better than a visitor that slips by. UDP has no beginning, so nothing is said about it.
 
 ### Countries and owners
 
-`scripts/update-addresses.sh` fetches two databases from [ip-location-db](https://github.com/sapics/ip-location-db), both in the public domain, and checks them against their checksums: which country each address is registered in (`server-country`, about 7 MB) and who runs its network (`origin-asn`, about 11 MB). `scripts/bundle.sh` puts them in the app. Lookups are made on this Mac and nothing is sent anywhere. Run the script again now and then to update them. Without the files, Mother works but shows no countries or owners.
+`scripts/update-addresses.sh` fetches two databases from [ip-location-db](https://github.com/sapics/ip-location-db), both in the public domain, and checks them against their checksums, which come from the same project and so reveal damage, not someone who has taken it over: which country each address is registered in (`server-country`, about 7 MB) and who runs its network (`origin-asn`, about 11 MB). `scripts/bundle.sh` puts them in the app. Lookups are made on this Mac and nothing is sent anywhere. Run the script again now and then to update them. Without the files, Mother works but shows no countries or owners.
 
 The owner, such as Cloudflare, Inc., is shown beside addresses that have no name. Anyone can rent a server from the large ones, so it tells where something is, not who is behind it.
 
@@ -122,20 +125,21 @@ Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/
 
 A list of where someone has been should not lie around for anyone to read:
 
-- Names of apps, sites, addresses and DNS lookups are encrypted (AES-GCM). A program that reads the file sees times, amounts, ports and process numbers, but not whose they are.
-- The key is in your keychain. macOS gives it to Mother, told by its signature, and asks you about every other program.
+- Names of apps, sites, addresses and DNS lookups are encrypted (AES-GCM). A program that reads the file sees times, amounts, ports, protocols, how each connection went and who opened it, its version of TLS and cipher, and process numbers. It does not see names, but while a program runs, its number tells which one it is.
+- The helper keeps the key where only root can read it, and gives it to nobody but Mother. No other program can replace it, so if someone takes away or replaces the file, Mother tells you and starts over. An older copy of the same file is not noticed.
+- Without the helper the key is in your keychain. macOS gives it to Mother, told by its signature, and asks you about every other program. Other programs can still remove or replace it. If the key does not fit what is saved, Mother makes a new one, starts over and tells you. Someone who replaces both the key and the file goes unnoticed, and can read what is saved after that. A key that was in the keychain moves to the helper when there is one.
 - Mother is signed with the hardened runtime, so that other programs cannot put their code into it to get at the key.
 - The file belongs to your user only, is left out of Time Machine and never leaves the Mac. Without its key it cannot be read by anyone.
 
-**macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
+**Without the helper, macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
 
-**Settings** shows how much there is and who may read it, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
+**Settings** shows how much there is, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
 
 Nothing is saved while Mother is not running. Turn on **Open Mother at login** and **Keep watching when the window is closed** to miss as little as possible.
 
 The icon in the menu bar shows how much goes in and out and which apps are busiest, and brings the window back. Turn it off in Settings.
 
-This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, has administrator rights, or can control your screen and keyboard.
+This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, such as by changing `Mother.app` or its settings, has administrator rights, or can control your screen and keyboard.
 
 ## Ask Claude about the traffic
 
@@ -161,9 +165,13 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 | `list_open_ports` | Who can be reached, by whom |
 | `dns_lookups` | Names that have been looked up |
 
-The server asks the Mother that is open. If none is open, it watches by itself from the first question. Nothing is saved while Mother is closed, so leave it open. The tools can only read. They cannot block, change or start anything.
+The server asks the Mother that is open. If none is open, it watches by itself from the first question, but then without names and without anything that has been saved. So leave Mother open. The tools can only read. They cannot block, change or start anything.
 
-**Mother asks before anyone reads what is saved.** The first time a program wants the history, a question with its name and who signed it comes up in Mother's window. Until you allow it, answers only hold what has happened since Mother started. Your answer is remembered, encrypted like the rest, so that no program can say yes to itself. Change it in Settings. Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell never are, as anyone can change them. Questions and answers about what is saved are encrypted with the same key on their way between Mother's own processes, and a program that turns into another after it has asked is refused. Once you have allowed an assistant, whatever can make that assistant ask can also read the answer.
+**Mother asks before anyone gets to know anything.** The first time that a program asks, a question with its name and who signed it comes up in Mother's window, and nothing is given out until you have allowed it. A yes lasts until the program that asked has ended, such as one session of Claude Code, and is not saved. The next session has to ask again. Settings shows those that are running, when they last asked, and lets you take a yes back.
+
+Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell are not, as anyone can change them, and neither is a program that was started with one of the known settings that make it run code from elsewhere. Questions and answers are encrypted with Mother's key on their way between its own processes, so that no other program can listen in or answer in Mother's place.
+
+This cannot stop everything. Within a session that you have allowed, whatever can make the assistant ask, or run code in it, such as an extension, can also read the answer. And any program can start Claude in its own way and hope for a yes. If the question comes when you have not just asked about your traffic, say no.
 
 **What you ask about leaves the Mac.** Mother itself sends nothing about what it sees, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 

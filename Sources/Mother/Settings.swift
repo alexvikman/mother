@@ -42,9 +42,9 @@ enum Preferences {
 /// What the settings show and change. Read again every second while they are open, as much of it changes by itself.
 @MainActor
 final class SettingsModel: ObservableObject {
-    struct Program: Identifiable { let asker: Asker?, name: String, origin: String, mayRead: Bool; var id: String { name + origin } }
+    struct Program: Identifiable, Equatable { let asker: Asker?, id: UInt64, name: String, details: String, isAllowed: Bool }
 
-    private let monitor: Monitor?, archive: Archive?, updater: Updater?
+    private let monitor: Monitor?, archive: Archive?, updater: Updater?, permits: Permits?
     @Published var opensAtLogin = false
     @Published var staysOpen = false
     @Published var showsInMenuBar = true
@@ -56,6 +56,7 @@ final class SettingsModel: ObservableObject {
     @Published var isAsking = false
     @Published var saved = ""
     @Published var trouble: String?
+    @Published var isLost = false
     @Published var programs: [Program] = []
     @Published var problem: String?
     @Published var hasCopied = false
@@ -68,7 +69,8 @@ final class SettingsModel: ObservableObject {
     var isReal: Bool { monitor != nil || isSample }
     private var isSample = false
 
-    init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?) {
+    init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?, _ permits: Permits?) {
+        self.permits = permits
         self.updater = updater
         self.monitor = monitor
         self.archive = archive
@@ -76,12 +78,12 @@ final class SettingsModel: ObservableObject {
     }
 
     static var sample: SettingsModel {
-        let m = SettingsModel(nil, nil, nil)
+        let m = SettingsModel(nil, nil, nil, nil)
         m.isSample = true
         m.helper = "On. Names, DNS and encryption are shown."; m.helperIsReading = true; m.hasHelper = true
         m.version = "0.1.0"; m.updates = "Mother 0.2.0 is available."; m.hasUpdate = true; m.canLook = true
         m.saved = "Since 12 Nov 2026, 214 MB"
-        m.programs = [Program(asker: nil, name: "claude", origin: "com.example.assistant, ABCDE12345", mayRead: true), Program(asker: nil, name: "Helper", origin: "com.example.helper, FGHIJ67890", mayRead: false)]
+        m.programs = [Program(asker: nil, id: 1, name: "claude", details: "com.example.assistant, ABCDE12345. Since 09:12, last asked 09:41", isAllowed: true), Program(asker: nil, id: 2, name: "Helper", details: "com.example.helper, FGHIJ67890. Since 10:03, last asked 10:03", isAllowed: false)]
         return m
     }
 
@@ -104,6 +106,7 @@ final class SettingsModel: ObservableObject {
             case .starting: "Connecting…"
             case .reading: "On. Names, DNS and encryption are shown."
             case .outdated: "The helper is of another version than this Mother."
+            case .stranger: "The helper was installed by another copy of Mother, and does not talk to this one."
             case .failed(let reason): reason
             }
             set(\.helper, words)
@@ -117,11 +120,15 @@ final class SettingsModel: ObservableObject {
         }
         if let archive {
             set(\.trouble, archive.trouble)
+            set(\.isLost, archive.isLost)
             let summary = archive.summary(), size = Int64(summary.bytes).formatted(.byteCount(style: .file))
             set(\.saved, summary.since.map { "Since \(Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .omitted)), \(size)" } ?? "Nothing yet")
-            let new = summary.programs.map { Program(asker: $0.key, name: $0.key.name, origin: $0.key.origin, mayRead: $0.value) }
-                .sorted { ($0.name, $0.origin) < ($1.name, $1.origin) }
-            if new.map(\.id) != programs.map(\.id) || new.map(\.mayRead) != programs.map(\.mayRead) { programs = new }
+        }
+        if let permits {
+            func time(_ seconds: Double) -> String { Date(timeIntervalSince1970: seconds).formatted(date: .omitted, time: .shortened) }
+            set(\.programs, permits.answered.map {
+                Program(asker: $0.asker, id: $0.id, name: $0.asker.name, details: "\($0.asker.origin). Since \(time($0.since)), last asked \(time($0.lastAsked))", isAllowed: $0.answer == .yes)
+            })
         }
     }
 
@@ -148,8 +155,9 @@ final class SettingsModel: ObservableObject {
     }
 
     func erase(in window: NSWindow?) {
-        confirm("Erase all history?", "This cannot be undone. Who may read it is forgotten too.", "Erase", in: window) { [self] in
+        confirm("Erase all history?", "This cannot be undone. AI assistants have to be let in again.", "Erase", in: window) { [self] in
             archive?.erase()
+            permits?.forgetAll()
             monitor?.forgetHistory()
             monitor?.say("All history has been erased.")
             archive?.finish()
@@ -173,16 +181,9 @@ final class SettingsModel: ObservableObject {
     func turnOnHelper() { monitor?.readNames(); refresh() }
     func removeHelper() { monitor?.removeHelper() }
 
-    func allow(_ program: Program, _ mayRead: Bool) {
-        guard let archive, let asker = program.asker else { return }
-        archive.remember(asker, mayRead: mayRead)
-        archive.finish()
-        refresh()
-    }
-    func forget(_ program: Program) {
-        guard let archive, let asker = program.asker else { return }
-        archive.forget(asker)
-        archive.finish()
+    func allow(_ program: Program, _ isAllowed: Bool) {
+        guard let permits, let asker = program.asker else { return }
+        permits.answer(asker, isAllowed)
         refresh()
     }
 
@@ -252,6 +253,9 @@ struct SettingsView: View {
                         Text("Saved")
                         Text(model.saved)
                     }
+                    if model.isLost {
+                        Text("The key to what had been saved was gone or had been replaced when Mother started, so the history started over. If you did not do it, another program may have.").foregroundStyle(.orange)
+                    }
                     if let trouble = model.trouble {
                         LabeledContent {
                             Button("Try Again") { model.tryAgain() }
@@ -261,20 +265,16 @@ struct SettingsView: View {
                         }
                     }
                 } header: { Text("History") } footer: {
-                    note("Stays on this Mac. Names of apps, sites and addresses are encrypted, with a key that macOS only gives to Mother.")
+                    note("Stays on this Mac. Names of apps, sites and addresses are encrypted, with a key that \(model.hasHelper ? "Mother's helper" : "macOS") only gives to Mother.")
                 }
                 Section {
                     ForEach(model.programs) { program in
-                        HStack(alignment: .top) {
-                            Toggle(isOn: Binding { program.mayRead } set: { model.allow(program, $0) }) {
-                                Text(program.name)
-                                Text(program.origin)
-                            }
-                            Button("Forget", systemImage: "xmark.circle.fill") { model.forget(program) }
-                                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary).help("Forget the answer, and ask again the next time")
+                        Toggle(isOn: Binding { program.isAllowed } set: { model.allow(program, $0) }) {
+                            Text(program.name)
+                            Text(program.details)
                         }
                     }
-                    if model.programs.isEmpty { Text("No program has asked to read the history.").foregroundStyle(.secondary) }
+                    if model.programs.isEmpty { Text("No program that is running has asked.").foregroundStyle(.secondary) }
                     LabeledContent {
                         Button(model.hasCopied ? "Copied" : "Copy Command") { model.copyCommand() }
                     } label: {
@@ -282,7 +282,7 @@ struct SettingsView: View {
                         Text("Run the command in Terminal. Mother never adds itself to other programs.")
                     }
                 } header: { Text("AI assistants") } footer: {
-                    note("Those that are on may read the saved history. What they read is sent to the company behind them.")
+                    note("Mother asks for each new session. Those that are on may see the traffic and the saved history until they end. What they see is sent to the company behind them.")
                 }
             }
         }

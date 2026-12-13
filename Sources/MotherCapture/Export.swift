@@ -28,7 +28,10 @@ public enum Export {
             guard let value else { return "" }
             guard var text = value as? String else { return "\(value)" }
             // Spreadsheets run what looks like a formula, and names are chosen by others.
-            if let first = text.first, "=+-@".contains(first) { text = "'" + text }
+            // Where the decimal sign is a comma, they also begin a new column at each semicolon.
+            func isFormula(_ rest: Substring.UnicodeScalarView) -> Bool { rest.first.map { "=+-@\t\r".unicodeScalars.contains($0) } ?? false }
+            let parts = text.split(separator: ";", omittingEmptySubsequences: false).map { isFormula($0.unicodeScalars) ? "'" + $0 : String($0) }
+            text = parts.joined(separator: ";")
             return text.contains { "\",;\r\n".contains($0) } ? "\"\(text.replacingOccurrences(of: "\"", with: "\"\""))\"" : text
         }
         let lines = [columns.joined(separator: ",")] + connections.map { values($0).map(field).joined(separator: ",") }

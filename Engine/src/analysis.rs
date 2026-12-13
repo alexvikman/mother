@@ -68,6 +68,10 @@ pub struct Analysis {
     called: HashMap<IpAddr, String>,
     /// Addresses of this computer.
     own: HashSet<IpAddr>,
+    /// Its network cards.
+    cards: HashSet<[u8; 6]>,
+    /// The local networks it is on: an address and which bits of it that all there have in common.
+    networks: Vec<(u32, u32)>,
     pub lines: Vec<String>,
 }
 
@@ -82,6 +86,15 @@ const CONFLICT: f64 = 60.0;
 const PEER_INTERVAL: f64 = 5.0;
 
 impl Analysis {
+    /// What came over Ethernet or Wi-Fi, where `card` is what sent it. Others can write this computer's address as the sender
+    /// of a packet, and the kernel shows it to us before it throws it away. It must not be taken for something sent from here.
+    pub fn take_from(&mut self, card: [u8; 6], bytes: &[u8], time: f64) {
+        if !self.cards.is_empty() && !self.cards.contains(&card) && sender(bytes).is_some_and(|ip| self.own.contains(&ip)) {
+            return;
+        }
+        self.take(bytes, time);
+    }
+
     /// `time` is in seconds and only compared with itself.
     pub fn take(&mut self, bytes: &[u8], time: f64) {
         if let Some(u) = protocols::undelivered(bytes) {
@@ -147,12 +160,25 @@ impl Analysis {
         }
     }
 
+    pub fn set_network(&mut self, cards: HashSet<[u8; 6]>, networks: Vec<(u32, u32)>) {
+        self.cards = cards;
+        self.networks = networks;
+    }
+
     /// An ARP packet. Two devices that keep taking the same address from each other is a mistake, or someone who wants
     /// to get in between.
     pub fn arp(&mut self, bytes: &[u8], time: f64) {
         let Some((address, device)) = protocols::arp(bytes) else { return };
-        if self.devices.len() >= MOST_WAITING {
-            self.devices.clear();
+        // Made-up addresses could otherwise push out the one that is being taken.
+        let number = u32::from_be_bytes(address);
+        if !self.networks.is_empty() && !self.networks.iter().any(|(own, mask)| own & mask == number & mask) {
+            return;
+        }
+        if self.devices.len() >= MOST_WAITING && !self.devices.contains_key(&address) {
+            self.devices.retain(|_, h| h.before.is_some());
+            if self.devices.len() >= MOST_WAITING {
+                self.devices.clear();
+            }
         }
         let holder = self.devices.entry(address).or_insert(Holder { device, before: None, said: f64::NEG_INFINITY });
         if holder.device == device {
@@ -249,14 +275,12 @@ impl Analysis {
         self.lines.push(line);
     }
 
+    /// Only what is sent tells who an app talks to. Anyone can send something to it.
     fn peer(&mut self, p: &Packet, time: f64) {
-        let (local, remote) = if self.own.contains(&p.from.ip()) {
-            (p.from, p.to)
-        } else if self.own.contains(&p.to.ip()) {
-            (p.to, p.from)
-        } else {
+        if !self.own.contains(&p.from.ip()) {
             return;
-        };
+        }
+        let (local, remote) = (p.from, p.to);
         if self.peers.get(&(local, remote)).is_some_and(|said| time - said < PEER_INTERVAL) || self.peers.len() >= MOST_WAITING {
             return;
         }
@@ -285,6 +309,12 @@ impl Analysis {
             None => return false,
         }
         true
+    }
+
+    /// Whether the sender can be the one that logs in. A server could otherwise send something that looks like a password, and
+    /// have this computer blamed for it.
+    fn is_asking(&self, p: &Packet) -> bool {
+        self.own.contains(&p.from.ip()) && !self.own.contains(&p.to.ip()) || p.from.port() > p.to.port()
     }
 
     /// Recognises what is spoken, and notices what should not be sent as it is.
@@ -324,7 +354,7 @@ impl Analysis {
             Line::Anonymous => {
                 self.note(p.from, p.to, "anonymous", time);
             }
-            Line::Password(kind) if !self.said.contains_key(&(p.from, p.to, "anonymous")) => self.say(p, "password", kind, time),
+            Line::Password(kind) if self.is_asking(p) && !self.said.contains_key(&(p.from, p.to, "anonymous")) => self.say(p, "password", kind, time),
             _ => {}
         }
         if protocols::is_mysql_greeting(b) {
@@ -332,7 +362,12 @@ impl Analysis {
         } else if protocols::is_postgres_start(b) {
             self.say(p, "speaks", "postgres", time);
         } else if protocols::postgres_wants_password(b) {
-            self.say(p, "password", "PostgreSQL", time);
+            let (local, remote) = self.ends(p);
+            if self.said.contains_key(&(local, remote, "postgres")) {
+                self.say(p, "password", "PostgreSQL", time);
+            }
+        } else if !self.is_asking(p) {
+            // The rest is what apps say.
         } else if let Some(has_password) = protocols::redis_command(b) {
             self.say(p, "speaks", "redis", time);
             if has_password {
@@ -365,13 +400,13 @@ impl Analysis {
             if let Some(host) = http_host(p.content) {
                 self.line("name", p.transport, p.from, p.to, &[&host, "http"]);
             }
-            if protocols::http_has_password(p.content) {
+            if self.is_asking(p) && protocols::http_has_password(p.content) {
                 self.say(p, "password", "HTTP", time);
             }
             return;
         }
         if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&1) {
-            self.make_room();
+            Self::make_room(&mut self.hellos, &self.own);
             self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, bytes: p.content.to_vec(), pieces: Default::default() });
         } else if let Some(w) = self.hellos.get_mut(&key) {
             // Only what follows directly. Anything else is sent again or out of order.
@@ -390,6 +425,10 @@ impl Analysis {
     /// What the server chose. `key` goes from the app to the server.
     fn secure(&mut self, key: Pair, c: &tls::Choice) {
         let asking = self.asking.remove(&key);
+        // Without a question it is no answer, but something made to look like one. Only the first counts, for the same reason.
+        if asking.is_none() && self.hellos.remove(&key).is_none() {
+            return;
+        }
         let mut flaws = vec![];
         // Servers say that they can do better to every old app. It only means something to one that can do better too.
         if c.could_be_newer && asking.is_some_and(|a| a.offers_newest) {
@@ -418,7 +457,7 @@ impl Analysis {
         let Some(pieces) = quic::crypto_frames(p.content, None) else { return };
         let key = (p.transport, p.from, p.to);
         if !self.hellos.contains_key(&key) {
-            self.make_room();
+            Self::make_room(&mut self.hellos, &self.own);
         }
         let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, bytes: vec![], pieces: Default::default() });
         w.pieces.add(pieces);
@@ -432,6 +471,8 @@ impl Analysis {
             tls::Hello::Partial => return,
             // Stands in for the real name, which is encrypted.
             tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => self.line("hidden", key.0, key.1, key.2, &[]),
+            // An address is no name, but could be made to look like where the connection goes.
+            tls::Hello::Server(Some(name)) if name.parse::<IpAddr>().is_ok() => {}
             tls::Hello::Server(Some(name)) => self.line("name", key.0, key.1, key.2, &[&name, how]),
             tls::Hello::Server(None) => {}
             tls::Hello::Other => {
@@ -440,19 +481,26 @@ impl Analysis {
             }
         }
         self.hellos.remove(&key);
-        if self.asking.len() >= MOST_WAITING {
-            self.asking.clear();
-        }
+        Self::make_room(&mut self.asking, &self.own);
         self.asking.insert(key, Asking { since: time, offers_newest: offers_newest.unwrap_or(false), called: called.to_vec(), pieces: Default::default() });
     }
 
-    fn make_room(&mut self) {
-        if self.hellos.len() >= MOST_WAITING {
-            self.hellos.clear();
+    /// Strangers go first, so that they cannot push out what this computer has asked.
+    fn make_room<T>(waiting: &mut HashMap<Pair, T>, own: &HashSet<IpAddr>) {
+        if waiting.len() >= MOST_WAITING {
+            waiting.retain(|key, _| own.contains(&key.1.ip()));
+            if waiting.len() >= MOST_WAITING {
+                waiting.clear();
+            }
         }
     }
 
     fn dns(&mut self, p: &Packet, time: f64) {
+        // Only what this computer asks. Others could otherwise make up both questions and answers.
+        let Some((id, is_answer)) = dns::number(p.content) else { return };
+        if if is_answer { !self.questions.contains_key(&(p.to, p.from, id)) } else { !self.own.is_empty() && !self.own.contains(&p.from.ip()) } {
+            return;
+        }
         let Some(m) = dns::parse(p.content) else { return };
         if !m.is_answer {
             if self.questions.len() >= MOST_WAITING {
@@ -478,6 +526,15 @@ impl Analysis {
     fn answer(&mut self, server: SocketAddr, outcome: &str, seconds: f64, q: &Question, addresses: &str) {
         let kind = dns::kind_name(q.kind);
         self.lines.push(format!("dns\t{}\t{outcome}\t{:.2}\t{kind}\t{}\t{addresses}", server.ip(), seconds * 1000.0, q.name));
+    }
+}
+
+/// The address that an IP packet says it comes from.
+fn sender(b: &[u8]) -> Option<IpAddr> {
+    match b.first()? >> 4 {
+        4 => Some(<[u8; 4]>::try_from(b.get(12..16)?).ok()?.into()),
+        6 => Some(<[u8; 16]>::try_from(b.get(8..24)?).ok()?.into()),
+        _ => None,
     }
 }
 
@@ -542,12 +599,17 @@ mod tests {
         // Asked for by an app that can do better, and by one nobody has heard
         let hello = tcp(false, 50000, 443, 1, PUSH, &client_hello("a.se", 0));
         assert_eq!(lines(&[hello, old.clone()])[1], format!("secure\t{ends}\t0303\tc02f\t0000\tdowngraded"));
-        assert_eq!(lines(&[old]), [format!("secure\t{ends}\t0303\tc02f\t0000\t")]);
+        // Made to look like an answer, where nobody has asked or after the real one
+        assert!(lines(&[old]).is_empty());
+        let (hello, weak) = (tcp(false, 50000, 443, 1, PUSH, &client_hello("a.se", 0)), tcp_answer(50000, 443, &server_hello(0x0005, &[7; 32], &[])));
+        let good = tcp_answer(50000, 443, &server_hello(0x1301, &[7; 32], &[(43, &[3, 4]), (51, &[0, 0x1d])]));
+        assert_eq!(lines(&[hello, weak, good])[1..], [format!("secure\t{ends}\t0303\t0005\t0000\t")]);
         // Someone who connects to this computer
         let mut a = Analysis::default();
         a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take(&tcp_answer(443, 50000, &client_hello("a.se", 0)), 0.0);
         a.take(&tcp(false, 443, 50000, 1, PUSH, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d])])), 0.0);
-        assert_eq!(a.lines, ["secure\ttcp\t10.0.0.2\t443\t9.9.9.9\t50000\t0304\t1301\t001d\t"]);
+        assert_eq!(a.lines[1..], ["secure\ttcp\t10.0.0.2\t443\t9.9.9.9\t50000\t0304\t1301\t001d\t"]);
     }
 
     #[test]
@@ -591,6 +653,8 @@ mod tests {
         }
         assert_eq!(a.lines, ["peer\tudp\t10.0.0.2\t51820\t9.9.9.9\t51820"]);
         a.take(&back, 6.0);
+        assert_eq!(a.lines.len(), 1); // Anyone can send something
+        a.take(&out, 6.0);
         assert_eq!(a.lines.len(), 2);
     }
 
@@ -650,7 +714,12 @@ mod tests {
         assert!(!found.join("").contains("c2VjcmV0"));
         assert_eq!(lines(&[tcp(false, 5000, 21, 1, PUSH, b"USER me\r\n"), tcp(false, 5000, 21, 9, PUSH, b"PASS hunter2\r\n")]), ["password\ttcp\t10.0.0.2\t5000\t9.9.9.9\t21\tFTP"]);
         assert!(lines(&[tcp(false, 5000, 21, 1, PUSH, b"USER anonymous\r\n"), tcp(false, 5000, 21, 9, PUSH, b"PASS me@a.se\r\n")]).is_empty());
-        assert_eq!(lines(&[tcp_answer(50000, 5432, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3])]), ["password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t5432\tPostgreSQL"]);
+        let (start, wants) = (tcp(false, 50000, 5432, 1, PUSH, &[0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f]), tcp_answer(50000, 5432, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3]));
+        assert!(lines(std::slice::from_ref(&wants)).is_empty());
+        // A server that sends what an app would
+        let same = b"GET / HTTP/1.1\r\nHost: a.se\r\nAuthorization: Basic c2VjcmV0\r\n\r\n";
+        assert!(!lines(&[tcp_answer(50000, 80, same), tcp_answer(50000, 80, b"*2\r\n$4\r\nauth\r\n$1\r\na\r\n")]).join("").contains("password"));
+        assert_eq!(lines(&[start, wants])[1..], ["password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t5432\tPostgreSQL"]);
     }
 
     #[test]
@@ -694,6 +763,78 @@ mod tests {
         // One that sleeps, while another answers for it
         assert!(talk(&[(1, 0.0), (2, 2.0), (1, 500.0)]).is_empty());
         assert_eq!(talk(&[(1, 0.0), (2, 2.0), (1, 5.0), (2, 6.0), (1, 7.0)]), ["conflict\t10.0.0.1\t02:00:00:00:00:01,02:00:00:00:00:02"]);
+    }
+
+    #[test]
+    fn made_up_addresses_do_not_hide_a_conflict() {
+        let packet = |device: u8, address: [u8; 4]| [&[0, 1, 8, 0, 6, 4, 0, 2][..], &[2, 0, 0, 0, 0, device], &address, &[0; 10]].concat();
+        let mut a = Analysis::default();
+        a.set_network(HashSet::new(), vec![(u32::from_be_bytes([10, 0, 0, 2]), 0xffff_ff00)]);
+        for (time, device) in [(0.0, 1), (2.0, 2), (4.0, 1), (6.0, 2)] {
+            a.arp(&packet(device, [10, 0, 0, 1]), time);
+            for i in 0..5000u16 {
+                a.arp(&packet(9, [172, 16, (i >> 8) as u8, i as u8]), time + 1.0);
+            }
+        }
+        assert_eq!(a.lines.len(), 1);
+        assert_eq!(a.devices.len(), 1);
+    }
+
+    #[test]
+    fn others_cannot_send_in_this_computers_name() {
+        let (own, other) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap(), "fd00::2".parse().unwrap()].into());
+        a.set_network([own].into(), vec![]);
+        let (welcome, hello) = (tcp(false, 50000, 443, 1, 0x12, b""), tcp(true, 50000, 443, 1, PUSH, &client_hello("a.se", 0)));
+        a.take_from(other, &welcome, 0.0);
+        a.take_from(other, &hello, 0.0);
+        assert!(a.lines.is_empty());
+        a.take_from(own, &welcome, 0.0);
+        a.take_from(own, &hello, 0.0);
+        a.take_from(other, &tcp_back(50001, 443, 0x12), 0.0);
+        assert_eq!(a.lines.len(), 3);
+    }
+
+    #[test]
+    fn only_believes_answers_to_what_was_asked_here() {
+        let mut question = dns_answer(7, "www.apple.com", 0, &[]);
+        question[2] = 1;
+        let answer = dns_answer(7, "www.apple.com", 0, &["6.6.6.6".parse().unwrap()]);
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        // Between others, and asked of this computer
+        let (mut asks, mut answers) = (udp(false, 5000, 53, &question), udp_back(5000, 53, &answer));
+        (asks[15], answers[19]) = (77, 77);
+        for p in [asks, answers, udp_back(53, 5000, &question)] {
+            a.take(&p, 0.0);
+        }
+        a.clean_up(10.0);
+        assert!(a.lines.is_empty());
+        a.take(&udp(false, 5000, 53, &question), 11.0);
+        a.take(&udp_back(5000, 53, &answer), 11.1);
+        assert!(a.lines.iter().any(|l| l.starts_with("dns\t9.9.9.9\tok")));
+    }
+
+    #[test]
+    fn an_address_is_no_name() {
+        assert!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("17.253.144.10", 0))]).is_empty());
+    }
+
+    #[test]
+    fn strangers_cannot_push_out_what_is_waiting() {
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        let hello = client_hello("a.se", 0);
+        a.take(&tcp(false, 50000, 443, 1, PUSH, &hello), 0.0);
+        for i in 0..10_000u32 {
+            let mut p = tcp_answer(443, i as u16, &hello);
+            p[12..16].copy_from_slice(&i.to_be_bytes());
+            a.take(&p, 0.1);
+        }
+        a.lines.clear();
+        a.take(&tcp_answer(50000, 443, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d])])), 0.2);
+        assert_eq!(a.lines.len(), 1);
     }
 
     #[test]

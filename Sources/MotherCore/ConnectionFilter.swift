@@ -1,12 +1,42 @@
 import Foundation
+import os
 
 /// Live filter such as `process:safari port:443 !country:us`. Every term has to match.
 /// A term without a field is searched for in the process, host, address, protocol and state.
 /// Values with spaces go in quotes, and `/.../` is a regular expression.
 public struct ConnectionFilter: Sendable, Equatable {
     enum Field: Sendable { case any, process, host, port, localPort, remotePort, source, proto, state, country, owner, pid, opener }
-    enum Pattern: Sendable { case text(String), regex(NSRegularExpression) }
+    enum Pattern: Sendable { case text(String), regex(Expression) }
     struct Term: Sendable { let field: Field, pattern: Pattern, negated: Bool }
+
+    /// A regular expression that gives up. Some take longer than the age of the universe for a short text, and both the one who writes
+    /// them and the one who chooses the names they are tried on may be someone else than the user.
+    final class Expression: Sendable {
+        private let regex: NSRegularExpression
+        private let slow = OSAllocatedUnfairLock(initialState: 0.0)
+        private let start = ContinuousClock.now
+        /// Seconds of slow matching. A busy Mac makes ordinary ones slow now and then, so a filter that is kept gets more.
+        private var most: Double { 0.2 + min((ContinuousClock.now - start) / .seconds(1) * 0.01, 2) }
+        init(_ regex: NSRegularExpression) { self.regex = regex }
+
+        /// After this, nothing matches.
+        var isTooSlow: Bool { slow.withLock { $0 } >= most }
+
+        func matches(_ text: String) -> Bool {
+            let left = most - slow.withLock { $0 }
+            guard left > 0 else { return false }
+            let start = ContinuousClock.now
+            var isFound = false
+            regex.enumerateMatches(in: text, options: .reportProgress, range: NSRange(text.startIndex..., in: text)) { match, _, stop in
+                if match != nil { isFound = true }
+                if isFound || (ContinuousClock.now - start) / .seconds(1) > left { stop.pointee = true }
+            }
+            // Ordinary ones take a few millionths of a second, and may go on for as long as they like.
+            let time = (ContinuousClock.now - start) / .seconds(1)
+            if time > 0.005 { slow.withLock { $0 += time } }
+            return isFound
+        }
+    }
 
     private static let fields: [String: Field] = [
         "process": .process, "proc": .process, "app": .process, "host": .host, "sni": .host, "ip": .host, "dst": .host,
@@ -17,7 +47,10 @@ public struct ConnectionFilter: Sendable, Equatable {
     private let text: String
     let terms: [Term]
     /// Why part of the filter is left out, if it is.
-    public let issue: String?
+    public var issue: String? {
+        mistake ?? (terms.contains { if case .regex(let e) = $0.pattern { e.isTooSlow } else { false } } ? "The regular expression takes too long" : nil)
+    }
+    private let mistake: String?
 
     public static func == (a: Self, b: Self) -> Bool { a.text == b.text }
 
@@ -45,7 +78,7 @@ public struct ConnectionFilter: Sendable, Equatable {
                     issue = "The regular expression is not valid"
                     continue
                 }
-                terms.append(Term(field: field, pattern: .regex(regex), negated: negated))
+                terms.append(Term(field: field, pattern: .regex(Expression(regex)), negated: negated))
             case "\"":
                 rest.removeFirst()
                 let value = Self.take(until: "\"", from: &rest) ?? { defer { rest = "" }; return String(rest) }()
@@ -57,7 +90,7 @@ public struct ConnectionFilter: Sendable, Equatable {
             }
         }
         self.terms = terms
-        self.issue = issue
+        mistake = issue
     }
 
     /// Reads up to an ending that is not escaped. Returns nil, and empties the rest, if there is none.
@@ -89,7 +122,7 @@ public struct ConnectionFilter: Sendable, Equatable {
         func has(_ text: String) -> Bool {
             switch term.pattern {
             case .text(let value): text.lowercased().contains(value)
-            case .regex(let regex): regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+            case .regex(let regex): regex.matches(text)
             }
         }
         /// For numbers and codes, where part of a value means something else.

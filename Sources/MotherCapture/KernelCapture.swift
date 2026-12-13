@@ -1,5 +1,6 @@
 import Foundation
 import MotherCore
+import SystemConfiguration
 
 /// The real traffic on this Mac, as events. It can watch but not block.
 public struct KernelCapture {
@@ -7,7 +8,7 @@ public struct KernelCapture {
     public static let step = 0.5
 
     private let statistics: KernelStatistics
-    private let engine = PacketEngine()
+    private let engine: PacketEngine
     private var assembler: FlowAssembler
     private var annotator: Annotator
     /// When the databases of countries and owners were made. Nil when there is none.
@@ -15,8 +16,11 @@ public struct KernelCapture {
     /// Milliseconds by country, see `Distances`.
     public let leastLatency: [String: Double]
     private var reader = InterfaceReader()
+    private var askedForResolvers = -Double.infinity
 
-    public init() throws {
+    /// Without `hasNames` it only tells what any program can ask the kernel about.
+    public init(hasNames: Bool = true) throws {
+        engine = PacketEngine(isIdle: !hasNames)
         assembler = FlowAssembler(start: KernelStatistics.now)
         let countries = AddressBook.countries, owners = AddressBook.owners
         countriesFrom = countries?.built
@@ -28,8 +32,59 @@ public struct KernelCapture {
 
     /// `news` is added to what the packet engine says, for trying things out without it.
     public mutating func poll(adding news: [PacketNews] = []) -> [FlowEvent] {
-        let sockets = statistics.poll()
-        return annotator.take(assembler.take(sockets.readings, removed: sockets.removed), engine.drain() + news, time: KernelStatistics.now)
+        let sockets = statistics.poll(), now = KernelStatistics.now
+        if now - askedForResolvers > 5 {
+            askedForResolvers = now
+            annotator.resolvers = Self.resolvers()
+        }
+        return annotator.take(assembler.take(sockets.readings, removed: sockets.removed), engine.drain() + news, time: now)
+    }
+
+    /// The servers that macOS asks about names, from all networks and VPNs. Empty when they cannot be told, or when one is a program on
+    /// this Mac, as that one asks others in its turn.
+    private static func resolvers(in folder: String = "/etc/resolver") -> Set<String> {
+        guard let store = SCDynamicStoreCreate(nil, "Mother" as CFString, nil, nil),
+              let all = SCDynamicStoreCopyMultiple(store, nil, ["State:/Network/(Global|Service/[^/]+)/DNS"] as CFArray) as? [String: [String: Any]] else { return [] }
+        var found = Set(all.values.flatMap { $0["ServerAddresses"] as? [String] ?? [] })
+        // For single domains
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] {
+            for line in ((try? String(contentsOfFile: folder + "/" + name, encoding: .utf8)) ?? "").split(separator: "\n") {
+                let parts = line.split(whereSeparator: \.isWhitespace)
+                if parts.count > 1, parts[0] == "nameserver" { found.insert(String(parts[1])) }
+            }
+        }
+        return resolvers(found, own: ownAddresses())
+    }
+
+    static func resolvers(_ found: Set<String>, own: Set<String>) -> Set<String> {
+        let all = Set(found.compactMap(plain))
+        return all.contains { $0.hasPrefix("127.") || $0 == "::1" || own.contains($0) } ? [] : all
+    }
+
+    /// An address as the helper writes it, as the same IPv6 address can be written in many ways. Without the interface.
+    private static func plain(_ address: String) -> String? {
+        let text = String(address.prefix { $0 != "%" })
+        var bytes = in6_addr(), small = in_addr(), room = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if inet_pton(AF_INET, text, &small) == 1 { return text }
+        guard inet_pton(AF_INET6, text, &bytes) == 1, inet_ntop(AF_INET6, &bytes, &room, socklen_t(room.count)) != nil else { return nil }
+        return string(room)
+    }
+
+    private static func string(_ room: [CChar]) -> String { String(decoding: room.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+
+    private static func ownAddresses() -> Set<String> {
+        var list: UnsafeMutablePointer<ifaddrs>?, found: Set<String> = []
+        guard getifaddrs(&list) == 0 else { return [] }
+        defer { freeifaddrs(list) }
+        var next = list
+        while let item = next {
+            next = item.pointee.ifa_next
+            guard let address = item.pointee.ifa_addr, [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { continue }
+            var room = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &room, socklen_t(room.count), nil, 0, NI_NUMERICHOST) == 0, let address = plain(string(room)) else { continue }
+            found.insert(address)
+        }
+        return found
     }
 
     public var listeners: [Listener] { Array(assembler.listeners.values) }

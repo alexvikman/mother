@@ -169,6 +169,10 @@ public struct SecurityCheck {
     static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "nc", "ncat", "netcat", "socat", "telnet", "osascript"]
     /// Programs that run what others have written, so that their own signature says nothing.
     static let interpreters: Set<String> = ["python", "perl", "ruby", "php", "node", "deno", "bun", "java", "lua", "tclsh", "expect"]
+    /// Programs that only start another one, so that their own signature says nothing about what runs.
+    static let starters: Set<String> = ["env", "nohup", "caffeinate", "open", "launchctl", "arch", "sudo", "xargs"]
+    /// Where Mother's own helper is. Others can use its name, but only an administrator can put something here.
+    static let helper = (label: "local.mother.engine", file: "/Library/LaunchDaemons/local.mother.engine.plist", program: "/Library/PrivilegedHelperTools/local.mother.engine")
     /// Ports that macOS opens for controlling the Mac or reading its files.
     static let remoteAccess: [UInt16: String] = [22: "Remote Login (SSH)", 5900: "Screen Sharing", 3283: "Remote Management", 445: "File Sharing", 548: "File Sharing (AFP)", 3031: "Remote Apple Events"]
     /// Where tools for taking over computers listen unless told otherwise, and where Tor and IRC are.
@@ -225,6 +229,8 @@ public struct SecurityCheck {
         var listeners: [Listener] = []
         /// Reached out of the local network.
         var outside: [Contact] { contacts.filter { !$0.flow.ip.isEmpty && !$0.flow.isNearby } }
+        /// Has sent something, but macOS does not say where. Asking who is on the local network is left out.
+        var unknown: [Contact] { contacts.filter { $0.flow.ip.isEmpty && $0.flow.transport == .udp && $0.up > 0 && ![5353, 1900, 137, 138].contains($0.flow.localPort) } }
     }
 
     /// The most serious first.
@@ -291,7 +297,17 @@ public struct SecurityCheck {
         if !odd.isEmpty {
             add(isTrusted ? .low : .high, "Connects to a port that is common for remote control", Self.summary(odd) + origin, "Tools for taking over computers, Tor and IRC use these ports. So do some games and development servers.")
         }
-        for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) where f.signature != .apple {
+        let unknown = p.unknown, sent = unknown.reduce(0) { $0 + $1.up }
+        if !unknown.isEmpty, !isTrusted || isShell || isInterpreter {
+            add(isShell || sent > 1_000_000 && !Self.homebrew(p.path) ? .medium : .low, "Sends to someone, but not known to whom",
+                ["\(Self.megabytes(sent)) sent over UDP from port \(Set(unknown.map(\.flow.localPort)).sorted().prefix(6).map(String.init).joined(separator: ", "))"] + script + origin,
+                "macOS does not say who is at the other end of an open UDP port, and a program can keep out of sight that way. It may also be on the local network only. Games, calls, VPNs and file sharing work like this.")
+        }
+        // A program chooses itself which name it says that it wants. One that nobody vouches for is therefore also judged by address.
+        let sameAddress = isTrusted ? [:] : Dictionary(grouping: outside, by: \.flow.ip).filter { Set($0.value.map(\.flow.destination)).count > 1 }
+            .reduce(into: [:]) { $0["\($1.key), under \(Set($1.value.map(\.flow.destination)).count) names"] = $1.value }
+        let destinations = Dictionary(grouping: outside, by: \.flow.destination).merging(sameAddress) { $1 }
+        for (place, contacts) in destinations where f.signature != .apple {
             guard let rhythm = Self.interval(of: contacts.flatMap(\.times)) else { continue }
             add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, every \(Self.duration(rhythm.seconds))"] + origin,
                 "Back doors call home on a schedule to ask for orders. So do update checks, monitoring and apps that fetch news.")
@@ -300,7 +316,7 @@ public struct SecurityCheck {
         if !isTrusted, !nameless.isEmpty {
             add(.medium, "Connects to bare addresses, without a name", Self.summary(nameless) + origin, "Ordinary services have names. Malware often skips them, but so do file sharing, VPNs and some developer tools.")
         }
-        for (place, contacts) in Dictionary(grouping: outside, by: \.flow.destination) {
+        for (place, contacts) in destinations {
             let up = contacts.reduce(0) { $0 + $1.up }, down = contacts.reduce(0) { $0 + $1.down }
             guard up > 50_000_000, up > down * 5 else { continue }
             add(isTrusted ? .low : .medium, "Has sent far more than it has received", ["\(place): \(Self.megabytes(up)) sent, \(Self.megabytes(down)) received"] + origin,
@@ -335,7 +351,7 @@ public struct SecurityCheck {
         func sign(_ level: Sign.Level, _ title: String, _ meaning: String) -> Sign {
             Sign(level: level, title: title, app: item.label, path: item.program, evidence: evidence, meaning: meaning)
         }
-        if item.label == "local.mother.engine" {
+        if item.label == Self.helper.label, item.file == Self.helper.file, item.program == Self.helper.program, f.isProtected {
             return sign(.low, "Mother's own helper", "It reads names for Mother, and is there because you let Mother install it.")
         }
         if item.isRoot, f.fileExists, !f.isProtected {
@@ -345,6 +361,9 @@ public struct SecurityCheck {
             return sign(.high, "Starts by itself under an Apple name, but is not Apple's", "Apple's own are kept elsewhere, in /System. Malware uses such names to be overlooked.")
         }
         if !f.fileExists { return sign(.low, "Set to start by itself, but the program is gone", "Usually left behind by an app that has been removed.") }
+        if Self.starters.contains(kind) {
+            return sign(.medium, "Starts by itself through another program", "\(name) only starts something else, and its signature says nothing about that. Read the description to see what it is.")
+        }
         if Self.shells.contains(kind) || Self.interpreters.contains(kind) {
             return sign(.medium, "A script starts by itself", "A common way for malware to survive a restart, and for tools to run in the background. Read the description to see which script it is.")
         }

@@ -305,7 +305,7 @@ public struct ConnectionTracker: Sendable {
 
         case .dns(let answer):
             lookups.append(Lookup(time: clock, answer: answer))
-            resolvers[answer.server, default: ResolverSummary(server: answer.server)].add(answer)
+            if resolvers[answer.server] != nil || resolvers.count < 500 { resolvers[answer.server, default: ResolverSummary(server: answer.server)].add(answer) }
             answers.append(answer)
             if answers.count >= 1000 { answers.removeFirst(500) }
 

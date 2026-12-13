@@ -78,6 +78,8 @@ public final class Recorder {
     /// Called now and then, to notice when the password has been given.
     public func look() {
         if state == .asking, FileManager.default.fileExists(atPath: file.path) { state = .recording(since: Date()) }
+        // Any program of the user could put it back to keep the recording going.
+        if state == .stopping { try? FileManager.default.removeItem(at: marker) }
     }
 
     /// What was recorded may hold secrets, and is not left behind.

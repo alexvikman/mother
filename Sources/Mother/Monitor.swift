@@ -102,6 +102,7 @@ final class Monitor {
     private var archive: Archive?
     private var sinceSaved = 0.0, saves = 0
     private(set) var archiveTrouble: String?
+    private var hasToldOfLoss = false
     private(set) var packets = PacketEngine.State.off
     /// Stands in for the packet engine when trying things out.
     var rehearsal: [PacketNews] = []
@@ -249,6 +250,10 @@ final class Monitor {
         let before = archiveTrouble
         archiveTrouble = archive.trouble
         if let archiveTrouble, archiveTrouble != before { say(archiveTrouble, Palette.amber) }
+        if archive.isLost, !hasToldOfLoss {
+            hasToldOfLoss = true
+            say("The key to the saved history was gone or had been replaced, so the history starts over", Palette.amber)
+        }
     }
 
     /// The last thing that happens.
@@ -272,6 +277,7 @@ final class Monitor {
         let before = packets
         packets = capture!.packets
         if case .reading = packets { live.seesPackets = true } else if packets == .off, before != .off { live.seesPackets = false }
+        if packets != before, case .reading = packets { archive?.helperIsReady() }
         if packets != before, tab != .dns {
             switch packets {
             // It goes without saying when the helper was there from the start.

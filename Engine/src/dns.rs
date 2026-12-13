@@ -43,6 +43,28 @@ fn name(b: &[u8], at: &mut usize) -> Option<String> {
     }
 }
 
+/// Moves past a name without reading it.
+fn skip(b: &[u8], at: &mut usize) -> Option<()> {
+    loop {
+        let length = usize::from(*b.get(*at)?);
+        match length {
+            0 => *at += 1,
+            1..=63 => {
+                *at += 1 + length;
+                continue;
+            }
+            0xc0.. => *at += 2,
+            _ => return None,
+        }
+        return Some(());
+    }
+}
+
+/// The number of a message, and whether it is an answer. Enough to tell if anyone asked, before reading the rest.
+pub fn number(b: &[u8]) -> Option<(u16, bool)> {
+    Some((be16(b, 0)?, be16(b, 2)? & 0x8000 != 0))
+}
+
 pub fn parse(b: &[u8]) -> Option<Message> {
     let flags = be16(b, 2)?;
     if be16(b, 4)? != 1 {
@@ -55,7 +77,7 @@ pub fn parse(b: &[u8]) -> Option<Message> {
     let mut addresses = vec![];
     // An answer may be cut short. What came is still good.
     let mut read = || -> Option<()> {
-        name(b, &mut at)?;
+        skip(b, &mut at)?;
         let (kind, length) = (be16(b, at)?, usize::from(be16(b, at + 8)?));
         be32(b, at + 4)?;
         let body = b.get(at + 10..at + 10 + length)?;
@@ -84,12 +106,13 @@ pub fn announced(b: &[u8]) -> Vec<(String, IpAddr)> {
         }
         let mut at = 12;
         for _ in 0..be16(b, 4)?.min(64) {
-            name(b, &mut at)?;
+            skip(b, &mut at)?;
             at += 4;
         }
         let count = u32::from(be16(b, 6)?) + u32::from(be16(b, 8)?) + u32::from(be16(b, 10)?);
         for _ in 0..count.min(64) {
-            let name = name(b, &mut at)?;
+            let mut start = at;
+            skip(b, &mut at)?;
             let (kind, length) = (be16(b, at)?, usize::from(be16(b, at + 8)?));
             let body = b.get(at + 10..at + 10 + length)?;
             let address: Option<IpAddr> = match kind {
@@ -97,7 +120,9 @@ pub fn announced(b: &[u8]) -> Vec<(String, IpAddr)> {
                 28 => <[u8; 16]>::try_from(body).ok().map(|a| Ipv6Addr::from(a).into()),
                 _ => None,
             };
-            if let (Some(address), Some(name)) = (address, clean(&name).filter(|n| n.ends_with(".local"))) {
+            if let Some(address) = address
+                && let Some(name) = clean(&name(b, &mut start)?).filter(|n| n.ends_with(".local"))
+            {
                 found.push((name, address));
             }
             at += 10 + length;

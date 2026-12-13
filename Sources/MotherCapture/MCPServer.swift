@@ -9,11 +9,14 @@ public final class MCPServer {
 
     /// Asks the Mother that is open, or watches by itself when none is.
     public convenience init() {
-        var own: Watcher?
+        var own: Watcher?, known: Sealer?
         self.init { tool, arguments in
-            // Read every time, as it is new when the history has been erased.
-            let sealer = Inquiry.usesHistory(tool) ? (try? KeyStore.keychain(mayAsk: false).find()).map(Sealer.init) : nil
-            if let reply = InquiryDesk.ask(InquiryDesk.standard, tool, arguments, sealer: sealer, asker: sealer == nil ? nil : Asker.parent()) { own = nil; return try reply.get() }
+            func key() -> Sealer? {
+                known = (try? KeyStore.standard(mayAsk: false).find()).map { Sealer($0.key) }
+                return known
+            }
+            let reply = InquiryDesk.patiently { InquiryDesk.ask(InquiryDesk.standard, tool, arguments, sealer: known ?? key(), asker: Asker.parent(), renew: key) }
+            if let reply { own = nil; return try reply.get() }
             if own == nil { own = try Watcher() }
             return try own!.answer(tool, arguments)
         }
@@ -81,19 +84,18 @@ public final class MCPServer {
     }
 }
 
-/// Watches the traffic while no Mother is open. Starts with the first question, so that it costs nothing before.
+/// Watches the traffic while no Mother is open. Starts with the first question, so that it costs nothing before. There is no window to ask the
+/// user in, so it only tells what any program can ask the kernel about: no names and nothing that has been saved.
 private final class Watcher: @unchecked Sendable {
     private let lock = NSLock()
     private var capture: KernelCapture
     private var tracker: ConnectionTracker
     private var interfaces = InterfaceTracker(step: 1)
     private let inquiry = Inquiry()
-    /// Read once, as nobody can change it while no Mother is open.
-    private let sealer = (try? KeyStore.keychain(mayAsk: false).find()).map(Sealer.init)
     private var timer: DispatchSourceTimer?
 
     init() throws {
-        capture = try KernelCapture()
+        capture = try KernelCapture(hasNames: false)
         tracker = ConnectionTracker(step: KernelCapture.step, seesPackets: false)
         tracker.leastLatency = capture.leastLatency
         tracker.date = Date().timeIntervalSince1970
@@ -105,7 +107,6 @@ private final class Watcher: @unchecked Sendable {
             lock.withLock {
                 self.tracker.date = Date().timeIntervalSince1970
                 for event in self.capture.poll() { self.tracker.handle(event) }
-                if case .reading = self.capture.packets { self.tracker.seesPackets = true }
                 self.tracker.advance(KernelCapture.step)
                 if ticks % 2 == 0 { self.interfaces.take(self.capture.readInterfaces(), 1) }
             }
@@ -122,16 +123,8 @@ private final class Watcher: @unchecked Sendable {
     func answer(_ tool: String, _ arguments: [String: Any]) throws -> String {
         let watch = lock.withLock {
             Watch(tracker: tracker, listeners: capture.listeners, interfaces: interfaces.all, engine: capture.packets,
-                  source: "this MCP server, as Mother is not open. It only goes back to the first question")
+                  source: "this MCP server, as Mother is not open. It only goes back to the first question, and has no names")
         }
-        return try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past(watch) : .none)
-    }
-
-    /// Only the Mother with a window can ask the user, and only it can write down the answer.
-    private func past(_ watch: Watch) -> Past {
-        guard let sealer, let reader = try? ArchiveReader(Archive.standard, sealer) else { return .closed("Not included, as nothing is saved or this build of Mother has no key to it yet. Open Mother") }
-        guard let asker = Asker.parent(), reader.mayRead(asker) == true else { return .closed("Not included, as the user has not let this program read it. Open Mother and ask again") }
-        do { try reader.leaveOut(watch.tracker.watched, session: 0) } catch { return .closed("Could not be read: \(error)") }
-        return .open(reader)
+        return try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? .closed("Not included, as Mother is not open and cannot ask the user. Open Mother, and ask again") : .none)
     }
 }

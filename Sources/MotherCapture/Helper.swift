@@ -7,11 +7,15 @@ import Foundation
 /// open, and starts the helper when Mother connects.
 enum Helper {
     /// What this Mother understands. `VERSION` in `Engine/src/main.rs` has to be the same.
-    static let version = 4
+    static let version = 6
+    /// The first that only talks to Mother, and keeps the key to the history.
+    static let firstWithKeys = 6
     static let label = "local.mother.engine"
     static let program = "/Library/PrivilegedHelperTools/\(label)"
     static let settings = "/Library/LaunchDaemons/\(label).plist"
     static let socket = "/var/run/\(label).sock"
+    /// Where only root can look: which Mother to let in, and the keys to the history. `FOLDER` in `identity.rs` has to be the same.
+    static let folder = "/Library/Application Support/\(label)"
 
     /// The version that someone said no to, or removed. Nil when nobody has.
     static var declined: Int? {
@@ -19,12 +23,19 @@ enum Helper {
         set { UserDefaults.standard.set(newValue, forKey: "DeclinedHelper") }
     }
 
+    /// The build of Mother that someone did not want to give the password for, so that the helper would let it in.
+    static var declinedBuild: String? {
+        get { UserDefaults.standard.string(forKey: "DeclinedBuild") }
+        set { UserDefaults.standard.set(newValue, forKey: "DeclinedBuild") }
+    }
+
     /// Whether to ask without being told to. A no counts until the helper is installed by hand, and a no to a newer one
     /// until there is a newer one still.
-    static func shouldAsk(_ state: PacketEngine.State, declined: Int?) -> Bool {
+    static func shouldAsk(_ state: PacketEngine.State, declined: Int?, declinedBuild: String? = nil, build: String? = Fingerprint.own) -> Bool {
         switch state {
         case .off: declined == nil
         case .outdated: declined != version
+        case .stranger: build != nil && declinedBuild != build
         default: false
         }
     }
@@ -55,6 +66,16 @@ enum Helper {
         (try? Data(contentsOf: file)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
     }
 
+    /// Copies what is in a file, and nothing else. Rights that someone has put on the original must not come along, or they could
+    /// change the copy afterwards, and `install` and `cp` bring them. Until it has been checked only root can read it, as the
+    /// original may have been swapped for a link to something secret. More than any helper is never read.
+    static func copy(_ original: String, to copy: String) -> String {
+        """
+        /bin/rm -f "\(copy)"
+        (umask 077; /usr/bin/head -c 50000000 "\(original)" > "\(copy)")
+        """
+    }
+
     /// Ends the script if a copy is not the program that Mother asked to install. Any program of the user can change what
     /// lies in Mother.app while the password is typed, but only root can change the copy.
     static func check(_ copy: String, is checksum: String) -> String {
@@ -67,16 +88,23 @@ enum Helper {
         """
     }
 
-    /// Run as root. `$1` is the program to install, `$2` the description and `$3` the checksum of the program.
+    /// Run as root. `$1` is the program to install, `$2` the description, `$3` the checksum of the program, and `$4` the fingerprint and
+    /// version of the Mother to let in.
     static let install = """
         set -e
         umask 022
         /bin/mkdir -p /Library/PrivilegedHelperTools
-        /usr/bin/install -o root -g wheel -m 755 "$1" "\(program).new"
+        \(copy("$1", to: "\(program).new"))
         \(check("\(program).new", is: "$3"))
-        # A Mother that was downloaded carries a mark that says so, and macOS does not start a helper that has it.
-        /usr/bin/xattr -c "\(program).new"
+        /usr/sbin/chown root:wheel "\(program).new"
+        /bin/chmod 755 "\(program).new"
         /bin/mv -f "\(program).new" "\(program)"
+        (umask 077; /bin/mkdir -p "\(folder)")
+        /usr/sbin/chown root:wheel "\(folder)"
+        /bin/chmod -N "\(folder)"
+        /bin/chmod 700 "\(folder)"
+        (umask 077; printf '%s\\n' "$4" > "\(folder)/allowed.new")
+        /bin/mv -f "\(folder)/allowed.new" "\(folder)/allowed"
         printf %s "$2" > "\(settings).new"
         /usr/sbin/chown root:wheel "\(settings).new"
         /bin/chmod 644 "\(settings).new"
@@ -93,7 +121,8 @@ enum Helper {
 
     static let remove = """
         /bin/launchctl bootout system/\(label) 2>/dev/null
-        /bin/rm -f "\(program)" "\(settings)" "\(socket)"
+        /bin/rm -f "\(program)" "\(settings)" "\(socket)" /var/run/\(label).[0-9]
+        /bin/rm -rf "\(folder)"
         """
 
     enum Outcome { case done, declined, failed(String) }

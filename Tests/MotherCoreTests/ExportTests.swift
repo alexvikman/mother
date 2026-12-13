@@ -26,6 +26,17 @@ import Testing
         #expect(lines.dropLast().dropFirst(2).allSatisfy { !$0.contains("nil") && !$0.contains("Optional") })
     }
 
+    @Test func namesAreNeverFormulas() {
+        func written(_ app: String) -> String {
+            var t = ConnectionTracker(step: 1)
+            t.handle(.opened(Flow(id: 1, app: app, pid: 5, host: nil, ip: "9.9.9.9", port: 1)))
+            return String(decoding: Export.csv(t.sorted(by: .age, descending: false)), as: UTF8.self).components(separatedBy: "\r\n")[1]
+        }
+        #expect(written("=\u{301}cmd()").utf8.starts(with: "'=".utf8))
+        #expect(written("a;=cmd()").hasPrefix("\"a;'=cmd()\""))
+        #expect(written("a; b").hasPrefix("\"a; b\""))
+    }
+
     @Test func writesJSON() throws {
         let list = try #require(try JSONSerialization.jsonObject(with: Export.json(connections)) as? [[String: Any]])
         let known = try #require(list.first { $0["host"] as? String == "a.se" })

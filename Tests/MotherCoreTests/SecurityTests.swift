@@ -36,6 +36,49 @@ import Testing
         #expect(check("/Users/x/dev/server", .adHoc, ip: "192.168.1.5").isEmpty, "Stays on the local network")
     }
 
+    @Test func nobodyCanPassForTheHelper() {
+        func signs(_ file: String, _ program: String, isProtected: Bool = true) -> [Sign] {
+            let item = StartupItem(label: "local.mother.engine", file: file, program: program, isRoot: file.hasPrefix("/Library/LaunchDaemons"))
+            return SecurityCheck(tracker: ConnectionTracker(step: 1), listeners: [], startup: [item]) { path, _ in
+                var f = ProgramFacts(path: path, signature: .adHoc)
+                f.isProtected = isProtected
+                return f
+            }.run()
+        }
+        let file = "/Library/LaunchDaemons/local.mother.engine.plist", program = "/Library/PrivilegedHelperTools/local.mother.engine"
+        #expect(Helper.program == program && Helper.settings == file)
+        #expect(signs(file, program).map(\.title) == ["Mother's own helper"])
+        #expect(signs(file, program, isProtected: false).map(\.level) == [.high])
+        for other in [signs("/Users/v/Library/LaunchAgents/x.plist", "/Users/v/.cache/evil"), signs(file, "/Users/v/evil"), signs("/Users/v/Library/LaunchAgents/x.plist", program), signs("/Users/v/Library/LaunchAgents/x.plist", "/usr/bin/env")] {
+            #expect(other.map(\.level) == [.medium] && other[0].title != "Mother's own helper")
+        }
+    }
+
+    @Test func cannotHideBehindUDPOrManyNames() {
+        func has(_ signs: [Sign], _ title: String) -> Bool { signs.contains { $0.title.contains(title) } }
+        var t = ConnectionTracker(step: 1, seesPackets: true), facts = ProgramFacts(path: "/Users/x/tool", signature: .adHoc)
+        facts.isRunning = true
+        func run() -> [Sign] { SecurityCheck(tracker: t, listeners: [], startup: []) { _, _ in facts }.run() }
+        var s = FlowStats(); s.bytesOut = 90_000_000
+        t.handle(.opened(Flow(id: 1, app: "tool", pid: 7, transport: .udp, host: nil, ip: "", port: 0, localPort: 6000, path: "/Users/x/tool")))
+        #expect(!has(run(), "not known to whom"), "Has sent nothing yet")
+        t.handle(.updated(1, s))
+        #expect(has(run(), "not known to whom"))
+        facts.signature = developer
+        #expect(run().isEmpty)
+
+        facts.signature = .adHoc
+        t = ConnectionTracker(step: 1, seesPackets: true)
+        for i in 0..<10 {
+            t.date = 1000 + Double(i) * 60
+            t.handle(.opened(Flow(id: UInt64(i + 1), app: "tool", pid: 7, host: "a\(i).apple.com", ip: "9.9.9.9", port: 443, localPort: 50_000 + UInt16(i), path: "/Users/x/tool")))
+            s.bytesOut = 8_000_000
+            t.handle(.updated(UInt64(i + 1), s))
+        }
+        #expect(has(run(), "steady interval") && has(run(), "far more"))
+        #expect(run().contains { $0.evidence.contains { $0.contains("9.9.9.9, under 10 names") } })
+    }
+
     @Test func findsWhatStandsOut() {
         func worst(_ signs: [Sign]) -> Sign.Level? { signs.map(\.level).max() }
         func has(_ signs: [Sign], _ title: String, _ level: Sign.Level) -> Bool { signs.contains { $0.title.contains(title) && $0.level == level } }

@@ -125,7 +125,7 @@ final class Updater {
         let alert = NSAlert(), notes = plain(release.notes)
         alert.messageText = "Mother \(release.version) is available"
         alert.informativeText = "You have Mother \(current)." + (notes.isEmpty ? "" : "\n\n\(notes)") + "\n\n"
-            + (obstacle ?? "Mother opens again by itself. macOS then asks if the new version may use the key “Mother history”: choose Always Allow. If the helper is new too, it also asks for an administrator’s password.")
+            + (obstacle ?? "Mother opens again by itself. If the helper is new too, macOS asks for an administrator’s password. Without the helper, macOS asks if the new version may use the key “Mother history”: choose Always Allow.")
         alert.addButton(withTitle: obstacle == nil ? "Install" : "Show Release")
         alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
         alert.addButton(withTitle: "Skip This Version")

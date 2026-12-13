@@ -7,8 +7,9 @@ import os
 /// Listening to packets takes administrator rights, so a password is needed once, to install the helper. It only uses
 /// those rights to open the network, and gives them up before it reads what strangers send.
 public final class PacketEngine: Sendable {
-    /// `off` is when there is no helper, and `outdated` when the one installed is of another version than Mother needs.
-    public enum State: Sendable, Equatable { case off, asking, starting, reading([String]), outdated, failed(String) }
+    /// `off` is when there is no helper, `outdated` when the one installed is of another version than Mother needs, and `stranger` when it
+    /// was installed by another build of Mother than this, and does not let this one in.
+    public enum State: Sendable, Equatable { case off, asking, starting, reading([String]), outdated, stranger, failed(String) }
 
     private struct Inner {
         var state = State.off
@@ -27,9 +28,10 @@ public final class PacketEngine: Sendable {
 
     private let socket: String
 
-    public init() {
+    /// With `isIdle` it never connects, for those that get no names.
+    public init(isIdle: Bool = false) {
         socket = Helper.socket
-        if Helper.isInstalled { connect() }
+        if !isIdle, Helper.isInstalled { connect() }
     }
 
     /// Connects to something that stands in for the helper.
@@ -54,7 +56,7 @@ public final class PacketEngine: Sendable {
     /// Asks for the password at once if the helper is missing or too old, unless the answer has been no before.
     public func offer() {
         inner.withLock { $0.asksFirst = true }
-        guard Helper.source != nil, Helper.shouldAsk(state, declined: Helper.declined) else { return }
+        guard Helper.source != nil, Helper.shouldAsk(state, declined: Helper.declined, declinedBuild: Helper.declinedBuild) else { return }
         inner.withLock { $0.asksFirst = false }
         install()
     }
@@ -72,21 +74,22 @@ public final class PacketEngine: Sendable {
     public func install() {
         let before = state
         guard before != .asking else { return }
-        guard let source = Helper.source, let checksum = Helper.checksum(of: source), let description = try? Helper.description(owner: getuid()) else {
+        guard let source = Helper.source, let checksum = Helper.checksum(of: source), let description = try? Helper.description(owner: getuid()), let build = Fingerprint.own else {
             return hangUp(.failed("mother-engine is missing. Build the app with scripts/bundle.sh."))
         }
         hangUp(.asking)
-        Helper.runAsRoot(Helper.install, [source.path, description, checksum],
-                         prompt: "Mother wants to install a helper that reads the names of the servers your apps connect to. Without it, Mother shows addresses instead.") { [weak self] outcome in
+        Helper.runAsRoot(Helper.install, [source.path, description, checksum, "\(build) \(Fingerprint.version)"],
+                         prompt: before == .stranger ? "Mother wants to install its helper again, as it only talks to the copy of Mother that installed it." : "Mother wants to install a helper that reads the names of the servers your apps connect to. Without it, Mother shows addresses instead.") { [weak self] outcome in
             switch outcome {
             case .done:
                 Helper.declined = nil
+                Helper.declinedBuild = nil
                 self?.connect(isFirst: true)
             case .failed(let reason): self?.hangUp(.failed("The helper could not be installed: \(reason.prefix(160))"))
             // Saying no is not an error.
             case .declined:
                 if case .reading = before { self?.connect(); return }
-                Helper.declined = Helper.version
+                if before == .stranger { Helper.declinedBuild = build } else { Helper.declined = Helper.version }
                 self?.hangUp(before)
             }
         }
@@ -95,13 +98,17 @@ public final class PacketEngine: Sendable {
     /// Asks for the password and takes the helper away.
     public func remove() {
         guard state != .asking else { return }
+        // The helper takes the key to the history with it.
+        let isMoved = KeyStore.moveToKeychain()
         Helper.runAsRoot(Helper.remove, prompt: "Mother wants to remove its helper.") { [weak self] outcome in
             switch outcome {
             case .done:
                 Helper.declined = Helper.version
                 self?.hangUp(.off)
-            case .failed(let reason): self?.hangUp(.failed("The helper could not be removed: \(reason.prefix(160))"))
-            case .declined: break
+            case .failed(let reason):
+                if isMoved { KeyStore.moveBack() }
+                self?.hangUp(.failed("The helper could not be removed: \(reason.prefix(160))"))
+            case .declined: if isMoved { KeyStore.moveBack() }
             }
         }
     }
@@ -131,25 +138,32 @@ public final class PacketEngine: Sendable {
     }
 
     private func take(_ data: Data, _ run: Int) {
-        let end: State? = inner.withLock { state in
-            guard state.run == run else { return nil }
-            if data.isEmpty { return .failed("The helper stopped.") }
+        // How it ended, if it did, and the helper's question of who this is.
+        let (end, question): (State?, String?) = inner.withLock { state in
+            var question: String?
+            guard state.run == run else { return (nil, nil) }
+            if data.isEmpty { return (.failed("The helper stopped."), nil) }
             state.rest.append(data)
             while let end = state.rest.firstIndex(of: 10) {
                 let line = String(decoding: state.rest[state.rest.startIndex..<end], as: UTF8.self)
                 state.rest.removeSubrange(state.rest.startIndex...end)
+                if line.hasPrefix("status\tquestion\t") { question = String(line.dropFirst(16)); continue }
+                if line == "status\tstranger" { return (.stranger, nil) }
                 switch PacketNews(line: line) {
-                case .version(let version): if version != Helper.version { return .outdated }
+                case .version(let version): if version != Helper.version { return (.outdated, nil) }
                 case .reading(let interfaces): state.state = .reading(interfaces)
-                case .failed(let reason): return .failed("Packets cannot be read: \(reason)")
+                case .failed(let reason): return (.failed("Packets cannot be read: \(reason)"), nil)
                 case let news?: if state.news.count < Self.mostNews { state.news.append(news) }
                 case nil: break
                 }
             }
-            return nil
+            return (nil, question)
+        }
+        if let question, let answer = HelperDoor.answer(question, .packets) {
+            try? inner.withLockUnchecked { $0.run == run ? $0.connection : nil }?.write(contentsOf: Data(answer.utf8))
         }
         guard let end else { return }
         hangUp(end)
-        if end == .outdated, inner.withLock({ $0.asksFirst }) { offer() }
+        if end == .outdated || end == .stranger, inner.withLock({ $0.asksFirst }) { offer() }
     }
 }

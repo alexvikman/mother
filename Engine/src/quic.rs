@@ -136,20 +136,23 @@ pub const LONGEST_HELLO: usize = 16 * 1024;
 
 /// Puts pieces together in the right order. Browsers shuffle them on purpose.
 #[derive(Default)]
-pub struct Assembly(BTreeMap<u64, Vec<u8>>);
+pub struct Assembly {
+    pieces: BTreeMap<u64, Vec<u8>>,
+    size: usize,
+}
 
 impl Assembly {
     pub fn add(&mut self, pieces: Pieces) {
         for (offset, bytes) in pieces {
-            let known = self.0.get(&offset).map_or(0, Vec::len);
-            let size: usize = self.0.values().map(Vec::len).sum();
+            let known = self.pieces.get(&offset).map_or(0, Vec::len);
             // Anyone can send pieces, so neither their number nor their size may grow freely.
             if bytes.len() > known
                 && offset.saturating_add(bytes.len() as u64) <= LONGEST_HELLO as u64
-                && size - known + bytes.len() <= LONGEST_HELLO
-                && (known > 0 || self.0.len() < 256)
+                && self.size - known + bytes.len() <= LONGEST_HELLO
+                && (known > 0 || self.pieces.len() < 256)
             {
-                self.0.insert(offset, bytes);
+                self.size += bytes.len() - known;
+                self.pieces.insert(offset, bytes);
             }
         }
     }
@@ -157,7 +160,7 @@ impl Assembly {
     /// The beginning, as far as it is known without gaps.
     pub fn start(&self) -> Vec<u8> {
         let mut all = vec![];
-        for (offset, bytes) in &self.0 {
+        for (offset, bytes) in &self.pieces {
             let offset = *offset as usize;
             if offset > all.len() {
                 break;
@@ -259,11 +262,11 @@ pub mod tests {
         for i in 0..5000u64 {
             all.add(vec![(i, vec![0; 3000]), (u64::MAX - i, vec![0; 10]), (60_000 + i, vec![0; 3000])]);
         }
-        assert!(all.0.values().map(Vec::len).sum::<usize>() <= LONGEST_HELLO);
+        assert!(all.pieces.values().map(Vec::len).sum::<usize>() <= LONGEST_HELLO);
         for i in 0..5000u64 {
             all.add(vec![(i * 2, vec![0; 1])]);
         }
-        assert!(all.0.len() <= 256);
+        assert!(all.pieces.len() <= 256);
         // A shorter piece sent again does not replace what is known.
         let mut all = Assembly::default();
         all.add(vec![(0, vec![1; 50]), (0, vec![1; 5])]);

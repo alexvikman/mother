@@ -6,6 +6,7 @@ mod analysis;
 mod capture;
 mod dns;
 mod filter;
+mod identity;
 mod packet;
 mod protocols;
 mod quic;
@@ -15,7 +16,7 @@ mod tls;
 
 /// Goes up when Mother needs a newer helper than the one installed, as that takes the password again.
 /// `Helper.version` in Swift has to be the same.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 6;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
