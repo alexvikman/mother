@@ -39,8 +39,9 @@ public struct Device: Sendable, Identifiable, Equatable {
     public var address: String { addresses.first { !$0.contains(":") } ?? addresses.first ?? "" }
 
     /// The name without the end that all have. Nil for those that browsers make up, which are new each time.
+    /// Anyone on the network can choose one, also to mislead an assistant that reads it. Real ones have no spaces, so none is left to write with.
     static func name(_ text: String) -> String? {
-        let name = Alert.tidy(text.hasSuffix(".local") ? String(text.dropLast(6)) : text, 80)
+        let name = String(Alert.tidy(text.hasSuffix(".local") ? String(text.dropLast(6)) : text, 63).map { $0.isLetter || $0.isNumber || "-_.".contains($0) ? $0 : "-" })
         return name.isEmpty || UUID(uuidString: name) != nil ? nil : name
     }
 
