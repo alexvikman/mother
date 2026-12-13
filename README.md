@@ -142,13 +142,44 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
 - **Something contacts a harmful site**, if the lists are on.
 - **A network is close to its limit**, or has reached it.
-- **Something you have asked about happens**, see below.
+- **An app sends or receives far more than usual**, see below.
+- **One of your own rules is met**, see below.
 
 Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports and each new network, and for an hour with name servers and proxies. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
 
-### Your own alerts
+### In plain words
 
-Press `f` on a connection, an app or a site to be told when that site is contacted, or when the app has sent more than 1 GB or received more than 10 GB in a day. Open connections to sites you have asked about get a star. In **Settings** you can write others with the same words as in the filter, such as `kind:telemetry` or `process:dropbox`, choose another amount, and take them away. You are told once a day for each app, or once a day when it is about an amount. Amounts count what is used while Mother is open.
+Press `e` on a connection, an app, an open port or a line in Health, or click **Explain…** in Details. Mother says what the app is, who is at the other end and what for, whether others can read what is sent, what stands out, and what you can do about it. Parts of macOS, such as `rapportd` and `apsd`, are described too, if Apple has signed them.
+
+The text is put together from what Mother knows, and no AI is involved, so it says the same each time and tells when something is not known. Nothing is sent or looked up on the internet for it. It goes by what has happened since Mother was opened. *Nothing stands out* does not mean that something is safe, only that Mother sees no reason to look closer.
+
+### Your own rules
+
+Under **Rules** you decide what Mother should look for. A rule says which connections it is about, such as those to certain countries, and what happens then: Mother tells you at once, or when there has been more than a certain amount or number of connections in a day or within an hour. **New Rule…**, or `n`, opens a form with some to start from, such as traffic to countries you do not expect, large uploads and traffic without encryption.
+
+Conditions can be put together with *and* and *or*, turned around with *is not*, and given lists with *is in* and *is not in*. What the form cannot show can be written as text, with the same words as in the [filter](#filter). These tell you about:
+
+| Rule | |
+|---|---|
+| `to:internet country in (cn, ru)` | anything that goes to China or Russia |
+| `to:internet country not in (eu, gb, no, us, unknown)` | anything that goes elsewhere than you expect |
+| `kind:ai !(app:claude or app:chatgpt)` | other apps than those two that use AI services |
+| `app:dropbox hour:0-6 sent:>10MB` | Dropbox sending a lot in one connection at night |
+| `encrypted:no to:internet !port:80` | what others can read, except old web pages |
+
+**Every rule is tried on what is saved**, while you write it and later under Rules: how many times Mother would have told you, about which apps and where they went. A rule that hits too much or nothing at all shows at once.
+
+A rule can also say *block*. **Mother cannot block real traffic yet**, so until then such a rule only shows what it would have stopped.
+
+`f` on a connection, an app or a site makes a simple rule at once. Open connections to what you have asked about get a star. You are told once a day for each app, or once a day when it is about an amount. Amounts count what is used while Mother is open. Countries come from the address, so they say where the server is thought to be, not who runs it, and large services answer from many countries. They need the list of countries that comes with Mother.
+
+### Unusual amounts
+
+Mother tells you when an app has sent or received far more in a day than it tends to: ten times an ordinary day, twice the most there has been in one, and at least 100 MB sent or 2 GB received. It goes by the last 28 days, and needs five days when the app was used before it says anything. Traffic on the local network is left out, as a backup at home can be of any size. It needs the history, and can be turned off in Settings.
+
+### Privacy
+
+**Privacy** shows which apps send telemetry, analytics and advertising, to whom, how much, and whether it has become more than in the period before. It goes by the [names](#what-traffic-is-for) of where traffic goes, so it needs names turned on, and shows the least there is: a company can also receive such things at the same address as everything else. **Make a Rule…** starts a rule from it.
 
 ### While you were away
 
@@ -197,7 +228,7 @@ A list of where someone has been should not lie around for anyone to read:
 
 **Without the helper, macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
 
-How much each network has been used is kept for 31 days whatever you choose, as a limit is for a whole month. The names and limits that you have given networks, and your own alerts, stay until you take them away, also when you erase the rest.
+How much each network has been used is kept for 31 days whatever you choose, as a limit is for a whole month. The names and limits that you have given networks, and your own rules, stay until you take them away, also when you erase the rest.
 
 **Settings** shows how much there is, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
 
@@ -207,9 +238,13 @@ The icon in the menu bar shows how much goes in and out and which apps are busie
 
 This keeps out programs that go through your files. It does not stop malware that is made to attack Mother itself, such as by changing `Mother.app` or its settings, has administrator rights, or can control your screen and keyboard.
 
-## Ask Claude about the traffic
+## Ask an AI assistant about the traffic
 
-Mother has an MCP server, so that Claude and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of Claude or any other program. For Claude Code:
+Mother has an MCP server, so that Claude, Codex and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of any other program. **Settings** has the commands ready to copy, with the path to your copy of Mother. Start a new session with the assistant afterwards.
+
+### Claude
+
+For Claude Code:
 
 ```bash
 claude mcp add --scope user mother -- "$PWD/build/Mother.app/Contents/MacOS/Mother" --mcp
@@ -221,6 +256,26 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 "mother": { "command": "/path/to/Mother.app/Contents/MacOS/Mother", "args": ["--mcp"] }
 ```
 
+### Codex
+
+```bash
+codex mcp add mother -- "$PWD/build/Mother.app/Contents/MacOS/Mother" --mcp
+```
+
+Codex in the terminal, the ChatGPT app and the extension for editors share the same settings. Without the `codex` command, add this to `~/.codex/config.toml`, with the full path, and restart the app:
+
+```toml
+[mcp_servers.mother]
+command = "/path/to/Mother.app/Contents/MacOS/Mother"
+args = ["--mcp"]
+```
+
+### Others
+
+Any assistant that can start a local MCP server over stdio can use Mother, if it is signed by a known developer and uses the hardened runtime, see below. An assistant that runs its servers inside its own sandbox cannot reach the Mother that is open.
+
+### What it can do
+
 | Tool | Answers |
 |---|---|
 | `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
@@ -230,14 +285,29 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
 | `list_open_ports` | Who can be reached, by whom |
 | `dns_lookups` | Names that have been looked up |
+| `list_rules` | Your own rules, and how often they have been met today |
+| `try_rule` | What a rule would have done with what is saved |
+| `propose_rule` | Suggests a rule, such as telling you when something goes to a certain country. Nothing is added unless you say yes |
 
-The server asks the Mother that is open. If none is open, it watches by itself from the first question, but then without names and without anything that has been saved. So leave Mother open. The tools can only read. They cannot block, change or start anything.
+The server asks the Mother that is open. If none is open, it watches by itself from the first question, but then without names and without anything that has been saved. So leave Mother open.
 
-**Mother asks before anyone gets to know anything.** The first time that a program asks, a question with its name and who signed it comes up in Mother's window, and nothing is given out until you have allowed it. A yes lasts until the program that asked has ended, such as one session of Claude Code, and is not saved. The next session has to ask again. Settings shows those that are running, when they last asked, and lets you take a yes back.
+There are also questions ready to ask, which Claude Code shows as commands such as `/mcp__mother__week`. In an assistant that does not show them, ask in your own words.
+
+| Question | |
+|---|---|
+| `week` | Go through the last 7 days: what used the most, what is new and what stands out |
+| `suspicious` | Is there any sign that this Mac has been hacked? |
+| `app` | What does this app do on the network? Takes the name of the app |
+| `privacy` | Which apps send telemetry, analytics and advertising, and to whom |
+| `rules` | Suggests rules that suit how the Mac is used, after trying them on the history |
+
+**An assistant can look and suggest, but not change anything.** When it suggests a rule, Mother asks you in its window. Mother writes the question from what the rule does, and tells what it would have done so far. Only names of apps and sites come from the assistant, in quotation marks, so that it cannot say one thing and do another. It is asked one at a time, and after three times no Mother takes no more suggestions in that session. Assistants cannot change or take away rules, trace routes or change settings.
+
+**Mother asks before anyone gets to know anything.** The first time that a program asks, a question with its name and who signed it comes up in Mother's window, and nothing is given out until you have allowed it. A yes lasts until the program that asked has ended, such as one session of Claude Code or Codex, and is not saved. The next session has to ask again. Settings shows those that are running, when they last asked, and lets you take a yes back.
 
 Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell are not, as anyone can change them, and neither is a program that was started with one of the known settings that make it run code from elsewhere. Questions and answers are encrypted with Mother's key on their way between its own processes, so that no other program can listen in or answer in Mother's place.
 
-This cannot stop everything. Within a session that you have allowed, whatever can make the assistant ask, or run code in it, such as an extension, can also read the answer. And any program can start Claude in its own way and hope for a yes. If the question comes when you have not just asked about your traffic, say no.
+This cannot stop everything. Within a session that you have allowed, whatever can make the assistant ask, or run code in it, such as an extension, can also read the answer. And any program can start an assistant in its own way and hope for a yes. If the question comes when you have not just asked about your traffic, say no.
 
 **What you ask about leaves the Mac.** Mother itself sends nothing about what it sees, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
@@ -255,7 +325,8 @@ The check looks for things that back doors tend to have in common: programs that
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
-| `9` | Rules | What is blocked and allowed |
+| `9` | Rules | Your own rules: what each is about, how often it has been met today and what it would have done so far |
+| `0` | Privacy | Which apps send telemetry, analytics and advertising, to whom, and whether it is more than before |
 
 Closed and blocked connections stay in the table for 12 seconds. After that they are found under History, which shows the latest 5,000, also from before Mother was started. Unknown connections wait at the top until you answer.
 
@@ -272,6 +343,7 @@ Colour is only used where it means something: green for download, blue for uploa
 | `A` | Group by app, kind, domain, owner or country |
 | `v` | Trace the route to the server |
 | `t` | Show or hide the history |
+| `e` | Explain what is selected in plain words. A click on a notification, or on a line in While you were away, does the same |
 | `f` | Tell me when an app or a site is used, or uses a lot |
 | `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
 | `y` / `Y` | Allow a waiting connection once / always |
@@ -279,9 +351,10 @@ Colour is only used where it means something: green for download, blue for uploa
 | `/` | Filter, for example `process:safari port:443 !country:us` |
 | `s` / `r` | Next sort column / reverse |
 | `d` | In Activity: switch between down and up |
-| `space`, `d` | In Rules: switch between block and allow, delete |
+| `n` | In Rules and Privacy: make a rule |
+| `enter`, `space`, `d`, `u` | In Rules: change, turn on or off, delete, undo that |
 | `i` | Names or addresses |
-| `w` | In Graphs and Health: how far back to look |
+| `w` | In Graphs, Health and Privacy: how far back to look |
 | `←` `→`, `↑` `↓` | In Graphs: choose a period, choose an app |
 | `space`, `enter` | In Health: show all of a finding, show its connections |
 | `x` | Clear the statistics. What is saved stays |
@@ -296,7 +369,7 @@ When several rules match, the narrowest one wins.
 
 ## Filter
 
-Words are searched for everywhere. These fields narrow it down, and every term has to match:
+Words are searched for everywhere. These fields narrow it down, and everything that stands beside each other has to match:
 
 | Field | Matches |
 |---|---|
@@ -305,13 +378,31 @@ Words are searched for everywhere. These fields narrow it down, and every term h
 | `port:`, `sport:`, `dport:` | Either port, local port, remote port |
 | `src:` | Local address |
 | `proto:`, `state:` | For example `quic`, `reset` |
-| `country:`, `pid:` | Country code, process id |
+| `country:` | Country code or name, `eu` for all of the EU, or `unknown` |
+| `to:` | `internet` or `local` |
+| `encrypted:` | `yes` or `no`. Neither finds those where it is not known |
+| `sent:`, `received:`, `used:` | How much, such as `>10MB` |
+| `lasted:` | How long, such as `>8h` |
+| `day:`, `hour:` | When it was opened, such as `sat` and `22-6` |
+| `path:`, `pid:` | Where the program is, process id |
 | `direction:` | `in` or `out`, for TCP: who opened the connection |
 | `kind:`, `service:` | What the destination is for, such as `ai` or `telemetry`, and who it belongs to, such as `openai` |
 | `owner:` | Who runs the network of the address, part of it is enough |
 | `list:` | `tracker`, `phishing` or `malware`, or `harmful` for both of the last two, if the lists are on |
 
-`!` in front leaves out what matches, quotes hold values with spaces (`process:"microsoft teams"`) and slashes hold a regular expression (`host:/^api\./`).
+They can be put together:
+
+| | |
+|---|---|
+| `app:safari or app:chrome` | One of them is enough. `and` and `or` can also be written `&&` and `\|\|` |
+| `!country:us`, `not country:us` | Leaves out what matches |
+| `kind:ai (app:code or app:cursor)` | Parentheses keep things together. Without them, `and` goes before `or` |
+| `country in (cn, ru)`, `country:cn,ru` | Any in the list |
+| `country not in (se, no)` | None in the list |
+| `port:>1024`, `port:8000-9000` | More than, or from one to another |
+| `ip:10.0.0.0/8` | A range of addresses |
+| `process:"microsoft teams"` | Quotes hold values with spaces |
+| `host:/^api\./` | Slashes hold a regular expression |
 
 ## Development
 

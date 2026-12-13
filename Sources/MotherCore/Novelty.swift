@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that the user may want to know at once.
 public struct Alert: Sendable, Equatable {
-    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted }
+    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual }
     public let kind: Kind
     public let title: String, text: String
     /// For one line in a list: which app, if any, and what it is about.
@@ -19,7 +19,7 @@ public struct Alert: Sendable, Equatable {
         self.app = Self.tidy(app, 80); self.subject = Self.tidy(subject, 120); self.filter = filter
     }
 
-    static func tidy(_ text: String, _ most: Int) -> String {
+    public static func tidy(_ text: String, _ most: Int) -> String {
         let safe = text.unicodeScalars.filter { ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
         return String(String(String.UnicodeScalarView(safe)).prefix(most))
     }
@@ -130,8 +130,8 @@ extension Alert {
     /// For Health. Nil when nothing has happened.
     public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
         guard !alerts.isEmpty else { return nil }
-        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit].contains($0.kind) }
-        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for")]
+        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount")]
         let parts = names.compactMap { kind, name in
             let n = alerts.count { $0.kind == kind }
             return n == 0 ? nil : "\(n) \(name)\(n == 1 || kind == .wanted ? "" : "s")"
@@ -150,6 +150,7 @@ extension Alert {
         case .harmful: "Known as harmful"
         case .limit: "Used up"
         case .wanted: "Asked for"
+        case .unusual: "More than usual"
         }
     }
 }
@@ -201,9 +202,9 @@ public struct KnownPrograms: Sendable {
     public func isKnown(_ path: String) -> Bool { places[Self.place(path)] != nil }
 
     /// Who signed it before, if that was someone else. An update from the same maker is nothing to tell about, and neither is something that
-    /// was never signed by anyone.
+    /// was never signed by anyone. A program from Apple in the place of someone else's counts too, as it could be a shell.
     public func otherMaker(_ path: String, _ signature: Signature) -> Signature? {
-        guard let before = places[Self.place(path)], before.isTrusted, signature != .unknown, signature != .apple, Self.team(before) != Self.team(signature) else { return nil }
+        guard let before = places[Self.place(path)], before.isTrusted, signature != .unknown, Self.team(before) != Self.team(signature) else { return nil }
         return before
     }
 

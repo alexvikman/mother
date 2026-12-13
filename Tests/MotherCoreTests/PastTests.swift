@@ -162,7 +162,7 @@ import Testing
         #expect(known.otherMaker(path, .developer("New Name AB (ABCDE12345)", notarized: false)) == nil, "The same maker, with a new name")
         #expect(known.otherMaker(path, .appStore("ABCDE12345")) == nil && known.otherMaker(path, .unknown) == nil)
         #expect(known.otherMaker("/opt/tool", .none) == nil && known.otherMaker("/never/seen", .none) == nil)
-        for other in [Signature.developer("Example AB (ZZZZZ99999)", notarized: true), .adHoc, .none, .broken, .other("Example AB (ABCDE12345)")] { #expect(known.otherMaker(path, other) == maker, "\(other)") }
+        for other in [Signature.developer("Example AB (ZZZZZ99999)", notarized: true), .apple, .adHoc, .none, .broken, .other("Example AB (ABCDE12345)")] { #expect(known.otherMaker(path, other) == maker, "\(other)") }
         known.accept(path, "App", .adHoc)
         #expect(known.otherMaker(path, .adHoc) == nil, "Only told once")
         // What was seen last counts, whichever order they come in.
@@ -224,16 +224,16 @@ import Testing
         _ = see(&list, t, 1); _ = see(&list, t, 2)
         func count(_ id: UInt64, _ up: Double, _ day: String = "1") -> [Alert] { list.count(id, Usage(down: 5_000_000_000, up: up), day: day, date: 1) }
         let before = count(1, 600_000_000) + count(2, 5_000_000_000), at = count(1, 600_000_000), after = count(1, 600_000_000)
-        #expect(before.isEmpty && at.first?.title == "A: more than 1 GB sent today" && after.isEmpty && list.used(item, day: "1") == 1_800_000_000)
-        let tomorrow = count(1, 1), used = list.used(item, day: "2")
+        #expect(before.isEmpty && at.first?.title == "A: more than 1 GB sent today" && after.isEmpty && list.used(item, day: "1", date: 0) == 1_800_000_000)
+        let tomorrow = count(1, 1), used = list.used(item, day: "2", date: 0)
         #expect(tomorrow.isEmpty && used == 0)
         _ = count(1, 7, "2")
         list.end(1)
         _ = count(1, 7, "2")
-        #expect(list.used(item, day: "2") == 7)
+        #expect(list.used(item, day: "2", date: 0) == 7)
         // Nothing that happened is left when the history is erased.
         list.forget()
-        #expect(list.used(item, day: "2") == 0 && list.all == [item] && list.isUnsaved)
+        #expect(list.used(item, day: "2", date: 0) == 0 && list.all == [item] && list.isUnsaved)
     }
 
     @Test func hasRoomForSoMany() {

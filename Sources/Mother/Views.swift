@@ -29,6 +29,7 @@ extension Monitor {
         case .interfaces: drawInterfaces(area)
         case .dns: drawDNS(area)
         case .rules: drawRules(area)
+        case .privacy: drawPrivacy(area)
         }
         drawHeader()
         if let held { drawHold(held) } else if let away { drawAway(away) }
@@ -38,6 +39,7 @@ extension Monitor {
         case .help: drawHelp()
         case .route: if let route { drawRoute(route) }
         case .away: if let awayReport { drawAbsence(awayReport) }
+        case .explain: if let explained { drawExplanation(explained.name, explained.explanation) }
         default: break
         }
     }
@@ -180,24 +182,24 @@ extension Monitor {
         }
         if case .filter = mode {
             if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  service:  list:  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
+                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  list:  to:  encrypted:  sent:>10MB     or  ( )  ! leaves out     in (a, b)", x, y, Palette.secondary)
             }
             return
         }
         var hints: [(String, String)] = switch tab {
-        case .rules: [("space", "Allow or block"), ("d", "Delete")]
-        case .activity: [("enter", "Show connections"), ("b", "Block"), ("d", direction == .down ? "Show up" : "Show down"), ("s", "Sort")]
+        case .rules: rule != nil ? [("space", "Allow or block"), ("d", "Delete")] : own == nil ? [("n", "New rule")] : [("enter", "Change"), ("space", "Turn on or off"), ("d", "Delete"), ("n", "New rule")]
+        case .privacy: [("enter", "Show connections"), ("e", "Explain"), ("w", "Longer or shorter time"), ("n", "Make a rule")]
+        case .activity: [("enter", "Show connections"), ("e", "Explain"), ("b", "Block"), ("d", direction == .down ? "Show up" : "Show down"), ("s", "Sort")]
         case .graphs: [("← →", "Choose a time, or drag over several"), ("↑ ↓", "Choose an app"), ("enter", "Show connections"), ("w", "Longer or shorter time"), ("esc", "Show all")]
-        case .health: [("enter", "Show connections"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
+        case .health: [("enter", "Show connections"), ("e", "Explain"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
         case .sockets, .interfaces: [("c", "Copy")]
         case .dns: []
         case .overview where group != nil: [("space", "Open or close"), ("b", "Block"), ("a", "Ungroup"), ("A", "Group by something else"), ("t", "History"), ("s", "Sort")]
-        case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("f", "Tell me"), ("i", "Names or addresses"), ("s", "Sort")]
-        case .details: [("b", "Block"), ("c", "Copy"), ("f", "Tell me"), ("v", "Trace the route"), ("esc", "Back")]
+        case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("e", "Explain"), ("f", "Tell me"), ("i", "Names or addresses"), ("s", "Sort")]
+        case .details: [("b", "Block"), ("c", "Copy"), ("e", "Explain"), ("f", "Tell me"), ("v", "Trace the route"), ("esc", "Back")]
         }
         if !isSimulated {
             hints.removeAll { $0.0 == "b" }
-            if tab == .rules { hints = [] }
         } else { hints.removeAll { $0.0 == "v" }
         }
         if held != nil { hints = [("y", "Allow once"), ("n", "Block once"), ("shift", "Always")] }
@@ -579,10 +581,9 @@ extension Monitor {
             y += 46
         } else {
             var end = right.y + 42 + 26 + 76 + Float(numbers.count) * 20
-            if traceable(f) != nil {
-                _ = button("Trace the route…", right.x, end + 10, .traceRoute)
-                end += 36
-            }
+            let next = button("Explain…", right.x, end + 10, .explain)
+            if traceable(f) != nil { _ = button("Trace the route…", next, end + 10, .traceRoute) }
+            end += 36
             y = max(y, end) + 14
         }
 
@@ -816,37 +817,6 @@ extension Monitor {
         }
     }
 
-    // MARK: - 9 Rules
-
-    private func drawRules(_ area: Rect) {
-        let list = rules.all
-        rows = list.map { .rule($0.target) }
-        if rule == nil { rule = list.first?.target }
-        guard isSimulated else {
-            heading("Rules", area.x, area.y)
-            canvas.text("Mother can only watch real traffic so far. Rules will work here once the network filter is in place.", area.x, area.y + 28, Palette.secondary)
-            canvas.text("Start Mother with --demo to try rules on simulated traffic.", area.x, area.y + 48, Palette.tertiary)
-            return
-        }
-        heading("Rules", area.x, area.y, note: "The narrowest rule wins. Everything else is allowed.")
-        let y0 = area.y + 26
-        let x: [Float] = [area.x + 8, area.x + 90, area.x + 230]
-        for (title, x) in zip(["Action", "App", "Destination"], x) { canvas.text(title, x, y0, Palette.tertiary) }
-        divider(area.x, y0 + 20, area.w)
-        if list.isEmpty { canvas.text("No rules yet. Select a connection and press b to make one.", area.x + 8, y0 + 30, Palette.secondary) }
-        let range = visibleRange(Int((area.bottom - y0 - 25) / 24), selected: list.firstIndex { $0.target == rule })
-        for (i, item) in list[range].enumerated() {
-            let row = Rect(x: area.x, y: y0 + 25 + Float(i) * 24, w: area.w, h: 24)
-            let y = row.y + 4
-            drawRowBackground(row, selected: item.target == rule)
-            hits.append((row, .rule(item.target)))
-            canvas.text(item.action == .block ? "Block" : "Allow", x[0], y, item.action == .block ? Palette.red : Palette.green)
-            canvas.text(item.target.app == nil ? "All apps" : name(of: item.target), x[1], y, item.target.app == nil ? Palette.secondary : Palette.primary)
-            let place = item.target.host.map { RuleStore.isAddress($0) ? $0 : "\($0) and everything under it" } ?? "Everything"
-            canvas.text(place, x[2], y, item.target.host == nil ? Palette.secondary : Palette.primary)
-        }
-    }
-
     // MARK: - On top of everything
 
     func panel(_ w: Float, _ h: Float) -> Rect {
@@ -909,12 +879,12 @@ extension Monitor {
 
     private func drawHelp() {
         let keys: [(String, String)] = [
-            ("1–9, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
+            ("1–0, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
             ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
-            ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
+            ("e", "Explain what is selected in plain words"), ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
             ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"),
-            ("i", "Names or addresses"), ("w", "In Graphs and Health, how far back to look"), ("x", "Clear the statistics"),
+            ("i", "Names or addresses"), ("w", "In Graphs, Health and Privacy, how far back to look"), ("x", "Clear the statistics"),
             ("v", "Trace the route to the server"),
             (":", "Type a command, such as  block facebook.com"),
         ]

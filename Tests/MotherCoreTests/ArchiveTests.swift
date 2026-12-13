@@ -391,6 +391,12 @@ import Testing
         #expect(try ask("list_connections", ["from": "2020-01-01", "to": "2020-01-02"]).contains("\"matching\":0"))
         #expect(try ask("inspect_program", ["name": "hush"]).contains("yesterday.example"))
         #expect(try ask("history", ["from": "2020-01-01"]).contains("\"first_seen_in_period_count\":1"))
+        // Any year can be asked for, without a place being made for every hour until then.
+        let time = try ContinuousClock().measure {
+            let recent = try ask("history"), endless = try ask("history", ["from": "0001-01-01", "to": "9999-12-31"])
+            #expect(recent.contains("\"destinations\":[{") && endless.contains("\"destinations\":[{"))
+        }
+        #expect(time < .seconds(1))
         #expect(throws: Inquiry.Mistake.self) { try ask("history", ["from": "last tuesday"]) }
     }
 

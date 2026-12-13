@@ -1,5 +1,6 @@
 import AppKit
 import MotherCapture
+import MotherCore
 import UniformTypeIdentifiers
 
 @MainActor
@@ -18,7 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var presence: Presence?
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
-    private var waiting: [Asker] = []
+    private var waiting: [Asker] = [], suggested: Set<Proposal> = []
+    private let proposals = Proposals()
+    private var rule: RuleSheet?
     private let permits = Permits()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -70,6 +73,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.activate()
         }
         self.window = window
+        let shown = (window.contentView as? ConsoleView)?.model
+        shown?.onEditRule = { [weak self, weak shown, weak window] item in
+            guard let shown, let window, window.attachedSheet == nil else { return }
+            let sheet = RuleSheet(item, shown, over: window)
+            self?.rule = sheet
+            sheet.show(over: window)
+        }
         if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
             model.offerHelper()
             let archive = Archive(days: Preferences.days)
@@ -78,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             model.keep(in: archive)
             model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
             updateMenuBar()
-            desk = InquiryDesk(archive: archive, permits: permits) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } } watch: { await MainActor.run { model.watch } }
+            desk = InquiryDesk(archive: archive, permits: permits, proposals: proposals) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } }
+                suggests: { [weak self] proposal in Task { @MainActor in self?.ask(about: proposal) } } watch: { await MainActor.run { model.watch } }
             // Left by a Mother that did not end as it should, unless there is another one open.
             if desk != nil { model.recorder.discard() }
             let updater = Updater { [weak self] in
@@ -243,12 +254,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    /// Whether to add a rule that an assistant has suggested.
+    private func ask(about proposal: Proposal) {
+        guard model != nil, proposals.isWaiting(proposal), suggested.insert(proposal).inserted else { return }
+        Task { [weak self] in
+            // So that the user can see what they say yes to.
+            let trial = await self?.model?.trial(of: proposal.item)
+            self?.ask(about: proposal, trial)
+        }
+    }
+
+    private func ask(about proposal: Proposal, _ trial: RuleTrial?) {
+        guard let window, let model, proposals.isWaiting(proposal) else { return _ = suggested.remove(proposal) }
+        let alert = NSAlert(), item = proposal.item, blocks = item.action == .block
+        alert.messageText = "Add a rule that “\(proposal.asker.name)” suggests?"
+        alert.informativeText = (blocks ? "Block when " : "Tell me when ") + item.condition + ".\n\n"
+            + (blocks ? "Mother cannot block real traffic yet. Until then it only shows what the rule would have stopped." : "Mother tells you at most once a day\(item.event == .contact ? " for each app" : "").")
+            + (trial.map { " Going by what is saved: \($0.summary)" } ?? "") + "\n\nYou can change it or take it away under Rules."
+        alert.addButton(withTitle: "Don’t Add")
+        alert.addButton(withTitle: "Add Rule")
+        if !window.isVisible { window.orderFront(nil) }
+        NSApp.requestUserAttention(.informationalRequest)
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            self?.proposals.answer(proposal, answer != .alertSecondButtonReturn ? .declined : model.watch(item) || model.watchlist.all.contains(where: item.isSame) ? .added : .full)
+            self?.suggested.remove(proposal)
+        }
+    }
+
     // MARK: - Settings and About
 
     @objc func showSettings(_ sender: Any?) {
         if settings == nil {
             let contents = SettingsModel(model, archive, updater, permits, notifier, lists)
             contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
+            contents.onRules = { [weak self] in self?.showMother(nil); self?.model?.show(.rules) }
             settings = SettingsWindow(contents)
         }
         settings?.show()

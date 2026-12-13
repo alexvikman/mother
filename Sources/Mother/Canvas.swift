@@ -102,6 +102,21 @@ struct Canvas {
         return keepEnd ? "…" + text.suffix(count) : text.prefix(count) + "…"
     }
 
+    /// Splits between words so that each line fits.
+    func wrap(_ text: String, _ room: Float, _ face: Face = .body) -> [String] {
+        let space = width(" ", face)
+        var lines: [String] = [], line = "", used: Float = 0
+        for word in text.split(separator: " ") {
+            let w = width(String(word), face)
+            if !line.isEmpty, used + space + w > room { lines.append(line); line = ""; used = 0 }
+            if !line.isEmpty { line += " "; used += space }
+            line += word
+            used += w
+        }
+        // A long path has nowhere to break.
+        return (lines + (line.isEmpty ? [] : [line])).map { fit($0, room, face) }
+    }
+
     // MARK: Graphs
 
     /// Line with a soft area under it, the newest value at the right edge. One quad per sample.

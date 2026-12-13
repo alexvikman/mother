@@ -4,7 +4,7 @@ import MotherCore
 import simd
 
 enum Tab: Int, CaseIterable {
-    case overview = 1, details, activity, graphs, health, sockets, interfaces, dns, rules
+    case overview = 1, details, activity, graphs, health, sockets, interfaces, dns, rules, privacy
     var title: String { self == .dns ? "DNS" : "\(self)".capitalized }
 }
 
@@ -84,18 +84,19 @@ struct ConnectionGroup {
 /// Has no knowledge of windows or Metal, so it can also run headless.
 @MainActor
 final class Monitor {
-    enum Mode { case normal, filter, command, help, route, away, choose(app: String, host: String?, [RuleChoice]) }
+    enum Mode { case normal, filter, command, help, route, away, explain, choose(app: String, host: String?, [RuleChoice]) }
     enum Hit {
         case tab(Tab), connection(UInt64), process(String), rule(RuleTarget), sort(SortKey)
+        case own(UUID), measured(String), newRule, editRule, switchRule, deleteRule
         case hold(RuleAction, remember: Bool), choice(Int), chooseRule, filterProcess(String), dismiss
         case filterField, clearFilter, pause
-        case groupBy(Grouping), traceRoute, copyRoute, toggleHistory, group(String), copy(String)
+        case groupBy(Grouping), traceRoute, copyRoute, explain, copyExplanation, showExplained, alert(Alert), period(Int), toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), showAbsence, dismissAbsence, bar(Int), focus(UseLog.Focus)
         case savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
-    static let maxInput = 80
+    static let maxInput = 200
     var isTyping: Bool {
         switch mode { case .filter, .command: true; default: false }
     }
@@ -107,6 +108,8 @@ final class Monitor {
     var onChange: (() -> Void)?
     var onCopy: ((String) -> Void)?
     var onSavedHistory: (() -> Void)?
+    /// Opens the form for a rule, with one to begin with.
+    var onEditRule: ((Watched?) -> Void)?
     let recorder = Recorder()
 
     // Traffic
@@ -171,6 +174,9 @@ final class Monitor {
     private var toldHarmful: Set<String> = []
     private(set) var route: Route?
     private var tracing: Task<Void, Never>?
+    /// What is being explained. Without an explanation, it is being looked up.
+    private(set) var explained: (name: String, explanation: Explanation?, filter: String)?
+    private var explaining: Task<Void, Never>?
 
     private var programs: [ProgramKey: ProgramFacts] = [:], lookedUp: Set<ProgramKey> = []
 
@@ -215,7 +221,18 @@ final class Monitor {
     var span: Span { Span.all[timeline] }
     /// Addresses instead of names.
     private(set) var showsAddresses = false
+    /// In Privacy: the app that is selected, and how many days back it looks.
+    var measured: String?
+    private(set) var privacyDays = 7
+    private var measuring: (version: Int, days: Int, today: Int, all: [Measuring])?
+    /// In Rules: one of the user's own, or one of those that block simulated traffic.
+    var own: UUID?
     var rule: RuleTarget?
+    /// What each of the user's own would have done so far.
+    private(set) var trials: [UUID: RuleTrial] = [:]
+    private var trying: Task<Void, Never>?, sinceTrials = Double.infinity
+    /// Taken away just now, and can be put back.
+    private var removed: Watched?
     private(set) var sortKey = SortKey.process
     private(set) var sortDescending = false
     private(set) var filterText = ""
@@ -226,7 +243,7 @@ final class Monitor {
     var pointer: SIMD2<Float>?
 
     // Filled in while drawing, used by the keyboard and mouse
-    enum Row: Equatable { case connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence), share(UseLog.Focus) }
+    enum Row: Equatable { case own(UUID), measured(String), connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence), share(UseLog.Focus) }
     var rows: [Row] = []
     var hits: [(rect: Rect, hit: Hit)] = []
     var scroll = 0
@@ -250,8 +267,11 @@ final class Monitor {
         canvas = Canvas(fonts: fonts)
         if simulated {
             simulator = TrafficSimulator(seed: seed)
+            live.date = Date().timeIntervalSince1970
             receive(simulator!.prefill(), quiet: true)
             say("Simulated traffic. Your real network is not touched.")
+            for item in [Watched(name: "Outside Europe and the US", filter: "to:internet country not in (eu, us, gb, unknown)"), Watched(name: "Large uploads", filter: "to:internet", event: .sent, limit: 1_000_000_000),
+                         Watched(name: "Trackers and advertising", filter: "list:tracker or kind:advertising or kind:analytics", action: .block)] { _ = watchlist.add(item) }
         } else {
             do { capture = try KernelCapture() } catch { failure = "This Mac's traffic cannot be read: \(error)" }
             live.leastLatency = capture?.leastLatency ?? [:]
@@ -284,6 +304,8 @@ final class Monitor {
         live.advance(sinceSimulation)
         save(sinceSimulation)
         fetchLog(sinceSimulation)
+        tryRules(sinceSimulation)
+        lookAgain(sinceSimulation)
         if let held, held.id != before { heldSince = live.clock }
         sinceSimulation = 0
         if let message, message.until < live.clock { self.message = nil }
@@ -354,6 +376,39 @@ final class Monitor {
         isDirty = true
     }
 
+    private var habits: Habits?, habitsDay = "", habitsMinute = 0, isLearning = false
+    /// About once a minute. What is usual is worked out again each day.
+    private func lookAtHabits() {
+        let minute = Int(live.date / 60)
+        guard let archive, hasRecalled, archive.days > 0 else { habits = nil; habitsDay = ""; return }
+        if habitsDay != today, !isLearning {
+            (isLearning, habits, habitsDay, habitsMinute) = (true, nil, today, minute)
+            archive.save(live, open: true)
+            Task { [weak self] in
+                let log = await archive.useLog()
+                guard let self else { return }
+                let now = live.date
+                let new = await Task.detached { log.map { Habits($0, days: UseLog.days(Habits.days + 1, until: now)) } }.value
+                isLearning = false
+                habits = new
+            }
+        }
+        guard habits != nil, minute > habitsMinute, let log = live.recent.logs.last else { return }
+        let new = log.internet([max(habitsMinute, minute - Recent.length + 1)..<minute]).mapValues { $0[0] }
+        habitsMinute = minute
+        tell(habits!.take(new, date: live.date))
+    }
+
+    private var sinceLooked = 0.0
+    /// Some rules are about what changes while a connection is open, such as how long it has lasted.
+    private func lookAgain(_ dt: Double) {
+        sinceLooked += dt
+        guard sinceLooked >= 5 else { return }
+        sinceLooked = 0
+        lookAtHabits()
+        if watchlist.canChange { tell(live.openConnections.flatMap { watchlist.see($0, day: today, date: live.date) }) }
+    }
+
     /// False when it is there already, or there is no more room.
     @discardableResult
     func watch(_ item: Watched) -> Bool {
@@ -361,6 +416,27 @@ final class Monitor {
         showWatchlist()
         saveWatchlist()
         return true
+    }
+
+    /// What a rule would have done with everything that is saved, or with what has been seen when nothing is. Nil when it was cancelled.
+    func trial(of item: Watched) async -> RuleTrial? { await trials(of: [item])?.first }
+
+    func trials(of items: [Watched]) async -> [RuleTrial]? {
+        guard !items.isEmpty else { return [] }
+        if let archive, archive.days > 0 {
+            archive.save(live, open: true)
+            if let trials = await archive.trials(items) { return trials }
+            guard !Task.isCancelled else { return nil }
+        }
+        let seen = live.watched
+        return await Task.detached {
+            items.map { item in
+                var trial = RuleTrial(item)
+                for c in seen { trial.look(at: c) }
+                trial.finish()
+                return trial
+            }
+        }.value
     }
 
     func unwatch(_ id: UUID) {
@@ -404,6 +480,9 @@ final class Monitor {
         live.clear()
         historyCache = HistoryCache()
         useLog = nil
+        (habits, habitsDay) = (nil, "")
+        trials = [:]
+        sinceTrials = .infinity
         logVersion += 1
         sinceLog = .infinity
         alerts = []
@@ -433,10 +512,8 @@ final class Monitor {
     /// Shows what an alert is about.
     func show(_ alert: Alert?) {
         mode = .normal
-        guard let alert, !alert.filter.isEmpty else { return show(.health) }
-        setFilter(alert.filter)
-        showsHistory = true
-        show(.overview)
+        show(.health)
+        if let alert { explain(alert) }
     }
 
     /// After lists have been fetched or taken away.
@@ -549,7 +626,7 @@ final class Monitor {
     /// Only while it is being looked at, as a month takes a moment to read.
     private func fetchLog(_ dt: Double) {
         sinceLog += dt
-        guard tab == .graphs, span.recent == nil, sinceLog >= 30, !isFetchingLog, !isPaused || useLog == nil else { return }
+        guard tab == .graphs && span.recent == nil || tab == .privacy, sinceLog >= 30, !isFetchingLog, !isPaused || useLog == nil else { return }
         sinceLog = 0
         guard let archive else {
             if isSimulated, useLog == nil { useLog = .sample(until: Date().timeIntervalSince1970); logVersion += 1 }
@@ -567,6 +644,19 @@ final class Monitor {
             isDirty = true
         }
     }
+
+    static let privacyPeriods = [1, 7, 30]
+    /// The days that Privacy looks at, and as many before them if there is something from then.
+    func measuredApps() -> [Measuring] {
+        guard let useLog else { return [] }
+        let today = Int(tracker.date / 3600)
+        if let measuring, measuring.version == logVersion, measuring.days == privacyDays, measuring.today == today { return measuring.all }
+        let hours = privacyDays * 24, steps = today - hours + 1..<today + 1, before = steps.lowerBound - hours..<steps.lowerBound
+        let all = useLog.measuring(steps, before: (useLog.first ?? .max) <= before.lowerBound + hours / 4 ? before : nil)
+        measuring = (logVersion, privacyDays, today, all)
+        return all
+    }
+    static func measuring(_ app: String) -> String { "process:\(Alert.quoted(app.lowercased())) kind in (telemetry, analytics, advertising)" }
 
     var whyNoPast: String {
         if useLog == nil, archive != nil { return "Reading…" }
@@ -593,6 +683,74 @@ final class Monitor {
         let all = lookBack().stretches
         let now = chosenSteps.flatMap { chosen in step < 0 ? all.firstIndex { $0.overlaps(chosen) } : all.lastIndex { $0.overlaps(chosen) } }
         chosenSteps = all[min(max((now ?? (step < 0 ? all.count : -1)) + step, 0), all.count - 1)]
+    }
+
+    // MARK: - In plain words
+
+    /// Says what is selected is, and whether it is worth caring about.
+    private func explain() {
+        if tab == .health { return explainFinding() }
+        var app: String?, path = "", process = "", pid: Int32 = 0, one: Connection?
+        switch tab {
+        case .activity: app = self.process
+        case .privacy: app = measured
+        case .graphs: if focus?.part == .app { app = focus?.name }
+        case .sockets:
+            if let l = listeners.first(where: { $0.id == listener }) { app = l.app; path = l.path; process = l.process; pid = l.pid }
+        case .overview, .details:
+            if let group { if grouping == .app { app = group } } else { one = connection.flatMap { tracker.connection($0) ?? (subject?.id == $0 ? subject : nil) } }
+        default: break
+        }
+        if let one { app = one.flow.app; path = one.flow.path; process = one.flow.process; pid = one.flow.pid }
+        guard let app else { return say("Select a connection or an app first.", Palette.amber) }
+        let known = tracker.watched.filter { $0.flow.app == app }
+        // An app can consist of several programs. The one that uses the network most says the most about it.
+        if path.isEmpty, one == nil, let most = known.max(by: { $0.stats.bytes < $1.stats.bytes })?.flow { path = most.path; process = most.process; pid = most.pid }
+        explaining?.cancel()
+        explained = (app, nil, "")
+        mode = .explain
+        let hasNames = seesPackets, tracker = tracker, listeners = listeners
+        func finish(_ facts: ProgramFacts?, _ signs: [Sign]) {
+            explained = (app, one.map { .of($0, facts: facts, signs: signs, hasNames: hasNames) } ?? .of(app, known, facts: facts, signs: signs), "")
+            isDirty = true
+        }
+        if isSimulated { return finish(nil, []) }
+        // Reading who signed a large app takes a moment.
+        explaining = Task {
+            let facts = await ProgramDesk.shared.facts(path, pid), signs = await ProgramDesk.shared.signs(tracker, listeners, path: path, process: process)
+            guard !Task.isCancelled, explained?.name == app else { return }
+            finish(facts, signs)
+        }
+    }
+
+    private func explainFinding() {
+        guard let evidence, let finding = findings(window: window).first(where: { $0.evidence.contains(evidence) }) else { return say("Select a line first.", Palette.amber) }
+        if finding.title == Alert.finding(alerts, time: Self.clock)?.title, let i = finding.evidence.firstIndex(of: evidence) { return explain(alerts[alerts.count - 1 - i]) }
+        guard let explanation = Explanation.of(finding, evidence) else { return say("Mother has nothing to add about that.", Palette.amber) }
+        explained = (finding.title, explanation, evidence.filter)
+        mode = .explain
+    }
+
+    private func explain(_ alert: Alert) {
+        explained = (alert.title, .of(alert), alert.filter)
+        mode = .explain
+        isDirty = true
+    }
+
+    /// The connections behind what is being explained.
+    private func showExplained() {
+        guard let filter = explained?.filter, !filter.isEmpty else { return }
+        closePanel()
+        mode = .normal
+        setFilter(filter)
+        showsHistory = true
+        show(.overview)
+    }
+
+    private func copyExplanation() {
+        guard let explanation = explained?.explanation else { return }
+        onCopy?(explanation.text)
+        say("Copied the explanation")
     }
 
     // MARK: - The way to a server
@@ -630,6 +788,7 @@ final class Monitor {
 
     private func closePanel() {
         if case .route = mode { tracing?.cancel(); tracing = nil; route = nil }
+        if case .explain = mode { explaining?.cancel(); explaining = nil; explained = nil }
         mode = .normal
     }
 
@@ -676,6 +835,7 @@ final class Monitor {
         let month = month
         watch.alerts = alerts
         watch.devices = surroundings.devices
+        watch.own = watchlist.all.map { ($0, watchlist.used($0, day: today, date: live.date), watchlist.hits($0, day: today)) }
         watch.networks = networks.map { ($0.label, $0.used(in: month), $0.limit, usage.current.contains($0.id)) }
         return watch
     }
@@ -751,6 +911,7 @@ final class Monitor {
             let after = live.connections[id]?.counted ?? before
             tell(watchlist.count(id, Usage(down: after.down - before.down, up: after.up - before.up), day: today, date: live.date))
         case .closed(let id, _):
+            if watchlist.canChange, let c = live.connections[id] { tell(watchlist.see(c, day: today, date: live.date)) }
             live.handle(event)
             watchlist.end(id)
         default: live.handle(event)
@@ -803,6 +964,8 @@ final class Monitor {
             case .group(let app): app == group
             case .process(let name): name == process
             case .rule(let target): target == rule
+            case .own(let id): id == own
+            case .measured(let app): app == measured
             case .listener(let id): id == listener
             case .interface(let name): name == interface
             case .evidence(let item): item == evidence
@@ -817,7 +980,9 @@ final class Monitor {
         case .connection(let id): connection = id; group = nil
         case .group(let app): group = app; connection = nil
         case .process(let name): process = name
-        case .rule(let target): rule = target
+        case .rule(let target): rule = target; own = nil
+        case .own(let id): own = id; rule = nil
+        case .measured(let app): measured = app
         case .listener(let id): listener = id
         case .interface(let name): interface = name
         case .evidence(let item): evidence = item
@@ -946,8 +1111,9 @@ final class Monitor {
     func copySelection() {
         switch tab {
         case _ where isTyping: if !input.isEmpty { copy(input) }
-        case .rules: if let rule { copy(rule.host ?? name(of: rule)) }
+        case .rules: if let rule { copy(rule.host ?? name(of: rule)) } else if let item = ownRule { copy(item.filter) }
         case .activity: if let process { copy(process) }
+        case .privacy: if let measured { copy(measured) }
         case .sockets: if let item = listeners.first(where: { $0.id == listener }) { copy("\(item.port)") }
         case .interfaces: if let address = interfaces.all.first(where: { $0.id == interface })?.latest.addresses.first { copy(address) }
         case .health: if let evidence { copy(evidence.subject) }
@@ -968,6 +1134,11 @@ final class Monitor {
             let name = name.lowercased()
             setFilter("process:" + (name.contains(" ") ? "\"\(name)\"" : name))
             show(.overview)
+        case .own: editRule()
+        case .measured(let app):
+            setFilter(Self.measuring(app))
+            showsHistory = true
+            show(.overview)
         case .rule, .listener, .interface: break
         case .share(let item): open(.process(item.name))
         case .evidence(let item):
@@ -986,8 +1157,10 @@ final class Monitor {
         switch mode {
         case .filter: editFilter(key)
         case .command: editCommand(key)
+        case .away where key == .character("e") && awayReport?.alerts.isEmpty == false: explain(awayReport!.alerts.last!)
         case .help, .away: mode = .normal
         case .route: if key == .character("c") { copyRoute() } else { closePanel() }
+        case .explain: if key == .character("c") { copyExplanation() } else if key == .enter, explained?.filter.isEmpty == false { showExplained() } else { closePanel() }
         case .choose(_, _, let choices):
             if case .character(let c) = key, let n = c.wholeNumberValue, choices.indices.contains(n - 1) {
                 choose(n - 1)
@@ -1019,7 +1192,7 @@ final class Monitor {
             else if tab != .overview { show(.overview) } else if !filterText.isEmpty { setFilter("") } else { connection = nil; group = nil }
         case .backspace: deleteRule()
         case .character(let c):
-            if let n = c.wholeNumberValue, let tab = Tab(rawValue: n) { return show(tab) }
+            if let n = c.wholeNumberValue, let tab = Tab(rawValue: n == 0 ? 10 : n) { return show(tab) }
             command(c)
         }
     }
@@ -1028,6 +1201,9 @@ final class Monitor {
         switch c {
         case "y": decide(.allow, remember: false)
         case "Y": decide(.allow, remember: true)
+        case "n" where (tab == .rules || tab == .privacy) && held == nil: newRule()
+        case "w" where tab == .privacy: privacyDays = Self.privacyPeriods[(Self.privacyPeriods.firstIndex(of: privacyDays)! + 1) % Self.privacyPeriods.count]
+        case "u" where tab == .rules: putBack()
         case "n": decide(.block, remember: false)
         case "N": decide(.block, remember: true)
         case "/": startFilter()
@@ -1035,6 +1211,7 @@ final class Monitor {
         case "?", "h": mode = .help
         case "b": chooseRule()
         case "f": chooseWatch()
+        case "e": explain()
         case "a": show(.overview); group(by: grouping)
         case "A":
             show(.overview)
@@ -1062,6 +1239,7 @@ final class Monitor {
         case "r": sortDescending.toggle()
         case "p": togglePause()
         case "d" where tab == .rules: deleteRule()
+        case " " where tab == .rules && own != nil: switchRule()
         case " " where tab == .rules:
             if let rule, let current = rules.all.first(where: { $0.target == rule }) {
                 apply(.set(rule, current.action == .block ? .allow : .block))
@@ -1098,7 +1276,8 @@ final class Monitor {
     /// In hours and minutes, with the day when it was not today.
     static func clock(_ date: Double) -> String {
         let when = Date(timeIntervalSince1970: date)
-        return when.formatted(Calendar.current.isDateInToday(when) ? .dateTime.hour().minute() : .dateTime.weekday(.abbreviated).hour().minute())
+        if Calendar.current.isDateInToday(when) { return when.formatted(.dateTime.hour().minute()) }
+        return when.formatted(when.timeIntervalSinceNow > -6 * 86400 ? .dateTime.weekday(.abbreviated).hour().minute() : .dateTime.day().month(.abbreviated).hour().minute())
     }
 
     private func sortActivity(by column: ActivityColumn) {
@@ -1202,6 +1381,11 @@ final class Monitor {
         case .groupBy(let new): group(by: new)
         case .traceRoute: trace()
         case .copyRoute: copyRoute()
+        case .explain: explain()
+        case .copyExplanation: copyExplanation()
+        case .showExplained: showExplained()
+        case .alert(let alert): explain(alert)
+        case .period(let days): privacyDays = days
         case .toggleHistory: toggleHistory()
         case .copy(let text): copy(text)
         case .direction(let new): direction = new
@@ -1225,7 +1409,13 @@ final class Monitor {
         case .toggleAddresses: showsAddresses.toggle()
         case .process(let name): if process == name { open(.process(name)) } else { process = name }
         case .filterProcess(let name): open(.process(name))
-        case .rule(let target): rule = target
+        case .rule(let target): rule = target; own = nil
+        case .own(let id): if own == id { editRule() } else { own = id; rule = nil }
+        case .newRule: newRule()
+        case .measured(let app): if measured == app { open(.measured(app)) } else { measured = app; followSelection = true }
+        case .editRule: editRule()
+        case .switchRule: switchRule()
+        case .deleteRule: deleteRule()
         case .sort(let key): sort(by: key)
         case .hold(let action, let remember): decide(action, remember: remember)
         case .choice(let index): choose(index)
@@ -1307,7 +1497,7 @@ final class Monitor {
         guard app != nil || host != nil else { return say("Select an app or a site first.", Palette.amber) }
         var choices: [RuleChoice] = []
         func offer(_ item: Watched, _ title: String, _ detail: String) {
-            if let old = watchlist.all.first(where: { $0.filter == item.filter && $0.event == item.event && $0.limit == item.limit }) {
+            if let old = watchlist.all.first(where: item.isSame) {
                 choices.append(.init(title: "Stop telling me", detail: detail, change: .unwatch(old)))
             } else { choices.append(.init(title: title, detail: detail, change: .watch(item))) }
         }
@@ -1352,12 +1542,64 @@ final class Monitor {
     }
 
     private func deleteRule() {
-        guard tab == .rules, let rule else { return }
+        guard tab == .rules else { return }
         let index = selectedRow ?? 0
-        apply(.remove(rule))
-        rows = rules.all.map { .rule($0.target) }
-        self.rule = nil
+        if let item = ownRule {
+            unwatch(item.id)
+            removed = item
+            trials[item.id] = nil
+            own = nil
+            say("Removed \(item.name). Press u to put it back.")
+        } else if let rule {
+            apply(.remove(rule))
+            self.rule = nil
+        } else { return }
+        rows = ruleRows
         select(index)
+    }
+
+    /// The user's own, and then those that block simulated traffic.
+    var ruleRows: [Row] { watchlist.all.map { .own($0.id) } + rules.all.map { .rule($0.target) } }
+    var ownRule: Watched? { own.flatMap { id in watchlist.all.first { $0.id == id } } }
+
+    private func putBack() {
+        guard let item = removed, watch(item) else { return }
+        removed = nil
+        own = item.id; rule = nil
+    }
+
+    /// Beginning with what is selected, if anything is.
+    private func newRule() { onEditRule?(tab == .privacy ? measured.map { Watched(name: "What \($0) tells others", filter: Self.measuring($0), action: .block) } : nil) }
+
+    private func editRule() { if let item = ownRule { onEditRule?(item) } }
+
+    private func switchRule() {
+        guard var item = ownRule else { return }
+        item.isOn.toggle()
+        watch(item)
+    }
+
+    /// From the form. Says why not, when it cannot be saved.
+    func save(_ item: Watched) -> String? {
+        guard watch(item) else { return watchlist.all.count >= Watchlist.most ? "There are \(Watchlist.most) rules, which is the most." : "There is a rule that does the same already." }
+        own = item.id; rule = nil
+        show(.rules)
+        return nil
+    }
+
+    /// Tries all of them again when one is new, and now and then.
+    private func tryRules(_ dt: Double) {
+        sinceTrials += dt
+        guard tab == .rules, trying == nil, sinceTrials >= 300 || watchlist.all.contains(where: { !(trials[$0.id]?.item.isSame(as: $0) ?? false) }) else { return }
+        sinceTrials = 0
+        let items = watchlist.all
+        trying = Task { [weak self] in
+            let new = await self?.trials(of: items)
+            guard let self else { return }
+            trying = nil
+            for trial in new ?? [] { trials[trial.item.id] = trial }
+            isDirty = true
+        }
     }
 
     private func apply(_ change: RuleChoice.Change) {
@@ -1372,7 +1614,7 @@ final class Monitor {
                 say("Saved, but the narrower rule for \(describe(match.target)) decides here.", Palette.amber)
             }
         case .watch(let item):
-            if watch(item) { say("Mother will tell you. See all in Settings, under Your own alerts.") } else { say("There is no room for more. Take some away in Settings.", Palette.amber) }
+            if watch(item) { say("Mother will tell you. It is under Rules, where you can change it.") } else { say("There is no room for more. Take some away under Rules.", Palette.amber) }
         case .unwatch(let item):
             unwatch(item.id)
             say("Mother will not tell you about that any more.")

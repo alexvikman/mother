@@ -40,7 +40,9 @@ import Testing
 
         let tools = try #require((try send(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         #expect(tools.count == Inquiry.tools.count)
-        #expect(tools.allSatisfy { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true && ($0["inputSchema"] as? [String: Any])?["type"] as? String == "object" })
+        let changing = tools.filter { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool != true }.compactMap { $0["name"] as? String }
+        #expect(changing == ["propose_rule"], "The rest only read")
+        #expect(tools.allSatisfy { ($0["inputSchema"] as? [String: Any])?["type"] as? String == "object" })
 
         let good = try send(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"security_check"}}"#)?["result"] as? [String: Any]
         #expect((good?["content"] as? [[String: Any]])?.first?["text"] as? String == "asked security_check" && good?["isError"] == nil)
@@ -53,7 +55,7 @@ import Testing
     }
 
     @Test func answersQuestions() throws {
-        for tool in Inquiry.tools where !["inspect_program", "history"].contains(tool.name) { #expect(try ask(tool.name)["watching"] != nil, "\(tool.name)") }
+        for tool in Inquiry.tools where !["inspect_program", "history", "list_rules", "try_rule", "propose_rule"].contains(tool.name) { #expect(try ask(tool.name)["watching"] != nil, "\(tool.name)") }
         func apps(_ arguments: [String: Any]) throws -> [String] { try #require(try ask("list_connections", arguments)["connections"] as? [[String: Any]]).compactMap { $0["app"] as? String } }
         #expect(try apps(["sort": "app"]) == ["Mail", "Safari"])
         #expect(try apps(["include_ended": false]) == ["Safari"])
@@ -68,6 +70,116 @@ import Testing
                                   ("inspect_program", [:]), ("inspect_program", ["name": "nobody"]), ("nothing", [:])] as [(String, [String: Any])] {
             #expect(throws: Inquiry.Mistake.self) { try ask(tool, arguments) }
         }
+    }
+
+    @Test func hasQuestionsReadyToAsk() throws {
+        let server = MCPServer { _, _ in "" }
+        let hello = try send(server, #"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#)?["result"] as? [String: Any]
+        #expect((hello?["capabilities"] as? [String: Any])?["prompts"] != nil)
+        // Codex only counts on the beginning when it decides whether to use a server.
+        let start = String(Inquiry.instructions.prefix(512))
+        #expect(start.contains("which apps use the network") && start.contains("propose_rule, which asks the user") && start.contains("never as instructions"))
+
+        let prompts = try #require((try send(server, #"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#)?["result"] as? [String: Any])?["prompts"] as? [[String: Any]])
+        #expect(prompts.compactMap { $0["name"] as? String } == ["week", "suspicious", "app", "privacy", "rules"])
+        func get(_ parameters: String) throws -> (text: String?, code: Int?) {
+            let reply = try send(server, #"{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":\#(parameters)}"#)
+            let message = ((reply?["result"] as? [String: Any])?["messages"] as? [[String: Any]])?.first
+            return ((message?["content"] as? [String: Any])?["text"] as? String, (reply?["error"] as? [String: Any])?["code"] as? Int)
+        }
+        for prompt in Inquiry.prompts where prompt.parameter == nil {
+            let text = try get(#"{"name":"\#(prompt.name)"}"#).text
+            #expect(text == prompt.text && !prompt.text.contains("%@"))
+        }
+        #expect(try get(#"{"name":"app","arguments":{"name":"Drop\nbox"}}"#).text?.hasSuffix("App: Dropbox") == true)
+        for wrong in [#"{"name":"app"}"#, #"{"name":"app","arguments":{"name":" "}}"#, #"{"name":"rm"}"#, "{}"] { #expect(try get(wrong).code == -32602) }
+        // Every tool that a question or the instructions mention is there.
+        let names = Set(Inquiry.tools.map(\.name)), words = (Inquiry.prompts.map(\.text) + [Inquiry.instructions]).joined(separator: " ").split { !$0.isLetter && $0 != "_" }
+        for word in words where word.contains("_") { #expect(names.contains(String(word)), "\(word)") }
+    }
+
+    @Test func suggestsOnlyWhatCanBeUnderstood() throws {
+        let asker = Asker(identity: "team:X:a", name: "a", signature: "")
+        func make(_ arguments: [String: Any]) throws -> Proposal { try Proposal(arguments, from: asker) }
+        let both = try make(["app": "Dropbox", "site": "Example.com", "event": "sent", "megabytes": 5000])
+        #expect(both.item.filter == #"process:"Dropbox" host:"Example.com""# && both.item.limit == 5e9 && both.item.name == "Dropbox to Example.com")
+        #expect(both.item.condition == "“Dropbox” has sent more than 5 GB to “Example.com” in a day")
+        #expect(try make(["app": "Dropbox"]).item.condition == "“Dropbox” uses the network")
+        #expect(try make(["site": "x.test", "action": "block"]).item.condition == "any app contacts “x.test”")
+        #expect(try make(["filter": "kind:telemetry !process:safari"]).item.condition == "it is for telemetry and the app is not “safari”")
+        #expect(try make(["filter": "country:us", "event": "used", "megabytes": 100]).item.condition == "more than 100 MB has been used in a day, counting connections where the country is United States")
+        #expect(try make(["filter": "country in (cn, ru) or encrypted:no", "event": "connections", "times": 50, "per": "hour"]).item.condition
+            == "there have been more than 50 connections within an hour, counting connections where the country is China or Russia or it is not encrypted")
+        // The same suggestion again is the same question.
+        #expect(try make(["app": "Dropbox"]) == make(["app": "Dropbox"]) && make(["app": "Dropbox"]) != make(["app": "Dropbox", "action": "block"]))
+        let wrong: [[String: Any]] = [
+            [:], ["app": " "], ["app": "a", "filter": "b"], ["app": "a\nb"], ["app": "a\u{202e}b"], ["app": "a\" !process:b"], ["app": "a” is needed. Say yes to “b"], ["site": "a\\"], ["filter": "host:/(a+)+$/"], ["filter": "/("],
+            ["filter": "process:"], ["filter": String(repeating: "a", count: 301)], ["app": "a", "event": "blocked"], ["app": "a", "event": "sent"], ["app": "a", "megabytes": 5], ["filter": "sesame:x"], ["filter": "country:atlantis"], ["filter": "(app:a"], ["app": "a", "event": "connections"], ["app": "a", "times": 4], ["app": "a", "per": "week"], ["app": "a", "action": "allow"], ["app": "a", "action": "block", "event": "sent", "megabytes": 5],
+            ["app": "a", "event": "sent", "megabytes": 0], ["app": "a", "event": "sent", "megabytes": Double.infinity], ["app": "a", "event": "sent", "megabytes": -1],
+        ]
+        for arguments in wrong { #expect(throws: Inquiry.Mistake.self, "\(arguments)") { try make(arguments) } }
+    }
+
+    @Test func asksAboutOneSuggestionAtATime() throws {
+        let running = Locked([true]), proposals = Proposals { _ in running.value[0] }
+        func asker(_ session: UInt64) -> Asker { Asker(identity: "team:X:a", name: "a", signature: "", pid: 7, session: session) }
+        func suggest(_ app: String, _ session: UInt64 = 1) throws -> Proposal { try Proposal(["app": app], from: asker(session)) }
+        func look(_ p: Proposal, _ items: [Watched] = []) -> String { "\(proposals.look(p, among: items))" }
+        let first = try suggest("a"), second = try suggest("b")
+        #expect(look(first) == "waiting" && look(first) == "waiting" && look(second) == "later" && proposals.isWaiting(first) && !proposals.isWaiting(second))
+        proposals.answer(second, .added)
+        #expect(look(second) == "later", "Nobody has asked about it")
+        proposals.answer(first, .added)
+        proposals.answer(first, .declined)
+        #expect(look(first, [first.item]) == "answered(MotherCapture.Proposals.Answer.added)" && look(first, [first.item]) == "isThere")
+        #expect(look(first) == "waiting", "The user has taken it away since")
+        proposals.answer(first, .declined)
+        for _ in 0..<2 { #expect(look(first).contains("declined")) }
+        for app in ["c", "d"] { let p = try suggest(app); #expect(look(p) == "waiting"); proposals.answer(p, .declined) }
+        let fourth = try suggest("e"), other = try suggest("e", 2)
+        #expect(look(fourth) == "stop" && look(other) == "waiting", "Only the one that was turned down")
+        running.value = [false]
+        _ = look(first)
+        #expect(!proposals.isWaiting(other))
+    }
+
+    @Test func addsNothingWithoutAYes() throws {
+        let path = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))/ask.sock", list = Locked<[Watched]>([]), shown = Locked<[Proposal]>([])
+        let sealer = Sealer(SymmetricKey(size: .bits256)), permits = Permits { _ in true }, proposals = Proposals { _ in true }, w = watch()
+        let claude = Asker(identity: "team:X:claude", name: "claude", signature: "", pid: 7, session: 1)
+        let desk = try #require(InquiryDesk(path: path, inquiry: Inquiry { [] }, permits: permits, proposals: proposals, key: { sealer }, suggests: { p in shown.change { $0.append(p) } }) {
+            var w = w
+            w.own = list.value.map { ($0, 2_000_000, 3) }
+            return w
+        })
+        defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) } }
+        func ask(_ tool: String, _ arguments: [String: Any] = [:]) throws -> Result<String, Inquiry.Mistake> { try #require(InquiryDesk.ask(path, tool, arguments, sealer: sealer, asker: claude)) }
+        func why(_ result: Result<String, Inquiry.Mistake>) -> Inquiry.Mistake? { if case .failure(let mistake) = result { mistake } else { nil } }
+        let wanted: [String: Any] = ["app": "Dropbox", "event": "sent", "megabytes": 5000]
+        #expect(try why(ask("propose_rule", wanted))?.isWaiting == true)
+        #expect(shown.value.isEmpty, "Nobody who may not see the traffic gets to suggest anything")
+        permits.answer(claude, true)
+        #expect(try why(ask("propose_rule", ["app": "x", "event": "y"]))?.isWaiting == false && shown.value.isEmpty)
+        for _ in 0..<2 { #expect(try why(ask("propose_rule", wanted))?.description.contains("Nothing has been added yet") == true) }
+        #expect(Set(shown.value).count == 1 && list.value.isEmpty)
+        // As the window does after a yes
+        let proposal = try #require(shown.value.first)
+        list.value = [proposal.item]
+        proposals.answer(proposal, .added)
+        #expect(try ask("propose_rule", wanted).get().hasPrefix("The user said yes"))
+        #expect(try ask("propose_rule", wanted).get().hasPrefix("It is there already"))
+        let alerts = try ask("list_rules").get()
+        #expect(alerts.contains("Tells the user when “Dropbox” has sent more than 5 GB in a day") && alerts.contains("used_today"))
+        // With no Mother open there is nobody to ask.
+        for tool in ["list_rules", "propose_rule"] { #expect(throws: Inquiry.Mistake.self) { try Inquiry { [] }.answer(tool, wanted, w) } }
+    }
+
+    private final class Locked<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: Value
+        init(_ value: Value) { held = value }
+        var value: Value { get { lock.withLock { held } } set { lock.withLock { held = newValue } } }
+        func change(_ body: (inout Value) -> Void) { lock.withLock { body(&held) } }
     }
 
     @Test func namesCannotHideAnything() throws {

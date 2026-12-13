@@ -7,7 +7,7 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// What the user can turn off. What the user has asked for is always told about.
     enum Topic: String, CaseIterable {
-        case apps = "NotifiesApps", devices = "NotifiesDevices", settings = "NotifiesSettings", harmful = "NotifiesHarmful"
+        case apps = "NotifiesApps", devices = "NotifiesDevices", settings = "NotifiesSettings", harmful = "NotifiesHarmful", unusual = "NotifiesUnusual"
         var isOn: Bool {
             get { UserDefaults.standard.object(forKey: rawValue) as? Bool ?? true }
             nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue) }
@@ -18,6 +18,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             case .device: self = .devices
             case .settings: self = .settings
             case .harmful: self = .harmful
+            case .unusual: self = .unusual
             case .limit, .wanted: return nil
             }
         }

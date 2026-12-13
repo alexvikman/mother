@@ -55,7 +55,6 @@ enum Preferences {
 final class SettingsModel: ObservableObject {
     struct Program: Identifiable, Equatable { let asker: Asker?, id: UInt64, name: String, details: String, isAllowed: Bool }
     struct List: Identifiable, Equatable { let id: String, name: String, what: String, status: String, isOn: Bool, canChange: Bool }
-    struct Wish: Identifiable, Equatable { let id: UUID, title: String, details: String, issue: String? }
     struct Network: Identifiable, Equatable { let id: String, title: String, name: String, limit: Double, details: String }
 
     private let monitor: Monitor?, archive: Archive?, updater: Updater?, permits: Permits?, notifier: Notifier?, keeper: ListKeeper?
@@ -73,7 +72,7 @@ final class SettingsModel: ObservableObject {
     @Published var isLost = false
     @Published var programs: [Program] = []
     @Published var problem: String?
-    @Published var hasCopied = false
+    @Published var copied: Assistant?
     @Published var version = ""
     @Published var updates = ""
     @Published var looksForUpdates = true
@@ -87,12 +86,8 @@ final class SettingsModel: ObservableObject {
     @Published var typedKey = ""
     @Published var keyProblem: String?
     @Published var tellsOfAbsence = true
-    @Published var wishes: [Wish] = []
-    // What is being filled in for a new one
-    @Published var newFilter = ""
-    @Published var newEvent = Watched.Event.contact
-    @Published var newLimit = 1_000_000_000.0
-    @Published var wishProblem: String?
+    @Published var rules = ""
+    var onRules: (() -> Void)?
     var findsHarm: Bool { lists.contains { $0.isOn && $0.id != "trackers" } }
     @Published var networks: [Network] = []
     /// Simulated traffic has no helper and no history.
@@ -116,7 +111,7 @@ final class SettingsModel: ObservableObject {
         m.version = "0.1.0"; m.updates = "Mother 0.2.0 is available."; m.hasUpdate = true; m.canLook = true
 m.keyStatus = "For URLhaus and ThreatFox."
         m.lists = Lists.sources.map { List(id: $0.id, name: $0.name, what: Self.what($0), status: $0.needsKey ? "Needs a key from abuse.ch" : "87,679 names from 12 Dec 2026, 09:41", isOn: !$0.needsKey, canChange: !$0.needsKey) }
-        m.wishes = [Wish(id: UUID(), title: "example.com", details: "Tells when it is contacted.", issue: nil), Wish(id: UUID(), title: "Dropbox", details: "Tells when it has sent more than 1 GB in a day. 312.0 MB today.", issue: nil)]
+        m.rules = "3 rules."
         m.networks = [Network(id: "1", title: "Wi-Fi, 192.168.1.1", name: "Home", limit: 0, details: "In use. 41.2 GB this month"), Network(id: "2", title: "Phone hotspot", name: "", limit: 10_000_000_000, details: "6.1 GB this month")]
         m.saved = "Since 12 Nov 2026, 214 MB"
         m.programs = [Program(asker: nil, id: 1, name: "claude", details: "com.example.assistant, ABCDE12345. Since 09:12, last asked 09:41", isAllowed: true), Program(asker: nil, id: 2, name: "Helper", details: "com.example.helper, FGHIJ67890. Since 10:03, last asked 10:03", isAllowed: false)]
@@ -157,11 +152,8 @@ m.keyStatus = "For URLhaus and ThreatFox."
         set(\.topics, Set(Notifier.Topic.allCases.filter(\.isOn)))
         set(\.tellsOfAbsence, Preferences.tellsOfAbsence)
         if let monitor {
-            let list = monitor.watchlist
-            set(\.wishes, list.all.map { item in
-                let used = item.event == .contact ? "" : " \(Format.bytes(list.used(item, day: Monitor.day(Date().timeIntervalSince1970)))) today."
-                return Wish(id: item.id, title: item.name, details: "Tells \(item.condition).\(used)", issue: list.issue(item))
-            })
+            let count = monitor.watchlist.all.count, off = monitor.watchlist.all.count { !$0.isOn }
+            set(\.rules, count == 0 ? "None yet. Tells you about an app, a site, a country or an amount." : "\(count) \(count == 1 ? "rule" : "rules")\(off == 0 ? "" : ", \(off) turned off").")
         }
         set(\.isSilenced, notifier?.isDenied ?? false)
         if let keeper {
@@ -203,14 +195,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
     func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
     func notify(_ topic: Notifier.Topic, _ on: Bool) { topic.isOn = on; refresh() }
     func tellOfAbsence(_ on: Bool) { Preferences.tellsOfAbsence = on; refresh() }
-    func addWish() {
-        let text = newFilter.trimmingCharacters(in: .whitespaces), filter = ConnectionFilter(text)
-        if let issue = filter.issue { wishProblem = "\(issue)." } else if filter.isEmpty { wishProblem = "Write an app, a site or a filter first." }
-        else if monitor?.watch(Watched(filter: text, event: newEvent, limit: newEvent == .contact ? 0 : newLimit)) == false { wishProblem = "It is there already, or there are \(Watchlist.most) of them, which is the most." }
-        else { wishProblem = nil; newFilter = "" }
-        refresh()
-    }
-    func removeWish(_ wish: Wish) { monitor?.unwatch(wish.id); refresh() }
+    func showRules() { onRules?() }
     func lookAtNotifications() { notifier?.look() }
     func openNotificationSettings() {
         guard let id = Bundle.main.bundleIdentifier, let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") else { return }
@@ -284,14 +269,20 @@ m.keyStatus = "For URLhaus and ThreatFox."
         refresh()
     }
 
-    static var command: String {
-        let path = Bundle.main.executablePath ?? "/Applications/Mother.app/Contents/MacOS/Mother"
-        return "claude mcp add --scope user mother -- '\(path.replacingOccurrences(of: "'", with: "'\\''"))' --mcp"
+    /// Those with a command that adds an MCP server. Others are told how in the README.
+    enum Assistant: CaseIterable {
+        case claude, codex
+        var name: String { self == .claude ? "Claude Code" : "Codex" }
+        var start: String { self == .claude ? "claude mcp add --scope user mother" : "codex mcp add mother" }
     }
-    func copyCommand() {
+    static func command(_ assistant: Assistant) -> String {
+        let path = Bundle.main.executablePath ?? "/Applications/Mother.app/Contents/MacOS/Mother"
+        return "\(assistant.start) -- '\(path.replacingOccurrences(of: "'", with: "'\\''"))' --mcp"
+    }
+    func copyCommand(_ assistant: Assistant) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(Self.command, forType: .string)
-        hasCopied = true
+        NSPasteboard.general.setString(Self.command(assistant), forType: .string)
+        copied = assistant
     }
 }
 
@@ -342,6 +333,13 @@ struct SettingsView: View {
                     topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper above.")
                     topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
                     topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites below.")
+                    topic(.unusual, "Unusual amounts", "When an app sends or receives far more in a day than it has before. Needs a few days of history to know what is usual.")
+                    LabeledContent {
+                        Button("Show Rules…") { model.showRules() }
+                    } label: {
+                        Text("Your own rules")
+                        Text(model.rules)
+                    }
                     Toggle(isOn: Binding { model.tellsOfAbsence } set: { model.tellOfAbsence($0) }) {
                         Text("What happened while you were away")
                         Text("Shown in Mother’s window, not as a notification, when the screen has been locked or off for ten minutes or more.")
@@ -354,34 +352,6 @@ struct SettingsView: View {
                             Text("macOS does not let Mother show any. What is new is still shown in Health.")
                         }
                     }
-                }
-                Section {
-                    ForEach(model.wishes) { wish in
-                        LabeledContent {
-                            Button("Remove") { model.removeWish(wish) }
-                        } label: {
-                            Text(wish.title)
-                            Text(wish.details)
-                            if let issue = wish.issue { Text(issue).foregroundStyle(.orange) }
-                        }
-                    }
-                    LabeledContent {
-                        Picker("When", selection: $model.newEvent) {
-                            Text("is contacted").tag(Watched.Event.contact)
-                            Text("sends more than").tag(Watched.Event.sent)
-                            Text("receives more than").tag(Watched.Event.received)
-                            Text("uses more than").tag(Watched.Event.used)
-                        }.labelsHidden().fixedSize()
-                        if model.newEvent != .contact {
-                            Picker("Limit", selection: $model.newLimit) { ForEach(Self.amounts, id: \.self) { Text("\(Watched.size($0)) a day").tag($0) } }.labelsHidden().fixedSize()
-                        }
-                        Button("Add") { model.addWish() }.disabled(model.newFilter.isEmpty)
-                    } label: {
-                        TextField("Filter", text: $model.newFilter, prompt: Text("App, site or filter")).labelsHidden().onSubmit { model.addWish() }
-                    }
-                    if let problem = model.wishProblem { Text(problem).foregroundStyle(.orange) }
-                } header: { Text("Your own alerts") } footer: {
-                    note("Written as in the filter, such as host:example.com, kind:telemetry or process:dropbox. Or press F on a connection. You are told once a day for each app. They are saved encrypted with the history, but stay when you erase it.")
                 }
                 Section {
                     ForEach(model.lists) { list in
@@ -402,7 +372,7 @@ struct SettingsView: View {
                     }
                     if let problem = model.keyProblem { Text(problem).foregroundStyle(.orange) }
                 } header: { Text("Trackers and harmful sites") } footer: {
-                    note("What this Mac contacts is looked up here, and never sent to anyone. The first two are fetched from GitHub every third day, around 6 MB. The last two come from abuse.ch four times a day, with a key that is free if you are not using it commercially. Companies may have to pay. The key is saved encrypted and only sent to abuse.ch.")
+                    note("The first two are fetched from GitHub every third day, around 6 MB. The last two come from abuse.ch four times a day, with a key that is free if you are not using it commercially. Companies may have to pay. The key is saved encrypted.")
                 }
                 Section {
                     ForEach(model.networks) { network in NetworkRow(network: network, model: model) }
@@ -435,7 +405,7 @@ struct SettingsView: View {
                         }
                     }
                 } header: { Text("History") } footer: {
-                    note("Stays on this Mac. Names of apps, sites and addresses are encrypted, with a key that \(model.hasHelper ? "Mother's helper" : "macOS") only gives to Mother.")
+                    note("Names of apps, sites and addresses are encrypted, with a key that \(model.hasHelper ? "Mother's helper" : "macOS") only gives to Mother.")
                 }
                 Section {
                     ForEach(model.programs) { program in
@@ -445,14 +415,16 @@ struct SettingsView: View {
                         }
                     }
                     if model.programs.isEmpty { Text("No program that is running has asked.").foregroundStyle(.secondary) }
-                    LabeledContent {
-                        Button(model.hasCopied ? "Copied" : "Copy Command") { model.copyCommand() }
-                    } label: {
-                        Text("Add Mother to Claude Code")
-                        Text("Run the command in Terminal. Mother never adds itself to other programs.")
+                    ForEach(SettingsModel.Assistant.allCases, id: \.self) { assistant in
+                        LabeledContent {
+                            Button(model.copied == assistant ? "Copied" : "Copy Command") { model.copyCommand(assistant) }
+                        } label: {
+                            Text("Add Mother to \(assistant.name)")
+                            Text(assistant == .claude ? "Run the command in Terminal. Mother never adds itself to other programs." : "Also for the ChatGPT app, which uses the same settings.")
+                        }
                     }
                 } header: { Text("AI assistants") } footer: {
-                    note("Mother asks for each new session. Those that are on may see the traffic and the saved history until they end. What they see is sent to the company behind them.")
+                    note("Mother asks for each new session. Those that are on may see the traffic and the saved history until they end, and what they see is sent to the company behind them. They can suggest alerts, but you have to say yes to each.")
                 }
             }
         }
@@ -460,8 +432,6 @@ struct SettingsView: View {
         .frame(width: 540)
         .fixedSize(horizontal: true, vertical: false)
     }
-
-    private static let amounts = [100.0, 500, 1000, 2000, 5000, 10_000, 50_000, 100_000].map { $0 * 1_000_000 }
 
     private func topic(_ topic: Notifier.Topic, _ title: String, _ text: String) -> some View {
         Toggle(isOn: Binding { model.topics.contains(topic) } set: { model.notify(topic, $0) }) {
@@ -516,10 +486,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     func show() {
-        model.hasCopied = false
+        model.copied = nil
         model.typedKey = ""
         model.keyProblem = nil
-        model.wishProblem = nil
         model.problem = nil
         model.lookAtNotifications()
         model.refresh()

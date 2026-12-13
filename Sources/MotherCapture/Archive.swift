@@ -430,6 +430,23 @@ public final class Archive: @unchecked Sendable {
         return await Task.detached(priority: .userInitiated) { try? self.reader()?.useLog() }.value
     }
 
+    /// Tries rules on everything that is saved, with what has been handed over to be saved before this. Nil when nothing is saved, or when it was cancelled.
+    public func trials(_ items: [Watched]) async -> [RuleTrial]? {
+        await withCheckedContinuation { done in queue.async { done.resume() } }
+        let work = Task.detached(priority: .userInitiated) { () -> [RuleTrial]? in
+            guard !Task.isCancelled, let reader = self.reader() else { return nil }
+            var trials = items.map { RuleTrial($0) }
+            let now = Date().timeIntervalSince1970
+            try? reader.connections(from: 0, to: now, now: now) { c in
+                for i in trials.indices { trials[i].look(at: c) }
+                return !Task.isCancelled
+            }
+            for i in trials.indices { trials[i].finish() }
+            return Task.isCancelled ? nil : trials
+        }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
+
     var key: Sealer? { state.withLock { $0.sealer } }
 
     /// Nil when nothing is saved, or not yet.

@@ -171,4 +171,10 @@ public actor ProgramDesk {
     public static let shared = ProgramDesk()
     private let inspector = ProgramInspector()
     public func facts(_ path: String, _ pid: Int32) -> ProgramFacts { inspector.facts(path, pid) }
+
+    /// What the security check says about one program, going by what has happened since Mother was opened.
+    public func signs(_ tracker: ConnectionTracker, _ listeners: [Listener], path: String, process: String) -> [Sign] {
+        guard !path.isEmpty else { return [] }
+        return SecurityCheck(tracker: tracker, listeners: listeners, startup: ProgramInspector.startupItems()) { [inspector] in inspector.facts($0, $1) }.run(only: (path, process))
+    }
 }

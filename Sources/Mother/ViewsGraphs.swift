@@ -179,7 +179,7 @@ extension UseLog {
         let habits: [(String, String, Double, Double, Bool)] = [
             ("Safari", "www.youtube.com", 320, 0.03, false), ("Safari", "www.svt.se", 60, 0.02, false), ("Chrome", "api.github.com", 25, 0.2, false), ("Dropbox", "client.dropbox.com", 45, 0.7, true),
             ("Spotify", "audio-ak.spotify.com", 70, 0.01, false), ("Teams", "teams.microsoft.com", 90, 0.45, false), ("Docker", "production.cloudflare.docker.com", 40, 0.01, false),
-            ("backupd", "p12-content.icloud.com", 30, 0.95, true), ("Claude", "api.anthropic.com", 12, 0.3, false), ("softwareupdated", "swcdn.apple.com", 8, 0.01, true), ("Chrome", "o1.ingest.sentry.io", 0.5, 0.9, false),
+            ("backupd", "p12-content.icloud.com", 30, 0.95, true), ("Claude", "api.anthropic.com", 12, 0.3, false), ("softwareupdated", "swcdn.apple.com", 8, 0.01, true), ("Chrome", "o1.ingest.sentry.io", 0.5, 0.9, false), ("Safari", "www.google-analytics.com", 0.3, 0.8, false), ("Safari", "ad.doubleclick.net", 0.6, 0.3, false), ("Teams", "browser.events.data.microsoft.com", 0.8, 0.95, true),
         ]
         for hour in UseLog.days(30, until: now).first!.lowerBound...Int(now / 3600) {
             let date = Date(timeIntervalSince1970: Double(hour) * 3600), time = Calendar.current.component(.hour, from: date), isWeekend = Calendar.current.isDateInWeekend(date)

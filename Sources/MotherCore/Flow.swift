@@ -155,6 +155,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
         return "\(encryption) (\(weakness))"
     }
     public var isCleartext: Bool { proto.isCleartext && encryption == nil }
+    /// Without names, what it speaks is told from the port, so then it is only likely.
+    public var looksEncrypted: Bool { encryption != nil || [.https, .quic, .ssh, .tls, .wireguard, .openvpn].contains(proto) }
 
     public var destination: String { host ?? address }
     /// On the same network, rather than on the internet.

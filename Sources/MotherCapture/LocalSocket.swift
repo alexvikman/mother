@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MotherCore
 
 /// A socket in a folder that only this user can open.
 enum LocalSocket {
@@ -66,23 +67,27 @@ public final class InquiryDesk: @unchecked Sendable {
 
     private let listener: FileHandle
     private let inquiry: Inquiry
-    private let archive: Archive?, permits: Permits
+    private let archive: Archive?, permits: Permits, proposals: Proposals
     private let key: @Sendable () -> Sealer?
     private let wantsIn: @Sendable (Asker) -> Void
+    private let suggests: @Sendable (Proposal) -> Void
 
     /// `watch` is asked for on any thread. `wantsIn` is called when a program asks and the user has not said whether it may.
-    /// Nil when it is not possible to listen.
-    public convenience init?(archive: Archive, permits: Permits, wantsIn: @escaping @Sendable (Asker) -> Void, watch: @escaping @Sendable () async -> Watch) {
-        self.init(path: Self.standard, inquiry: Inquiry(), archive: archive, permits: permits, key: { archive.key }, wantsIn: wantsIn, watch: watch)
+    /// `suggests` is called when one that may suggests a rule, until the user has answered. Nil when it is not possible to listen.
+    public convenience init?(archive: Archive, permits: Permits, proposals: Proposals, wantsIn: @escaping @Sendable (Asker) -> Void, suggests: @escaping @Sendable (Proposal) -> Void, watch: @escaping @Sendable () async -> Watch) {
+        self.init(path: Self.standard, inquiry: Inquiry(), archive: archive, permits: permits, proposals: proposals, key: { archive.key }, wantsIn: wantsIn, suggests: suggests, watch: watch)
     }
 
-    init?(path: String, inquiry: Inquiry, archive: Archive? = nil, permits: Permits, key: @escaping @Sendable () -> Sealer?, wantsIn: @escaping @Sendable (Asker) -> Void = { _ in }, watch: @escaping @Sendable () async -> Watch) {
+    init?(path: String, inquiry: Inquiry, archive: Archive? = nil, permits: Permits, proposals: Proposals = Proposals(), key: @escaping @Sendable () -> Sealer?, wantsIn: @escaping @Sendable (Asker) -> Void = { _ in },
+          suggests: @escaping @Sendable (Proposal) -> Void = { _ in }, watch: @escaping @Sendable () async -> Watch) {
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let listener = LocalSocket.listen(path) else { return nil }
         self.listener = listener
         self.inquiry = inquiry
         self.archive = archive
         self.permits = permits
+        self.proposals = proposals
+        self.suggests = suggests
         self.key = key
         self.wantsIn = wantsIn
         let thread = Thread { [weak self] in
@@ -155,7 +160,25 @@ public final class InquiryDesk: @unchecked Sendable {
             return ("waiting", "Mother is asking the user right now, in its window, whether \(asker.name) may see the traffic. Tell the user, and ask again once they have answered")
         case nil: return ("mistake", "Other programs are waiting for the user to let them in. Tell the user to answer in Mother's window, and then ask again")
         }
+        if tool == Inquiry.proposal { return suggest(arguments, watch, asker) }
         do { return ("answer", try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past(watch) : .none)) } catch { return ("mistake", "\(error)") }
+    }
+
+    private func suggest(_ arguments: [String: Any], _ watch: Watch, _ asker: Asker) -> (String, String) {
+        let proposal: Proposal
+        do { proposal = try Proposal(arguments, from: asker) } catch { return ("mistake", "\(error)") }
+        let what = Inquiry.does(proposal.item)
+        switch proposals.look(proposal, among: watch.own?.map(\.item) ?? []) {
+        case .waiting:
+            suggests(proposal)
+            return ("waiting", "Mother is asking the user right now, in its window, whether to add the rule. Nothing has been added yet. Tell the user, and try again with the same arguments once they have answered")
+        case .answered(.added): return ("answer", "The user said yes. \(what)")
+        case .answered(.declined): return ("mistake", "The user said no to this rule. Do not suggest it again in this session")
+        case .answered(.full): return ("mistake", "The user said yes, but there is no room for more than \(Watchlist.most) rules. They can take some away in Mother, under Rules")
+        case .isThere: return ("answer", "It is there already. \(what)")
+        case .later: return ("mistake", "The user has not answered the suggestion before this one. Tell them to answer it in Mother's window, and then try again")
+        case .stop: return ("mistake", "The user has said no to several rules, so Mother takes no more suggestions from \(asker.name) in this session")
+        }
     }
 
     private func past(_ watch: Watch) -> Past {

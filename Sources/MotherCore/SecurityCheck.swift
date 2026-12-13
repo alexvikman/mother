@@ -242,22 +242,25 @@ public struct SecurityCheck {
         var unknown: [Contact] { contacts.filter { $0.flow.ip.isEmpty && $0.flow.transport == .udp && $0.up > 0 && ![5353, 1900, 137, 138].contains($0.flow.localPort) } }
     }
 
-    /// The most serious first.
-    public func run() -> [Sign] {
+    /// The most serious first. With `only`, what is about that program and nothing else.
+    public func run(only: (path: String, process: String)? = nil) -> [Sign] {
         var programs: [String: Program] = [:]
         func key(_ path: String, _ process: String) -> String { path.isEmpty ? "?" + process : path }
+        let wanted = only.map { key($0.path, $0.process) }
         for c in tracker.watched.map({ Contact($0, in: tracker) }) + past {
             let f = c.flow
+            guard wanted == nil || wanted == key(f.path, f.process) else { continue }
             programs[key(f.path, f.process), default: Program(app: f.app, process: f.process, path: f.path)].contacts.append(c)
             programs[key(f.path, f.process)]!.pids.insert(f.pid)
         }
-        for l in listeners {
+        for l in listeners where wanted == nil || wanted == key(l.path, l.process) {
             programs[key(l.path, l.process), default: Program(app: l.app, process: l.process, path: l.path)].listeners.append(l)
             programs[key(l.path, l.process)]!.pids.insert(l.pid)
         }
         var signs: [Sign] = []
         for program in programs.values { signs += look(at: program) }
-        signs += startup.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
+        signs += startup.filter { wanted == nil || $0.program == wanted }.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
+        guard wanted == nil else { return signs.sorted { ($1.level, $0.title) < ($0.level, $1.title) } }
         signs += lookups()
         for conflict in Dictionary(tracker.conflicts.map { ($0.conflict.ip, $0.conflict) }, uniquingKeysWith: { $1 }).values {
             signs.append(Sign(level: .medium, title: "Two devices use the same address on the local network", app: "", path: "", evidence: ["\(conflict.ip): \(conflict.devices.joined(separator: " and "))"],

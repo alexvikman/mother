@@ -50,7 +50,7 @@ public final class MCPServer {
             let asked = parameters["protocolVersion"] as? String ?? ""
             return write(["id": id, "result": [
                 "protocolVersion": Self.versions.contains(asked) ? asked : Self.versions[0],
-                "capabilities": ["tools": [String: Any]()],
+                "capabilities": ["tools": [String: Any](), "prompts": [String: Any]()],
                 "serverInfo": ["name": "mother", "title": "Mother", "version": Updates.current ?? "0"],
                 "instructions": Inquiry.instructions,
             ]])
@@ -67,15 +67,32 @@ public final class MCPServer {
                 // Told to the assistant, which can then try something else.
                 return write(["id": id, "result": ["content": [["type": "text", "text": "\(error)"]], "isError": true]])
             }
+        case "prompts/list": return write(["id": id, "result": ["prompts": Inquiry.prompts.map(Self.describe)]])
+        case "prompts/get":
+            guard let prompt = Inquiry.prompts.first(where: { $0.name == parameters["name"] as? String }) else {
+                return write(["id": id, "error": ["code": -32602, "message": "There is no such prompt"]])
+            }
+            var text = prompt.text
+            if let wanted = prompt.parameter {
+                let given = Alert.tidy((parameters["arguments"] as? [String: Any])?[wanted.name] as? String ?? "", 100).trimmingCharacters(in: .whitespaces)
+                guard !given.isEmpty else { return write(["id": id, "error": ["code": -32602, "message": "Give \(wanted.name): \(wanted.description)"]]) }
+                text = text.replacingOccurrences(of: "%@", with: given)
+            }
+            return write(["id": id, "result": ["description": prompt.description, "messages": [["role": "user", "content": ["type": "text", "text": text]]]]])
         default: return write(["id": id, "error": ["code": -32601, "message": "\(method) is not supported"]])
         }
+    }
+
+    private static func describe(_ prompt: Inquiry.Prompt) -> [String: Any] {
+        ["name": prompt.name, "title": prompt.title, "description": prompt.description,
+         "arguments": prompt.parameter.map { [["name": $0.name, "description": $0.description, "required": true]] } ?? []]
     }
 
     private static func describe(_ tool: Inquiry.Tool) -> [String: Any] {
         let properties = Dictionary(uniqueKeysWithValues: tool.parameters.map { ($0.0, ["type": $0.1, "description": $0.2]) })
         return ["name": tool.name, "title": tool.title, "description": tool.description,
                 "inputSchema": ["type": "object", "properties": properties, "additionalProperties": false],
-                "annotations": ["title": tool.title, "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]]
+                "annotations": ["title": tool.title, "readOnlyHint": !tool.asksUser, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]]
     }
 
     private func write(_ message: [String: Any]) -> String {

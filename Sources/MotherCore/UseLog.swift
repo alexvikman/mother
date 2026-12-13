@@ -140,6 +140,18 @@ public struct UseLog: Sendable {
         return picture
     }
 
+    /// Goes through what happened in stretches that are in order and do not overlap: which of them, the app, the kind, the place and how much.
+    func visit(_ stretches: [Range<Int>], _ body: (Int, String, String, String, Measure) -> Void) {
+        for line in lines {
+            let step = Int(line.step)
+            guard let i = stretches.firstIndex(where: { $0.contains(step) }) else { continue }
+            body(i, names[0][Int(line.names.app)], names[1][Int(line.names.kind)], names[2][Int(line.names.place)], line.measure)
+        }
+    }
+
+    /// The first step there is something about.
+    public var first: Int? { lines.map { Int($0.step) }.min() }
+
     /// The last steps, each by itself.
     public static func steps(_ count: Int, until last: Int) -> [Range<Int>] { (last - count + 1...last).map { $0..<$0 + 1 } }
 

@@ -45,6 +45,10 @@ enum Headless {
                 return
             }
             for _ in 0..<Int(duration * 60) { model.simulate(1 / 60); model.rebuild() }
+            // For what is worked out in the background.
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            model.simulate(1 / 60)
+            model.rebuild()
         }
         // Only the last minute is laid out, so a long history fills up quickly.
         if model.isSimulated { for _ in 0..<Int(max(seconds - 60, 0) * 60) { model.simulate(1 / 60) } }
@@ -66,6 +70,13 @@ enum Headless {
             default: continue
             }
             play(1.2)
+        }
+
+        // The form for a rule, filled in with one of those to start from.
+        if let start = value("--rule") {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900), styleMask: [.titled], backing: .buffered, defer: true)
+            let sheet = RuleSheet(Int(start).map { RuleEditorModel.starts[$0].item } ?? Watched(filter: start), model, over: window)
+            return try write(sheet.picture(after: 2), to: URL(fileURLWithPath: path))
         }
 
         let d = MTLTextureDescriptor.texture2DDescriptor(
