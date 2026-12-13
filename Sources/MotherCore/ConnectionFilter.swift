@@ -5,7 +5,7 @@ import os
 /// A term without a field is searched for in the process, host, address, protocol and state.
 /// Values with spaces go in quotes, and `/.../` is a regular expression.
 public struct ConnectionFilter: Sendable, Equatable {
-    enum Field: Sendable { case any, process, host, port, localPort, remotePort, source, proto, state, country, owner, pid, opener }
+    enum Field: Sendable { case any, process, host, port, localPort, remotePort, source, proto, state, country, owner, pid, opener, list }
     enum Pattern: Sendable { case text(String), regex(Expression) }
     struct Term: Sendable { let field: Field, pattern: Pattern, negated: Bool }
 
@@ -41,7 +41,7 @@ public struct ConnectionFilter: Sendable, Equatable {
     private static let fields: [String: Field] = [
         "process": .process, "proc": .process, "app": .process, "host": .host, "sni": .host, "ip": .host, "dst": .host,
         "port": .port, "sport": .localPort, "dport": .remotePort, "src": .source,
-        "proto": .proto, "state": .state, "country": .country, "owner": .owner, "pid": .pid, "direction": .opener, "dir": .opener,
+        "proto": .proto, "state": .state, "country": .country, "owner": .owner, "pid": .pid, "direction": .opener, "dir": .opener, "list": .list,
     ]
 
     private let text: String
@@ -144,6 +144,7 @@ public struct ConnectionFilter: Sendable, Equatable {
         case .owner: has(c.flow.owner)
         case .pid: equals(String(c.flow.pid))
         case .opener: c.flow.opener.map { equals($0 == .here ? "out" : "in") } ?? false
+        case .list: c.flow.listed.map { has($0.rawValue) || $0.isHarmful && has("harmful") } ?? false
         case .any: has(c.flow.app) || has(c.flow.process) || hasHost() || hasProto() || has(c.stateName)
         }
     }

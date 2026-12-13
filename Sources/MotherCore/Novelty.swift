@@ -1,0 +1,199 @@
+import Foundation
+
+/// Something that the user may want to know at once.
+public struct Alert: Sendable, Equatable {
+    public enum Kind: String, Sendable, CaseIterable { case app, port, device, settings, harmful, limit }
+    public let kind: Kind
+    public let title: String, text: String
+    /// For one line in a list: which app, if any, and what it is about.
+    public let app: String, subject: String
+    /// Shows the connections it is about. Empty when there are none.
+    public let filter: String
+    /// In seconds since 1970.
+    public let date: Double
+
+    /// Names are chosen by others, so they are kept short and on one line.
+    public init(_ kind: Kind, title: String, text: String, app: String = "", subject: String, filter: String = "", date: Double) {
+        self.kind = kind; self.date = date
+        self.title = Self.tidy(title, 120); self.text = Self.tidy(text, 400)
+        self.app = Self.tidy(app, 80); self.subject = Self.tidy(subject, 120); self.filter = filter
+    }
+
+    static func tidy(_ text: String, _ most: Int) -> String {
+        let safe = text.unicodeScalars.filter { ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
+        return String(String(String.UnicodeScalarView(safe)).prefix(most))
+    }
+
+    /// For a filter, which looks for a part of the name. A quote would end it early, and a backslash cannot be written at the end.
+    static func quoted(_ text: String) -> String { "\"" + text.prefix { $0 != "\\" }.replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+}
+
+/// Something that is the same from one time to the next, so that a new one stands out.
+public struct Seen: Sendable, Hashable {
+    public enum Kind: String, Sendable { case port, device, server, proxy }
+    public let kind: Kind
+    /// Where it belongs, such as one network. What is new in one place may be old in another.
+    public let scope: String
+    public let value: String
+    public init(_ kind: Kind, _ scope: String, _ value: String) { self.kind = kind; self.scope = scope; self.value = value }
+}
+
+/// Tells what is new from what has been there before. In a place that is itself new, everything is, so nothing is said until it has been known for a while.
+public struct Novelty: Sendable {
+    private struct Scope: Hashable { let kind: Seen.Kind, name: String }
+    private var known: [Seen: Double] = [:]
+    private var since: [Scope: Double] = [:], counts: [Scope: Int] = [:]
+    /// What has been seen since it was last saved.
+    public private(set) var unsaved: [Seen] = []
+
+    /// Someone on the network can make up as many devices as they like.
+    static let mostInScope = 1000
+    /// How long a place has to have been known, in seconds. Settings are there from the start. Devices and ports come and go.
+    static func patience(_ kind: Seen.Kind) -> Double { kind == .server || kind == .proxy ? 3600 : 86400 }
+
+    public init() {}
+
+    /// From earlier times, with when each was first seen, in seconds since 1970.
+    public mutating func restore(_ past: [(seen: Seen, first: Double)]) {
+        for (item, first) in past {
+            let scope = Scope(kind: item.kind, name: item.scope)
+            since[scope] = min(since[scope] ?? .infinity, first)
+            // Not touched yet, so that it is saved again the first time it is seen.
+            if known[item] == nil { known[item] = -.infinity; counts[scope, default: 0] += 1 }
+        }
+    }
+
+    /// Starts to learn what a place is like, if it is not known already.
+    public mutating func begin(_ kind: Seen.Kind, _ scope: String, at date: Double) { _ = isNew(Seen(kind, scope, ""), at: date) }
+
+    /// Remembers it. True if it stands out.
+    public mutating func isNew(_ item: Seen, at date: Double) -> Bool {
+        let scope = Scope(kind: item.kind, name: item.scope)
+        if let touched = known[item] {
+            // Once a day is enough to show that it is still in use.
+            if date - touched > 86400 { known[item] = date; unsaved.append(item) }
+            return false
+        }
+        guard counts[scope, default: 0] < Self.mostInScope else { return false }
+        let start = since[scope] ?? date
+        since[scope] = start
+        known[item] = date
+        counts[scope, default: 0] += 1
+        unsaved.append(item)
+        return !item.value.isEmpty && date - start >= Self.patience(item.kind)
+    }
+
+    public mutating func takeUnsaved() -> [Seen] {
+        defer { unsaved.removeAll() }
+        return unsaved
+    }
+}
+
+extension Listener {
+    /// The same port each time, as far as that can be told: many apps take any that is free. Nil when nobody else can reach it. Ports for UDP are
+    /// opened for each lookup and call, so they say little.
+    public var mark: Seen? {
+        guard transport == .tcp, reach != .thisMac else { return nil }
+        return Seen(.port, "", "\(app)\t\(port >= 49152 ? "any" : "\(port)")")
+    }
+
+    /// macOS opens ports by itself for AirPlay, Handoff and the like. Those that let someone sign in are another matter.
+    public func isWorthTelling(_ signature: Signature) -> Bool { signature != .apple || SecurityCheck.remoteAccess[port] != nil || SecurityCheck.kind(of: path) == .shell }
+}
+
+extension Alert {
+    public static func newApp(_ app: String, path: String, signature: Signature, destination: String, date: Double) -> Alert {
+        Alert(.app, title: "\(app) uses the network for the first time", text: "It contacted \(destination). Signed by: \(signature). It is at \(path).",
+              app: app, subject: destination, filter: "process:\(quoted(app.lowercased()))", date: date)
+    }
+
+    public static func newPort(_ l: Listener, signature: Signature, date: Double) -> Alert {
+        let what = SecurityCheck.remoteAccess[l.port].map { "This is \($0). " } ?? ""
+        return Alert(.port, title: "\(l.app) has opened port \(l.port)", text: "\(what)Others on the network can connect to it, unless a firewall stops them. Signed by: \(signature).",
+                     app: l.app, subject: "Port \(l.port)", filter: "process:\(quoted(l.app.lowercased()))", date: date)
+    }
+
+    public static func harmful(_ flow: Flow, date: Double) -> Alert {
+        let isMalware = flow.listed == .malware
+        return Alert(.harmful, title: "\(flow.app) has contacted a site known for \(isMalware ? "malware" : "phishing")",
+                     text: "\(flow.destination) is on a public list of sites that \(isMalware ? "spread malware or control computers that have it. Do not open anything that came from there" : "trick people out of passwords. If you opened it from a mail or a message, do not type anything there"). Lists are sometimes wrong.",
+                     app: flow.app, subject: flow.destination, filter: "host:\(quoted(flow.destination))", date: date)
+    }
+
+    /// For Health. Nil when nothing has happened.
+    public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
+        guard !alerts.isEmpty else { return nil }
+        let isSerious = alerts.contains { [.settings, .harmful, .limit].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit")]
+        let parts = names.compactMap { kind, name in
+            let n = alerts.count { $0.kind == kind }
+            return n == 0 ? nil : "\(n) \(name)\(n == 1 ? "" : "s")"
+        }
+        return Finding(title: "What is new", severity: isSerious ? .warning : .good, verdict: "\(alerts.count) new", summary: parts.joined(separator: ", "), window: "since start",
+                       evidence: alerts.reversed().map { .init(app: $0.app, subject: $0.subject, detail: "\($0.headline), \(time($0.date))", filter: $0.filter) }, isOccasional: true)
+    }
+
+    private var headline: String {
+        switch kind {
+        case .app: "First time"
+        case .port: "New port"
+        case .device: "New device"
+        case .settings: "Changed"
+        case .harmful: "Known as harmful"
+        case .limit: "Used up"
+        }
+    }
+}
+
+/// Tells programs that have not used the network before from those that have.
+public struct KnownPrograms: Sendable {
+    public struct Past: Sendable {
+        public let path: String, app: String, signature: Signature, first: Double
+        public init(path: String, app: String, signature: Signature, first: Double) { self.path = path; self.app = app; self.signature = signature; self.first = first }
+    }
+    private var places: Set<String> = [], makers: Set<String> = []
+    /// When the oldest that is known was first seen. Every program is new on the first day.
+    private let since: Double
+
+    public init(_ past: [Past], now: Double) {
+        since = past.map(\.first).min() ?? now
+        for item in past { remember(item.path, item.app, item.signature) }
+    }
+
+    private mutating func remember(_ path: String, _ app: String, _ signature: Signature) {
+        places.insert(Self.place(path))
+        if signature.isTrusted { makers.insert(Self.maker(app, signature)) }
+    }
+
+    /// The same app from the same maker. A name alone can be borrowed.
+    private static func maker(_ app: String, _ signature: Signature) -> String {
+        switch signature {
+        // Whether Apple has scanned it is not always known.
+        case .developer(let name, _): "\(app)\t\(name)"
+        default: "\(app)\t\(signature.code)"
+        }
+    }
+
+    /// Where a program is, without the version that some have in their path, or they would be new after every update.
+    static func place(_ path: String) -> String {
+        path.split(separator: "/", omittingEmptySubsequences: false).map { part in
+            let digits = part.filter(\.isNumber).count
+            // Such as 22.1.0, v5.2 or 1.4-beta, but not 1Password.app.
+            let numbers = (part.first == "v" ? part.dropFirst() : part).split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+            let isVersion = numbers.count == 2 && !numbers[0].isEmpty && numbers[0].allSatisfy(\.isNumber) && numbers[1].first?.isNumber == true
+            let isMadeUp = part.count >= 16 && digits >= 3 && part.allSatisfy { $0.isHexDigit || $0 == "-" }
+            return isVersion || isMadeUp ? "*" : String(part)
+        }.joined(separator: "/")
+    }
+
+    /// Whether nothing more has to be found out about it.
+    public func isKnown(_ path: String) -> Bool { places.contains(Self.place(path)) }
+
+    /// Remembers it. True if it is new and worth telling about. Parts of macOS come and go by themselves, so only those that can be used for anything are.
+    public mutating func isNew(_ path: String, _ app: String, _ signature: Signature, at date: Double) -> Bool {
+        guard !isKnown(path) else { return false }
+        let isUpdate = signature.isTrusted && makers.contains(Self.maker(app, signature))
+        remember(path, app, signature)
+        return !isUpdate && date - since >= 86400 && (signature != .apple || SecurityCheck.kind(of: path) == .shell)
+    }
+}

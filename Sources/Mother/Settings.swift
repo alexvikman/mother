@@ -1,5 +1,6 @@
 import AppKit
 import MotherCapture
+import MotherCore
 import ServiceManagement
 import SwiftUI
 
@@ -24,6 +25,11 @@ enum Preferences {
         get { UserDefaults.standard.object(forKey: "LooksForUpdates") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "LooksForUpdates") }
     }
+    /// Which lists of trackers and harmful sites to fetch, by their id.
+    static var lists: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "Lists") ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: "Lists") }
+    }
     static var lastLook: Date? {
         get { UserDefaults.standard.object(forKey: "LastLookForUpdates") as? Date }
         set { UserDefaults.standard.set(newValue, forKey: "LastLookForUpdates") }
@@ -43,8 +49,10 @@ enum Preferences {
 @MainActor
 final class SettingsModel: ObservableObject {
     struct Program: Identifiable, Equatable { let asker: Asker?, id: UInt64, name: String, details: String, isAllowed: Bool }
+    struct List: Identifiable, Equatable { let id: String, name: String, what: String, status: String, isOn: Bool, canChange: Bool }
+    struct Network: Identifiable, Equatable { let id: String, title: String, name: String, limit: Double, details: String }
 
-    private let monitor: Monitor?, archive: Archive?, updater: Updater?, permits: Permits?
+    private let monitor: Monitor?, archive: Archive?, updater: Updater?, permits: Permits?, notifier: Notifier?, keeper: ListKeeper?
     @Published var opensAtLogin = false
     @Published var staysOpen = false
     @Published var showsInMenuBar = true
@@ -65,12 +73,23 @@ final class SettingsModel: ObservableObject {
     @Published var looksForUpdates = true
     @Published var hasUpdate = false
     @Published var canLook = false
+    @Published var topics: Set<Notifier.Topic> = Set(Notifier.Topic.allCases)
+    @Published var isSilenced = false
+    @Published var lists: [List] = []
+    @Published var hasKey = false
+    @Published var keyStatus = ""
+    @Published var typedKey = ""
+    @Published var keyProblem: String?
+    var findsHarm: Bool { lists.contains { $0.isOn && $0.id != "trackers" } }
+    @Published var networks: [Network] = []
     /// Simulated traffic has no helper and no history.
     var isReal: Bool { monitor != nil || isSample }
     private var isSample = false
 
-    init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?, _ permits: Permits?) {
+    init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?, _ permits: Permits?, _ notifier: Notifier?, _ lists: ListKeeper?) {
         self.permits = permits
+        self.notifier = notifier
+        keeper = lists
         self.updater = updater
         self.monitor = monitor
         self.archive = archive
@@ -78,10 +97,13 @@ final class SettingsModel: ObservableObject {
     }
 
     static var sample: SettingsModel {
-        let m = SettingsModel(nil, nil, nil, nil)
+        let m = SettingsModel(nil, nil, nil, nil, nil, nil)
         m.isSample = true
         m.helper = "On. Names, DNS and encryption are shown."; m.helperIsReading = true; m.hasHelper = true
         m.version = "0.1.0"; m.updates = "Mother 0.2.0 is available."; m.hasUpdate = true; m.canLook = true
+m.keyStatus = "For URLhaus and ThreatFox."
+        m.lists = Lists.sources.map { List(id: $0.id, name: $0.name, what: Self.what($0), status: $0.needsKey ? "Needs a key from abuse.ch" : "87,679 names from 12 Dec 2026, 09:41", isOn: !$0.needsKey, canChange: !$0.needsKey) }
+        m.networks = [Network(id: "1", title: "Wi-Fi, 192.168.1.1", name: "Home", limit: 0, details: "In use. 41.2 GB this month"), Network(id: "2", title: "Phone hotspot", name: "", limit: 10_000_000_000, details: "6.1 GB this month")]
         m.saved = "Since 12 Nov 2026, 214 MB"
         m.programs = [Program(asker: nil, id: 1, name: "claude", details: "com.example.assistant, ABCDE12345. Since 09:12, last asked 09:41", isAllowed: true), Program(asker: nil, id: 2, name: "Helper", details: "com.example.helper, FGHIJ67890. Since 10:03, last asked 10:03", isAllowed: false)]
         return m
@@ -118,6 +140,22 @@ final class SettingsModel: ObservableObject {
             if case .found = updater.state { set(\.hasUpdate, true) } else { set(\.hasUpdate, false) }
             switch updater.state { case .looking, .installing: set(\.canLook, false); default: set(\.canLook, Updater.canLook) }
         }
+        set(\.topics, Set(Notifier.Topic.allCases.filter(\.isOn)))
+        set(\.isSilenced, notifier?.isDenied ?? false)
+        if let keeper {
+            keeper.recallKey()
+            set(\.hasKey, keeper.hasKey)
+            set(\.keyStatus, keeper.keyStatus)
+            let chosen = Preferences.lists
+            set(\.lists, Lists.sources.map { List(id: $0.id, name: $0.name, what: Self.what($0), status: keeper.status($0), isOn: chosen.contains($0.id), canChange: !$0.needsKey || keeper.hasKey || chosen.contains($0.id)) })
+        }
+        if let monitor {
+            let month = monitor.month
+            set(\.networks, monitor.networks.prefix(12).map { n in
+                let used = "\(Format.bytes(n.used(in: month).sum)) this month"
+                return Network(id: n.id, title: n.title, name: n.name, limit: n.limit, details: monitor.usage.current.contains(n.id) ? "In use. \(used)" : used)
+            })
+        }
         if let archive {
             set(\.trouble, archive.trouble)
             set(\.isLost, archive.isLost)
@@ -141,6 +179,33 @@ final class SettingsModel: ObservableObject {
 
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
     func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
+    func notify(_ topic: Notifier.Topic, _ on: Bool) { topic.isOn = on; refresh() }
+    func lookAtNotifications() { notifier?.look() }
+    func openNotificationSettings() {
+        guard let id = Bundle.main.bundleIdentifier, let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+    static func what(_ source: Lists.Source) -> String {
+        switch source.id {
+        case "trackers": "Trackers and advertising."
+        case "phishing": "Sites that trick people out of passwords."
+        case "urlhaus": "Sites that spread malware."
+        default: "Servers that spread or control malware."
+        }
+    }
+    func use(_ list: List, _ on: Bool) {
+        if let source = Lists.sources.first(where: { $0.id == list.id }) { keeper?.use(source, on) }
+        refresh()
+    }
+    func saveKey() {
+        keyProblem = keeper?.use(key: typedKey) == false ? "That does not look like a key from abuse.ch." : nil
+        if keyProblem == nil { typedKey = "" }
+        refresh()
+    }
+    func removeKey() { _ = keeper?.use(key: nil); keyProblem = nil; refresh() }
+    func getKey() { NSWorkspace.shared.open(URL(string: "https://auth.abuse.ch/")!) }
+    func name(_ network: Network, _ name: String) { monitor?.choose(network.id, name: name); refresh() }
+    func limit(_ network: Network, _ limit: Double) { monitor?.choose(network.id, limit: limit); refresh() }
     func look() { updater?.look { [weak self] in self?.refresh() }; refresh() }
     func update() { updater?.offer() }
     func showInMenuBar(_ on: Bool) { Preferences.showsInMenuBar = on; refresh(); onMenuBar?() }
@@ -157,6 +222,7 @@ final class SettingsModel: ObservableObject {
     func erase(in window: NSWindow?) {
         confirm("Erase all history?", "This cannot be undone. AI assistants have to be let in again.", "Erase", in: window) { [self] in
             archive?.erase()
+            keeper?.keepKey()
             permits?.forgetAll()
             monitor?.forgetHistory()
             monitor?.say("All history has been erased.")
@@ -240,6 +306,47 @@ struct SettingsView: View {
                         Text(model.helper)
                     }
                 }
+                Section("Notifications") {
+                    topic(.apps, "New apps and open ports", "When a program uses the network for the first time, or lets others connect to it.")
+                    topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper above.")
+                    topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
+                    topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites below.")
+                    if model.isSilenced {
+                        LabeledContent {
+                            Button("Open System Settings…") { model.openNotificationSettings() }
+                        } label: {
+                            Text("Notifications are turned off").foregroundStyle(.orange)
+                            Text("macOS does not let Mother show any. What is new is still shown in Health.")
+                        }
+                    }
+                }
+                Section {
+                    ForEach(model.lists) { list in
+                        Toggle(isOn: Binding { list.isOn } set: { model.use(list, $0) }) {
+                            Text(list.name)
+                            Text("\(list.what) \(list.status)")
+                        }.disabled(!list.canChange)
+                    }
+                    LabeledContent {
+                        if model.hasKey { Button("Remove Key") { model.removeKey() } } else {
+                            SecureField("Key", text: $model.typedKey, prompt: Text("Auth-Key")).labelsHidden().frame(width: 130).onSubmit { model.saveKey() }
+                            Button("Save") { model.saveKey() }.disabled(model.typedKey.isEmpty)
+                            Button("Get a Key…") { model.getKey() }
+                        }
+                    } label: {
+                        Text("Key to abuse.ch")
+                        Text(model.keyStatus)
+                    }
+                    if let problem = model.keyProblem { Text(problem).foregroundStyle(.orange) }
+                } header: { Text("Trackers and harmful sites") } footer: {
+                    note("What this Mac contacts is looked up here, and never sent to anyone. The first two are fetched from GitHub every third day, around 6 MB. The last two come from abuse.ch four times a day, with a key that is free if you are not using it commercially. Companies may have to pay. The key is saved encrypted and only sent to abuse.ch.")
+                }
+                Section {
+                    ForEach(model.networks) { network in NetworkRow(network: network, model: model) }
+                    if model.networks.isEmpty { Text("No network has been used yet.").foregroundStyle(.secondary) }
+                } header: { Text("Networks") } footer: {
+                    note("Counts all that goes through each network while Mother is open. Mother tells you at 80% of a limit and when it is reached, but does not stop the traffic.")
+                }
                 Section {
                     Picker("Keep history for", selection: Binding { model.days } set: { model.keep($0, in: window()) }) {
                         Text("30 days").tag(30)
@@ -291,8 +398,36 @@ struct SettingsView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
+    private func topic(_ topic: Notifier.Topic, _ title: String, _ text: String) -> some View {
+        Toggle(isOn: Binding { model.topics.contains(topic) } set: { model.notify(topic, $0) }) {
+            Text(title)
+            Text(text)
+        }
+    }
+
     private func note(_ text: String) -> some View {
         Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A network with a name that can be changed, and how much may be used.
+private struct NetworkRow: View {
+    let network: SettingsModel.Network
+    @ObservedObject var model: SettingsModel
+
+    private static let limits = [1.0, 2, 5, 10, 20, 50, 100, 200, 500].map { $0 * 1_000_000_000 }
+
+    var body: some View {
+        LabeledContent {
+            Picker("Limit", selection: Binding { network.limit } set: { model.limit(network, $0) }) {
+                Text("No limit").tag(0.0)
+                Divider()
+                ForEach(Self.limits, id: \.self) { Text("\(Int($0 / 1_000_000_000)) GB a month").tag($0) }
+            }.labelsHidden().fixedSize()
+        } label: {
+            TextField("Name", text: Binding { network.name } set: { model.name(network, $0) }, prompt: Text(network.title)).labelsHidden().textFieldStyle(.plain)
+            Text(network.name.isEmpty ? network.details : "\(network.title). \(network.details)")
+        }
     }
 }
 
@@ -317,7 +452,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     func show() {
         model.hasCopied = false
+        model.typedKey = ""
+        model.keyProblem = nil
         model.problem = nil
+        model.lookAtNotifications()
         model.refresh()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -330,6 +468,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Without showing the window.
     func picture() -> NSBitmapImageRep {
         let view = window.contentView!
+        // Tall enough for everything, which the window itself scrolls through.
+        view.setFrameSize(NSSize(width: 540, height: 2300))
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
@@ -352,6 +492,11 @@ enum About {
             text.append(NSAttributedString(string: "\n\(what) from ", attributes: plain))
             link("ip-location-db", "https://github.com/sapics/ip-location-db")
             text.append(NSAttributedString(string: ", \(made.formatted(date: .abbreviated, time: .omitted))", attributes: plain))
+        }
+        let chosen = Lists.sources.filter { Preferences.lists.contains($0.id) }
+        for (i, source) in chosen.enumerated() {
+            text.append(NSAttributedString(string: i == 0 ? "\nTrackers and harmful sites from " : i == chosen.count - 1 ? " and " : ", ", attributes: plain))
+            link(source.name, source.home)
         }
         return text
     }

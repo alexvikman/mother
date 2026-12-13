@@ -9,6 +9,8 @@ public struct Watch: Sendable {
     public var engine: PacketEngine.State
     /// Who has been watching, as the one asking needs to know how far back it goes.
     public var source: String
+    /// What has been new since Mother was opened, who else is on the network, and how much each network has been used this month.
+    public var alerts: [Alert] = [], devices: [Device] = [], networks: [(label: String, used: Usage, limit: Double, isCurrent: Bool)] = []
 
     public init(tracker: ConnectionTracker, listeners: [Listener], interfaces: [InterfaceSummary], engine: PacketEngine.State, source: String) {
         self.tracker = tracker; self.listeners = listeners; self.interfaces = interfaces; self.engine = engine; self.source = source
@@ -39,7 +41,7 @@ public final class Inquiry {
         var parameters: [(String, String, String)] = []
     }
 
-    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP). "
+    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: list: (tracker, phishing, malware or harmful for the last two, when the user has turned lists on) owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP). "
         + "Every term has to match, ! leaves out, quotes hold spaces and /.../ is a regular expression. Example: process:safari !country:us"
 
     static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
@@ -50,7 +52,7 @@ public final class Inquiry {
                 + "steady calls home, shells with connections, open ports, visitors from the internet, and what starts by itself. Start here for questions such as "
                 + "\"have we been hacked?\". Each sign is a reason to look closer, not proof. Also says what cannot be seen."),
         Tool(name: "network_overview", title: "Overview of the network",
-             description: "What is going on right now and since watching started: busiest apps, countries, owners of networks, network interfaces and health."),
+             description: "What is going on right now and since watching started: busiest apps, countries, owners of networks, network interfaces, health, what is new, other devices on the local network and how much each network has been used this month."),
         Tool(name: "list_connections", title: "List connections",
              description: "Connections of apps on this Mac, open and ended, with destination, country, owner of the network, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
              parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
@@ -167,7 +169,10 @@ public final class Inquiry {
 
     private func check(_ w: Watch, _ reader: ArchiveReader?) throws -> Object {
         let items = startup(), past = try reader?.contacts() ?? [], watched = w.tracker.watched
-        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, facts: try facts(reader)).run()
+        var asked: [DNSAnswer] = []
+        // A tunnel is busy, so the latest day says enough.
+        try reader?.lookups(from: w.tracker.date - 86400, to: w.tracker.date) { _, answer in asked.append(answer); return asked.count < 50_000 }
+        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, pastLookups: asked, facts: try facts(reader)).run()
         let programs = Set(watched.map(\.flow.path) + past.map(\.flow.path)).union(w.listeners.map(\.path))
         var cannot = [
             (reader == nil ? "Anything before watching started, and anything" : "Anything older than what is saved, and anything") + " that happened while Mother was not open",
@@ -198,7 +203,7 @@ public final class Inquiry {
         }
         let countries = Dictionary(grouping: open.filter { !$0.flow.country.isEmpty }, by: \.flow.country).mapValues(\.count)
         let owners = Dictionary(grouping: open.filter { !$0.flow.owner.isEmpty }, by: { Self.clean($0.flow.owner) }).mapValues(\.count)
-        return [
+        var answer: Object = [
             "now": ["down": Self.size(t.totalIn) + "/s", "up": Self.size(t.totalOut) + "/s", "open_connections": open.count],
             "busiest_apps": t.processes.values.sorted { ($1.total.sum, $0.name) < ($0.total.sum, $1.name) }.prefix(20).map(total),
             "open_connections_by_country": countries,
@@ -213,6 +218,21 @@ public final class Inquiry {
                  "evidence": f.evidence.prefix(8).map { "\($0.app.isEmpty ? "" : $0.app + " ")\($0.subject): \($0.detail)" }]
             },
         ]
+        if !w.alerts.isEmpty { answer["new"] = w.alerts.suffix(30).reversed().map { ["time": Self.time($0.date), "what": $0.title, "details": $0.text] as Object } }
+        if !w.devices.isEmpty {
+            answer["devices_on_the_network"] = w.devices.prefix(100).map { d -> Object in
+                ["name": d.name, "address": d.address, "first_heard_since_start": Self.time(d.first)]
+            }
+            answer["devices_note"] = "Only those that have said what they are called, so there may be more"
+        }
+        if !w.networks.isEmpty {
+            answer["networks_this_month"] = w.networks.map { n -> Object in
+                var o: Object = ["network": n.label, "down": Self.size(n.used.down), "up": Self.size(n.used.up), "in_use_now": n.isCurrent]
+                if n.limit > 0 { o["limit"] = Self.size(n.limit) }
+                return o
+            }
+        }
+        return answer
     }
 
     private func connections(_ w: Watch, _ arguments: [String: Any], _ reader: ArchiveReader?) throws -> Object {
@@ -306,6 +326,8 @@ public final class Inquiry {
             if !flow.country.isEmpty { o["country"] = country(flow, w) }
             if !flow.owner.isEmpty { o["owner"] = flow.owner }
             if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
+            if let longest = items.map(\.longest).max(), longest >= 3600 { o["longest_connection_hours"] = (longest / 360).rounded() / 10 }
+            if let listed = flow.listed { o["list"] = Self.describe(listed) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
         return ["programs": programs, "destinations": places.prefix(40).map(\.1), "destinations_in_all": places.count, "open_ports": ports(listeners),
@@ -353,6 +375,7 @@ public final class Inquiry {
         if f.host != nil { o["address"] = f.remoteAddress }
         if !f.country.isEmpty { o["country"] = country(f, w) }
         if !f.owner.isEmpty { o["owner"] = f.owner }
+        if let listed = f.listed { o["list"] = Self.describe(listed) }
         if c.isStalled(at: w.tracker.clock) { o["note"] = "Waits for a receiver that is full" }
         if let encryption = f.encryption { o["encryption"] = encryption }
         if let weakness = f.weakness { o["weak_encryption"] = weakness }
@@ -363,6 +386,8 @@ public final class Inquiry {
         if let ended = c.endedOn { o["ended"] = Self.time(ended) }
         return o
     }
+
+    private static func describe(_ listed: Listed) -> String { listed == .tracker ? "known tracker" : "known for \(listed.what), on a public list that may be wrong" }
 
     private func country(_ f: Flow, _ w: Watch) -> String {
         w.tracker.isElsewhere(f.ip, than: f.country) ? "registered in \(f.country), but answers from closer" : f.country

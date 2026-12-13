@@ -101,6 +101,46 @@ The owner, such as Cloudflare, Inc., is shown beside addresses that have no name
 
 Large services use addresses registered in one country all over the world. When an answer comes sooner than light could make the trip, the country gets a question mark, such as `US?`. Where you are is taken from the time zone of the Mac. Without a question mark, the country can still be wrong, above all for UDP, which has no latency to go by, and for countries nearby.
 
+### Trackers and harmful sites
+
+Mother can mark names that are on public lists. Choose which to use in Settings. All are off until you turn them on.
+
+| List | What is on it | From | Fetched |
+| --- | --- | --- | --- |
+| [StevenBlack/hosts](https://github.com/StevenBlack/hosts) | Trackers and advertising | GitHub, MIT licence | Every third day |
+| [Phishing.Database](https://github.com/Phishing-Database/Phishing.Database) | Sites that trick people out of passwords | GitHub, MIT licence | Every third day |
+| [URLhaus](https://urlhaus.abuse.ch) | Sites that spread malware | abuse.ch, with your own key | Every sixth hour |
+| [ThreatFox](https://threatfox.abuse.ch) | Servers that spread or control malware | abuse.ch, with your own key | Every sixth hour |
+
+What the Mac contacts is looked up in the lists here and never sent to anyone. Those who have the lists see your IP address, and abuse.ch also whose key it is. Nothing is fetched over a phone's hotspot.
+
+For the last two, get a free Auth-Key at [auth.abuse.ch](https://auth.abuse.ch/) and paste it in Settings. It is free for other than commercial use, and companies may have to pay: see [their terms](https://abuse.ch/terms-of-use/). The key is saved encrypted with the history and is only sent to abuse.ch. It stays when you erase the history, until you choose **Remove Key**.
+
+- Only names are on the lists, so this needs names turned on.
+- For trackers, everything under a listed name counts. For harmful sites, only the name itself does, and well-known sites where anyone can put a page are left out, such as Google Sites.
+- Lists are sometimes wrong. A mark is a reason to look, not a verdict, and a site without a mark can still be harmful.
+
+### What is new
+
+Mother tells you, with a notification and under **What is new** in Health, when:
+
+- **A program uses the network for the first time**, or has not used it for as long as history is kept. An app that has been updated or moved is not new if its maker is the same. Parts of macOS are left out, except shells and the like.
+- **A program opens a port** for TCP that others on the network can reach.
+- **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only knows those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
+- **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
+- **Something contacts a harmful site**, if the lists are on.
+- **A network is close to its limit**, or has reached it.
+
+Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports and each new network, and for an hour with name servers and proxies. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
+
+### Usage for each network
+
+**Interfaces** shows how much has been received and sent through each network this month, and **Settings** lets you name a network and give it a limit. Mother tells you at 80% and when the limit is reached, but does not stop the traffic. A network is told by its router, as the name of a Wi-Fi network needs access to your location. All phones that share their connection count as one. Only what is used while Mother is open counts, so your operator's number is higher.
+
+### The route to a server
+
+**Trace the route…** in Details, or `v`, shows which routers the traffic passes on its way, who runs them, where they are registered and how long it takes to each. Here Mother sends something itself: at most 60 small packets, like those of `ping`, to the server you have chosen. It only happens when you ask for it, and not at all for addresses on the local network. AI assistants cannot do it. Many routers and servers never answer, so gaps are normal.
+
 ### What Health looks for
 
 - **Passwords** sent without encryption over HTTP, FTP, mail, Redis, MQTT or PostgreSQL. Change them, as anyone along the way could have read them.
@@ -111,6 +151,9 @@ Large services use addresses registered in one country all over the world. When 
 - **Web servers** that answer with errors. Only those without encryption can be read.
 - **VPN** handshakes that get no answer, for WireGuard and OpenVPN. Shown when there have been any.
 - **Unknown names**: at least 20 different names within a minute that do not exist. Malware guesses like that, but so can a wrong setting for search domains.
+- **Data in lookups**: at least 40 different names under one domain within an hour that are long and look made up. Data can be smuggled past firewalls like that. So do some security products.
+- **Known names**: connections to trackers and harmful sites, if the lists are on.
+- **What is new**: what Mother has told you about since it started.
 - **Local network**: two devices that take the same address from each other within a minute. It can be a wrong setting, or someone who pretends to be the router to listen in. Only for IPv4.
 
 ## Export
@@ -121,17 +164,19 @@ Large services use addresses registered in one country all over the world. When 
 
 ## History
 
-Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
+Mother saves what it sees for 30 days, or 7 if you choose so in Settings, in `~/Library/Application Support/Mother/history.sqlite`: which app connected where and when, how much was sent, and DNS lookups. Also which networks you use and how much, and which ports, devices, name servers and proxies have been seen, so that new ones stand out. Never the contents. An ordinary month takes a few hundred MB, and the oldest is thrown away early if the file grows beyond 1 GB. Saving happens in the background twice a minute. What was open is saved every fifth minute and when Mother quits, so a crash loses a few minutes at most.
 
 A list of where someone has been should not lie around for anyone to read:
 
-- Names of apps, sites, addresses and DNS lookups are encrypted (AES-GCM). A program that reads the file sees times, amounts, ports, protocols, how each connection went and who opened it, its version of TLS and cipher, and process numbers. It does not see names, but while a program runs, its number tells which one it is.
+- Names of apps, sites, addresses, DNS lookups, networks and devices are encrypted (AES-GCM). A program that reads the file sees times, amounts, ports, protocols, how each connection went and who opened it, its version of TLS and cipher, and process numbers. It does not see names, but while a program runs, its number tells which one it is.
 - The helper keeps the key where only root can read it, and gives it to nobody but Mother. No other program can replace it, so if someone takes away or replaces the file, Mother tells you and starts over. An older copy of the same file is not noticed.
 - Without the helper the key is in your keychain. macOS gives it to Mother, told by its signature, and asks you about every other program. Other programs can still remove or replace it. If the key does not fit what is saved, Mother makes a new one, starts over and tells you. Someone who replaces both the key and the file goes unnoticed, and can read what is saved after that. A key that was in the keychain moves to the helper when there is one.
 - Mother is signed with the hardened runtime, so that other programs cannot put their code into it to get at the key.
 - The file belongs to your user only, is left out of Time Machine and never leaves the Mac. Without its key it cannot be read by anyone.
 
 **Without the helper, macOS asks about the key once for every new build**, as a build without a Developer ID has a new signature each time. Choose **Always Allow**. With a no, Mother works as usual but saves nothing.
+
+How much each network has been used is kept for 31 days whatever you choose, as a limit is for a whole month. The names and limits that you have given networks stay until you take them away, also when you erase the rest.
 
 **Settings** shows how much there is, and erases all of it together with the key. **Saved…**, next to History, leads there. You can also turn saving off.
 
@@ -159,7 +204,7 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 |---|---|
 | `security_check` | Signs of back doors, malware and remote access, with evidence, how serious each is and when it is harmless |
 | `history` | A period up to 30 days back: traffic per day, programs seen for the first time, and the busiest |
-| `network_overview` | What is going on: busiest apps, countries, owners, interfaces and health |
+| `network_overview` | What is going on: busiest apps, countries, owners, interfaces and health, what is new, other devices and how much each network has been used |
 | `list_connections` | Connections, open and ended, with the same filter as in the app |
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
 | `list_open_ports` | Who can be reached, by whom |
@@ -175,19 +220,19 @@ This cannot stop everything. Within a session that you have allowed, whatever ca
 
 **What you ask about leaves the Mac.** Mother itself sends nothing about what it sees, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
-The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
+The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, connections that stay open for half a day or more, data hidden in DNS lookups, harmful sites if the lists are on, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
 
 ## Views
 
 | Key | View | Shows |
 |---|---|---|
-| `1` | Overview | Every connection, live, with system status and events beside it |
+| `1` | Overview | Every connection, live, one by one or grouped by app, domain, owner or country, with system status and events beside it |
 | `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
-| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers and address conflicts |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers, data in lookups and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
-| `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed |
+| `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
 | `9` | Rules | What is blocked and allowed |
 
@@ -202,7 +247,9 @@ Colour is only used where it means something: green for download, blue for uploa
 | `↑` `↓`, `j` `k` | Select |
 | `enter`, `esc` | Open, step back |
 | `b` | Block the selected connection or app, or change its rule |
-| `a` | Group by app. `space` or `←` `→` opens and closes an app |
+| `a` | Group, or show every connection again. `space` or `←` `→` opens and closes a group |
+| `A` | Group by app, domain, owner or country |
+| `v` | Trace the route to the server |
 | `t` | Show or hide the history |
 | `c`, `⌘C` | Copy what is selected. In Details, click a value to copy it |
 | `y` / `Y` | Allow a waiting connection once / always |
@@ -238,6 +285,7 @@ Words are searched for everywhere. These fields narrow it down, and every term h
 | `country:`, `pid:` | Country code, process id |
 | `direction:` | `in` or `out`, for TCP: who opened the connection |
 | `owner:` | Who runs the network of the address, part of it is enough |
+| `list:` | `tracker`, `phishing` or `malware`, or `harmful` for both of the last two, if the lists are on |
 
 `!` in front leaves out what matches, quotes hold values with spaces (`process:"microsoft teams"`) and slashes hold a regular expression (`host:/^api\./`).
 
@@ -252,9 +300,9 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` for a picture of the settings with made-up contents, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
-- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs, answers MCP questions, and fetches and checks updates.
+- `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs, answers MCP questions, reads which network the Mac is on, traces routes, and fetches lists and updates.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` in its `main.rs` and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
-- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `Updater` asks about new versions, `ConsoleView` is the window's view.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `Updater` asks about new versions, `ListKeeper` keeps the lists fresh, `Notifier` tells what is new, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 

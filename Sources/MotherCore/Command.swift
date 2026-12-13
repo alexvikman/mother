@@ -41,10 +41,16 @@ public enum TargetResolver {
         return apps.first { $0.lowercased() == text } ?? apps.first { $0.lowercased().hasPrefix(text) }
     }
 
-    /// The last two labels. Enough for the simulator's domains; real ones need the Public Suffix List.
+    /// What someone can own, such as example.com or example.co.uk. Goes by how countries usually divide their names, which is right for nearly
+    /// all. The full list of exceptions is long and changes every week.
     public static func baseDomain(_ host: String) -> String {
-        host.lowercased().split(separator: ".").suffix(2).joined(separator: ".")
+        let parts = host.lowercased().split(separator: ".")
+        let isDivided = parts.count > 2 && parts[parts.count - 1].utf8.count == 2 && shared.contains(String(parts[parts.count - 2]))
+        return parts.suffix(isDivided ? 3 : 2).joined(separator: ".")
     }
+
+    /// What countries put before their own two letters for companies, schools and so on.
+    private static let shared: Set<String> = ["co", "com", "net", "org", "edu", "gov", "gob", "gouv", "gub", "govt", "go", "mil", "ac", "or", "ne", "nom", "ltd", "plc", "sch", "nhs", "police", "asn", "id", "ad", "ed", "gr", "lg", "gen", "school", "ind", "firm", "res", "nic"]
 }
 
 extension String {

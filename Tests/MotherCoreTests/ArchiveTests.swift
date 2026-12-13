@@ -516,4 +516,49 @@ import Testing
         #expect(Inquiry.date("2026-01-31T12:00:00Z", isEnd: false) == 1_769_860_800)
         #expect(Inquiry.date("yesterday", isEnd: false) == nil)
     }
+
+    @Test func remembersWhatHasBeenSeenAndUsed() async throws {
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let first = archive(session: Int64((now - 90_000) * 1000))
+        first.save([Seen(.device, "Router=secret-router", "Secret phone")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 100, up: 20)], last: now)], at: now - 90_000)
+        first.finish()
+        let raw = try String(decoding: Data(contentsOf: URL(filePath: path)), as: UTF8.self) + ((try? String(decoding: Data(contentsOf: URL(filePath: path + "-wal")), as: UTF8.self)) ?? "")
+        for word in ["secret-router", "Secret phone", "Secret home"] { #expect(!raw.contains(word)) }
+
+        let second = archive(session: Int64(now * 1000))
+        // The whole of the day each time, so saving it again does not add to it.
+        second.save([Seen(.device, "Router=secret-router", "New one")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 150, up: 20)], last: now)], at: now + 1)
+        let memory = await withCheckedContinuation { c in second.recall { c.resume(returning: $0) } }
+        // What this run has seen itself is not old.
+        #expect(memory.seen.map(\.seen.value) == ["Secret phone"])
+        #expect(memory.networks.count == 1 && memory.networks[0].name == "Secret home" && memory.networks[0].limit == 5e9 && memory.networks[0].told == "2026-12 80")
+        #expect(memory.networks[0].days[Self.day(now)]?.down == 150)
+        second.erase()
+        second.finish()
+        let after = await withCheckedContinuation { c in
+            let third = archive(session: Int64(now * 1000) + 5000)
+            third.save([Seen(.port, "", "x")], [], at: now)
+            third.recall { c.resume(returning: $0) }
+        }
+        #expect(after.networks.isEmpty && after.seen.count <= 1)
+    }
+
+    @Test func keepsSecretsToItself() async throws {
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        func secret(_ a: Archive) async -> String? { await withCheckedContinuation { c in a.secret(for: "abuse.ch") { c.resume(returning: $0) } } }
+        let first = archive()
+        #expect(await secret(first) == nil)
+        first.keep(secret: "0123456789abcdef", for: "abuse.ch")
+        first.finish()
+        for end in ["", "-wal"] { if let raw = try? Data(contentsOf: URL(filePath: path + end)) { #expect(raw.range(of: Data("0123456789abcdef".utf8)) == nil) } }
+        let second = archive(session: 2)
+        #expect(await secret(second) == "0123456789abcdef")
+        second.keep(secret: nil, for: "abuse.ch")
+        #expect(await secret(second) == nil)
+    }
+
+    private static func day(_ date: Double) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: date))
+    }
 }

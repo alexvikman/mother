@@ -30,9 +30,23 @@ enum TableLine {
     case group(ConnectionGroup), connection(Connection, nested: Bool)
 }
 
-/// The connections of one app, folded into a line.
+/// What the connections in Overview are folded by.
+enum Grouping: CaseIterable {
+    case app, domain, owner, country
+    var title: String { "\(self)".capitalized }
+}
+
+/// The way to a server, while it is being found and after.
+struct Route {
+    let host: String, ip: String
+    var hops: [RouteTracer.Hop] = []
+    var isDone = false
+    var problem: String?
+}
+
+/// The connections of one app, or of something else they have in common, folded into a line.
 struct ConnectionGroup {
-    let app: String
+    let name: String
     var members: [Connection] = []
     var rate = Usage()
     var open = 0, tcp = 0, blocked = 0
@@ -67,12 +81,12 @@ struct ConnectionGroup {
 /// Has no knowledge of windows or Metal, so it can also run headless.
 @MainActor
 final class Monitor {
-    enum Mode { case normal, filter, command, help, choose(app: String, host: String?, [RuleChoice]) }
+    enum Mode { case normal, filter, command, help, route, choose(app: String, host: String?, [RuleChoice]) }
     enum Hit {
         case tab(Tab), connection(UInt64), process(String), rule(RuleTarget), sort(SortKey)
         case hold(RuleAction, remember: Bool), choice(Int), chooseRule, filterProcess(String), dismiss
         case filterField, clearFilter, pause
-        case toggleGroups, toggleHistory, group(String), copy(String)
+        case groupBy(Grouping), traceRoute, copyRoute, toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
         case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String)
         case savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
@@ -128,6 +142,23 @@ final class Monitor {
     private var heldSince = 0.0
 
     private struct ProgramKey: Hashable { let path: String, pid: Int32 }
+    // What is new
+    /// Told about since Mother started, the latest last.
+    private(set) var alerts: [Alert] = []
+    /// Called with those that have just come.
+    var onAlerts: (([Alert]) -> Void)?
+    private var novelty = Novelty(), knownPrograms: KnownPrograms?
+    /// Programs that have not been compared with what is known yet.
+    private var unjudged: [String: Flow] = [:]
+    /// Whether what was saved earlier has been fetched. Until then nothing is saved, as that would replace it.
+    private var hasRecalled = false, sinceRecall = Double.infinity
+    private(set) var surroundings = Surroundings(), usage = NetworkUsage()
+    private let reader: NetworkReader?
+    private var sinceReading = 0.0, harmfulUntil = -Double.infinity
+    private var toldHarmful: Set<String> = []
+    private(set) var route: Route?
+    private var tracing: Task<Void, Never>?
+
     private var programs: [ProgramKey: ProgramFacts] = [:], lookedUp: Set<ProgramKey> = []
 
     // Navigation
@@ -138,9 +169,12 @@ final class Monitor {
     var subject: Connection?
     var selectedIndex = 0
     private(set) var isGrouped = false
+    private(set) var grouping = Grouping.app
+    /// Worked out once for each host, address or country.
+    private var groupNames: [String: String] = [:]
     private(set) var showsHistory = false
     private(set) var expanded: Set<String> = []
-    /// App whose line is selected, instead of a connection.
+    /// Name of the group whose line is selected, instead of a connection.
     var group: String?
     private var historyCache = HistoryCache()
     private(set) var direction = Direction.down
@@ -188,6 +222,7 @@ final class Monitor {
     init(size: SIMD2<Float>, fonts: [FontMetrics], simulated: Bool, seed: UInt64 = 1999) {
         self.size = size
         step = simulated ? 0.1 : KernelCapture.step
+        reader = simulated ? nil : NetworkReader()
         live = ConnectionTracker(step: step, seesPackets: simulated)
         canvas = Canvas(fonts: fonts)
         if simulated {
@@ -197,6 +232,7 @@ final class Monitor {
         } else {
             do { capture = try KernelCapture() } catch { failure = "This Mac's traffic cannot be read: \(error)" }
             live.leastLatency = capture?.leastLatency ?? [:]
+            live.lists = { Lists.standard.look(up: $0) }
         }
         rebuild()
     }
@@ -246,7 +282,9 @@ final class Monitor {
             sinceSaved = 0
             archive.save(live, open: saves % 10 == 0)
             saves += 1
+            saveNews()
         }
+        recall(dt)
         let before = archiveTrouble
         archiveTrouble = archive.trouble
         if let archiveTrouble, archiveTrouble != before { say(archiveTrouble, Palette.amber) }
@@ -256,8 +294,34 @@ final class Monitor {
         }
     }
 
+    private func saveNews() {
+        guard let archive, hasRecalled, archive.days > 0 else { return }
+        archive.save(novelty.takeUnsaved(), usage.takeChanged(), at: live.date)
+    }
+
+    /// Fetches what is known from before. The key to it may come later than Mother starts.
+    private func recall(_ dt: Double) {
+        guard let archive, !hasRecalled else { return }
+        // With nothing saved, everything is new, and then nothing is said about it for a day.
+        if archive.days == 0 { if knownPrograms == nil { knownPrograms = KnownPrograms([], now: live.date) }; return }
+        sinceRecall += dt
+        guard sinceRecall >= 10 else { return }
+        sinceRecall = 0
+        archive.recall { [weak self] memory in Task { @MainActor in self?.remember(memory) } }
+    }
+
+    private func remember(_ memory: Archive.Memory) {
+        guard !hasRecalled else { return }
+        hasRecalled = true
+        knownPrograms = KnownPrograms(memory.programs, now: live.date)
+        novelty.restore(memory.seen)
+        usage.restore(memory.networks)
+    }
+
     /// The last thing that happens.
     func saveEverything() {
+        tracing?.cancel()
+        saveNews()
         archive?.save(live, open: true)
         archive?.finish()
     }
@@ -267,7 +331,135 @@ final class Monitor {
         snapshot = nil
         live.clear()
         historyCache = HistoryCache()
+        alerts = []
+        novelty = Novelty()
+        knownPrograms = KnownPrograms([], now: live.date)
+        usage.forget()
+        hasRecalled = true
         isDirty = true
+    }
+
+    // MARK: - What is new
+
+    private func tell(_ new: [Alert]) {
+        guard !new.isEmpty else { return }
+        alerts = Array((alerts + new).suffix(200))
+        say(new.count == 1 ? new[0].title : "\(new.last!.title), and \(new.count - 1) more. See Health.", Palette.amber)
+        onAlerts?(new)
+    }
+
+    /// Shows what an alert is about.
+    func show(_ alert: Alert?) {
+        mode = .normal
+        guard let alert, !alert.filter.isEmpty else { return show(.health) }
+        setFilter(alert.filter)
+        showsHistory = true
+        show(.overview)
+    }
+
+    /// After lists have been fetched or taken away.
+    func listsChanged() {
+        live.lists = { Lists.standard.look(up: $0) }
+        snapshot?.lists = live.lists
+        isDirty = true
+    }
+
+    /// About once a second.
+    private func lookForNews(_ readings: [InterfaceReading]) {
+        guard let reader else { return }
+        for (path, flow) in unjudged where knownPrograms != nil {
+            unjudged[path] = nil
+            guard !knownPrograms!.isKnown(path) else { continue }
+            Task { [weak self] in
+                // Checking the signature takes a moment.
+                let signature = await ProgramDesk.shared.facts(path, flow.pid).signature
+                guard let self, knownPrograms?.isNew(path, flow.app, signature, at: live.date) == true else { return }
+                tell([.newApp(flow.app, path: path, signature: signature, destination: flow.destination, date: live.date)])
+            }
+        }
+        for item in capture?.listeners ?? [] {
+            guard let mark = item.mark else { continue }
+            novelty.begin(mark.kind, mark.scope, at: live.date)
+            guard novelty.isNew(mark, at: live.date) else { continue }
+            Task { [weak self] in
+                let signature = await ProgramDesk.shared.facts(item.path, item.pid).signature
+                guard let self, item.isWorthTelling(signature) else { return }
+                tell([.newPort(item, signature: signature, date: live.date)])
+            }
+        }
+        for (time, flow) in live.harmful.reversed() {
+            guard time > harmfulUntil else { break }
+            if toldHarmful.insert("\(flow.app) \(flow.destination)").inserted { tell([.harmful(flow, date: live.date)]) }
+        }
+        harmfulUntil = max(harmfulUntil, live.harmful.last?.time ?? harmfulUntil)
+        for (ip, name) in capture?.takeNames() ?? [:] { surroundings.hear(name, for: ip) }
+        sinceReading += 1
+        if sinceReading >= 5 || !surroundings.isSettled {
+            sinceReading = 0
+            tell(surroundings.take(reader.state(), at: live.date, &novelty))
+        }
+        tell(usage.take(readings, surroundings.state.places, day: Self.day(live.date), at: live.date))
+    }
+
+    /// Such as 2026-12-31, where the Mac is.
+    static func day(_ date: Double) -> String {
+        var seconds = time_t(date), parts = tm()
+        localtime_r(&seconds, &parts)
+        return String(format: "%04d-%02d-%02d", parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday)
+    }
+    var networks: [NetworkUsage.Network] { usage.sorted(month: month) }
+    var month: String { String(Self.day(live.date).prefix(7)) }
+    func choose(_ network: String, name: String? = nil, limit: Double? = nil) {
+        usage.choose(network, name: name, limit: limit)
+        isDirty = true
+    }
+
+    // MARK: - The way to a server
+
+    /// The address to trace. Nil when there is nothing to find out, as on the local network.
+    func traceable(_ flow: Flow) -> String? {
+        guard !isSimulated, !flow.ip.isEmpty, !flow.isNearby, !flow.ip.hasPrefix("127."), flow.ip != "::1", flow.ip != "::", !flow.ip.hasPrefix("0.") else { return nil }
+        return flow.ip
+    }
+
+    /// Mother sends something itself here, so it is only done when asked for.
+    private func trace() {
+        guard let flow = connection.flatMap({ tracker.connection($0)?.flow ?? subject?.flow }) else { return say("Select a connection first.", Palette.amber) }
+        guard let ip = traceable(flow) else { return say(isSimulated ? "Only with real traffic." : "There is no route to show on the local network.", Palette.amber) }
+        tracing?.cancel()
+        route = Route(host: flow.host ?? "", ip: ip)
+        mode = .route
+        tracing = Task { [weak self] in
+            do {
+                let hops = try await RouteTracer.trace(to: ip) { hops in Task { @MainActor in self?.take(hops, ip) } }
+                guard !Task.isCancelled else { return }
+                self?.take(hops, ip, isDone: true)
+            } catch is CancellationError {} catch { self?.take(nil, ip, isDone: true, problem: error.localizedDescription) }
+        }
+    }
+
+    private func take(_ hops: [RouteTracer.Hop]?, _ ip: String, isDone: Bool = false, problem: String? = nil) {
+        // What comes late must not replace what is whole.
+        guard route?.ip == ip, route?.isDone == false else { return }
+        if let hops { route!.hops = hops }
+        route!.isDone = isDone
+        route!.problem = problem
+        isDirty = true
+    }
+
+    private func closePanel() {
+        if case .route = mode { tracing?.cancel(); tracing = nil; route = nil }
+        mode = .normal
+    }
+
+    /// For pasting into a message.
+    private func copyRoute() {
+        guard let route else { return }
+        let lines = route.hops.map { hop in
+            "\(hop.number)\t\(hop.address ?? "no answer")\t\(hop.milliseconds.map { Format.milliseconds($0) } ?? "")\t\(hop.place.owner)\t\(hop.place.country)"
+        }
+        onCopy?((["Route to \(route.host.isEmpty ? route.ip : "\(route.host), \(route.ip)")"] + lines).joined(separator: "\n"))
+        say("Copied the route")
     }
 
     /// Everything about the Mac's network that is not connections.
@@ -287,18 +479,24 @@ final class Monitor {
             }
         }
         sinceInterfaces += dt
-        // A paused picture stands still.
-        guard !isPaused else { return }
-        listeners = capture!.listeners
+        if !isPaused { listeners = capture!.listeners }
         // Costs more than all connections together, and once a second is plenty.
         guard sinceInterfaces >= 0.95 || interfaces.all.isEmpty else { return }
-        interfaces.take(capture!.readInterfaces(), sinceInterfaces)
+        let readings = capture!.readInterfaces()
+        // A paused picture stands still, but what is new is told anyway.
+        if !isPaused { interfaces.take(readings, sinceInterfaces) }
+        lookForNews(readings)
         sinceInterfaces = 0
     }
 
     /// What is known now, also when the picture is paused.
     var watch: Watch {
-        Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
+        var watch = Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: interfaces.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
+        let month = month
+        watch.alerts = alerts
+        watch.devices = surroundings.devices
+        watch.networks = networks.map { ($0.label, $0.used(in: month), $0.limit, usage.current.contains($0.id)) }
+        return watch
     }
 
     /// What the list shows, for saving to a file.
@@ -338,6 +536,7 @@ final class Monitor {
         for event in events {
             live.handle(event)
             if case .dns(let answer) = event { archive?.add(answer, at: live.date) }
+            if case .opened(let flow) = event, !isSimulated, !flow.path.isEmpty, knownPrograms?.isKnown(flow.path) != true, unjudged.count < 500 { unjudged[flow.path] = flow }
             guard !quiet else { continue }
             switch event {
             case .opened(let flow): record("Opened", flow, Palette.tertiary)
@@ -448,40 +647,69 @@ final class Monitor {
             : tracker.sorted(by: sortKey, descending: sortDescending, where: filter)
     }
 
-    /// Folds the list by app. Sorting by traffic puts the busiest app first, everything else goes by name.
+    /// What a connection is folded under.
+    func groupName(_ f: Flow) -> String {
+        func named(_ key: String, _ name: () -> String) -> String {
+            if let known = groupNames[key] { return known }
+            if groupNames.count >= 10_000 { groupNames.removeAll() }
+            let new = name()
+            groupNames[key] = new
+            return new
+        }
+        switch grouping {
+        case .app: return f.app
+        case .domain:
+            if let host = f.host { return named(host) { TargetResolver.baseDomain(host) } }
+            return f.isNearby ? "Local network" : "No domain name"
+        case .owner: return !f.owner.isEmpty ? f.owner : f.isNearby ? "Local network" : "Unknown owner"
+        case .country:
+            let code = f.country
+            return code.isEmpty ? f.isNearby ? "Local network" : "Unknown country" : named("country " + code) { countryName(code) }
+        }
+    }
+
+    /// Folds the list by what they have in common. Sorting by traffic puts the busiest app first, everything else goes by name.
     func grouped(_ list: [Connection]) -> [TableLine] {
         var groups: [String: ConnectionGroup] = [:]
-        for c in list { groups[c.flow.app, default: ConnectionGroup(app: c.flow.app)].add(c) }
+        for c in list {
+            let name = groupName(c.flow)
+            groups[name, default: ConnectionGroup(name: name)].add(c)
+        }
         let direction: Direction? = sortKey == .down ? .down : sortKey == .up ? .up : nil
         let backwards = sortDescending && (direction != nil || sortKey == .process)
         let sorted = groups.values.sorted { a, b in
             if a.isHeld != b.isHeld { return a.isHeld }
             if let direction, a.rate[direction] != b.rate[direction] { return (a.rate[direction] > b.rate[direction]) == backwards }
-            return Self.alphabetical(a.app, b.app) != (backwards && direction == nil)
+            return Self.alphabetical(a.name, b.name) != (backwards && direction == nil)
         }
         return sorted.flatMap { group in
-            [.group(group)] + (expanded.contains(group.app) ? group.members.map { .connection($0, nested: true) } : [])
+            [.group(group)] + (expanded.contains(group.name) ? group.members.map { .connection($0, nested: true) } : [])
         }
     }
 
     /// Ignores case, except between names that differ in nothing else.
     static func alphabetical(_ a: String, _ b: String) -> Bool { (a.lowercased(), a) < (b.lowercased(), b) }
 
-    private func toggleGroups() {
-        isGrouped.toggle()
-        if isGrouped, let id = connection, let app = tracker.connection(id)?.flow.app { group = app }
+    /// Choosing the one that is in use already shows every connection again.
+    private func group(by new: Grouping) {
+        isGrouped = !isGrouped || new != grouping
+        let flow = (connection ?? (group == nil ? nil : subject?.id)).flatMap { tracker.connection($0)?.flow }
+        if new != grouping { grouping = new; expanded.removeAll() }
+        group = isGrouped ? flow.map(groupName) : nil
         connection = nil
-        if !isGrouped { group = nil }
         scroll = 0
         followSelection = true
     }
+
+    /// Those that something is known about.
+    var groupings: [Grouping] { Grouping.allCases.filter { $0 == .owner ? knowsOwners : $0 == .country ? knowsCountries : true } }
 
     private func toggleHistory() {
         showsHistory.toggle()
         historyCache = HistoryCache()
     }
 
-    /// Opens or closes an app's line. Without `open`, it does the opposite of what it is.
+    /// Opens or closes the line of a group. Without `open`, it does the opposite of what it is.
     private func fold(_ app: String, open: Bool? = nil) {
         if open ?? !expanded.contains(app) { expanded.insert(app) } else {
             expanded.remove(app)
@@ -491,10 +719,10 @@ final class Monitor {
         followSelection = true
     }
 
-    /// The app whose line or connection is selected in the grouped table.
+    /// The group whose line or connection is selected in the grouped table.
     private var foldable: String? {
         guard isGrouped, tab == .overview else { return nil }
-        return group ?? connection.flatMap { tracker.connection($0)?.flow.app }
+        return group ?? connection.flatMap { tracker.connection($0).map { groupName($0.flow) } }
     }
 
     // MARK: - Copying
@@ -547,6 +775,7 @@ final class Monitor {
         case .filter: editFilter(key)
         case .command: editCommand(key)
         case .help: mode = .normal
+        case .route: if key == .character("c") { copyRoute() } else { closePanel() }
         case .choose(_, _, let choices):
             if case .character(let c) = key, let n = c.wholeNumberValue, choices.indices.contains(n - 1) {
                 choose(n - 1)
@@ -590,7 +819,12 @@ final class Monitor {
         case ":": mode = .command; input = ""; recallIndex = nil
         case "?", "h": mode = .help
         case "b": chooseRule()
-        case "a": show(.overview); toggleGroups()
+        case "a": show(.overview); group(by: grouping)
+        case "A":
+            show(.overview)
+            let all = groupings
+            group(by: isGrouped ? all[(all.firstIndex(of: grouping)! + 1) % all.count] : grouping)
+        case "v": if tab == .overview || tab == .details { trace() }
         case "t": toggleHistory()
         case "c": copySelection()
         case "i": showsAddresses.toggle()
@@ -642,7 +876,13 @@ final class Monitor {
 
     /// What the tracker finds, and the interfaces.
     func findings(window: Double = 300) -> [Finding] {
-        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding])
+        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding]) + (Alert.finding(alerts, time: Self.clock).map { [$0] } ?? [])
+    }
+
+    /// In hours and minutes, with the day when it was not today.
+    static func clock(_ date: Double) -> String {
+        let when = Date(timeIntervalSince1970: date)
+        return when.formatted(Calendar.current.isDateInToday(when) ? .dateTime.hour().minute() : .dateTime.weekday(.abbreviated).hour().minute())
     }
 
     private func sortActivity(by column: ActivityColumn) {
@@ -724,7 +964,9 @@ final class Monitor {
             // The second click on a row opens it.
             if connection == id, tab == .overview { open(.connection(id)) } else { connection = id; group = nil; followSelection = true }
         case .group(let app): if group == app { fold(app) } else { group = app; connection = nil; followSelection = true }
-        case .toggleGroups: toggleGroups()
+        case .groupBy(let new): group(by: new)
+        case .traceRoute: trace()
+        case .copyRoute: copyRoute()
         case .toggleHistory: toggleHistory()
         case .copy(let text): copy(text)
         case .direction(let new): direction = new
@@ -748,7 +990,7 @@ final class Monitor {
         case .hold(let action, let remember): decide(action, remember: remember)
         case .choice(let index): choose(index)
         case .chooseRule: chooseRule()
-        case .dismiss: mode = .normal
+        case .dismiss: closePanel()
         case .filterField: startFilter()
         case .clearFilter: setFilter("")
         case .pause: togglePause()
@@ -775,7 +1017,13 @@ final class Monitor {
     private func chooseRule() {
         guard isSimulated else { return say(Self.cannotBlock, Palette.amber) }
         if tab == .activity, let process { return chooseRule(forApp: process) }
-        if let group { return chooseRule(forApp: group) }
+        if let group {
+            switch grouping {
+            case .app: return chooseRule(forApp: group)
+            case .domain where group.contains("."): return chooseRule(forDomain: group)
+            default: return say("Rules are for apps and domains. Open the line and select a connection.", Palette.amber)
+            }
+        }
         guard let id = connection, let flow = tracker.connection(id)?.flow ?? (subject?.id == id ? subject?.flow : nil) else {
             return say("Select a connection first.", Palette.amber)
         }
@@ -806,6 +1054,13 @@ final class Monitor {
         var choices = rule.map { [removal(of: $0.target, $0.action)] } ?? []
         if rule?.action != .block { choices.append(blocking(app)) }
         mode = .choose(app: app, host: nil, choices)
+    }
+
+    private func chooseRule(forDomain domain: String) {
+        let target = RuleTarget(host: domain), rule = rules.all.first { $0.target == target }
+        var choices = rule.map { [removal(of: $0.target, $0.action)] } ?? []
+        if rule?.action != .block { choices.append(.init(title: "Block for all apps", detail: "\(domain) and everything under it", change: .set(target, .block))) }
+        mode = .choose(app: domain, host: nil, choices)
     }
 
     private func blocking(_ app: String) -> RuleChoice {

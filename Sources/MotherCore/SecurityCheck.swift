@@ -98,10 +98,12 @@ public struct Contact: Sendable {
     public var first: Double, last: Double
     /// Whether a name would have been known, had there been one.
     public var couldBeNamed = false
+    /// How long the longest has been open, in seconds.
+    public var longest = 0.0
 
-    public init(flow: Flow, count: Int, down: Double, up: Double, times: [Double], first: Double, last: Double, couldBeNamed: Bool) {
+    public init(flow: Flow, count: Int, down: Double, up: Double, times: [Double], first: Double, last: Double, couldBeNamed: Bool, longest: Double = 0) {
         self.flow = flow; self.count = count; self.down = down; self.up = up
-        self.times = times; self.first = first; self.last = last; self.couldBeNamed = couldBeNamed
+        self.times = times; self.first = first; self.last = last; self.couldBeNamed = couldBeNamed; self.longest = longest
     }
 
     /// Puts together what went to the same place.
@@ -110,6 +112,7 @@ public struct Contact: Sendable {
         times += other.times
         first = min(first, other.first); last = max(last, other.last)
         couldBeNamed = couldBeNamed && other.couldBeNamed
+        longest = max(longest, other.longest)
     }
 
     public init(_ c: Connection, in tracker: ConnectionTracker) {
@@ -119,6 +122,7 @@ public struct Contact: Sendable {
         times = [c.openedOn]; first = c.openedOn; last = c.openedOn
         // Names are only known for what was opened while packets were read.
         couldBeNamed = tracker.seesPackets && c.openedOn > tracker.since + 5
+        longest = max((c.endedOn ?? tracker.date) - c.openedOn, 0)
     }
 }
 
@@ -156,11 +160,13 @@ public struct SecurityCheck {
     public let startup: [StartupItem]
     /// From before watching started.
     public let past: [Contact]
+    /// Also from before.
+    public let pastLookups: [DNSAnswer]
     /// By path and process id. The id is 0 for what is not running.
     public let facts: (String, Int32) -> ProgramFacts
 
-    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], past: [Contact] = [], facts: @escaping (String, Int32) -> ProgramFacts) {
-        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.past = past; self.facts = facts
+    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], past: [Contact] = [], pastLookups: [DNSAnswer] = [], facts: @escaping (String, Int32) -> ProgramFacts) {
+        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.past = past; self.pastLookups = pastLookups; self.facts = facts
     }
 
     // MARK: - Kinds of programs
@@ -177,6 +183,9 @@ public struct SecurityCheck {
     static let remoteAccess: [UInt16: String] = [22: "Remote Login (SSH)", 5900: "Screen Sharing", 3283: "Remote Management", 445: "File Sharing", 548: "File Sharing (AFP)", 3031: "Remote Apple Events"]
     /// Where tools for taking over computers listen unless told otherwise, and where Tor and IRC are.
     static let oddPorts: Set<UInt16> = [1337, 4444, 4445, 5555, 6660, 6661, 6662, 6663, 6664, 6665, 6666, 6667, 6668, 6669, 6697, 9001, 9030, 9050, 12345, 31337]
+
+    /// How long a connection has to have been open to stand out, in seconds.
+    static let long = 12 * 3600.0
 
     /// `python3.13` is python.
     static func kind(_ process: String) -> String {
@@ -323,6 +332,25 @@ public struct SecurityCheck {
                 "Stolen files leave this way. So do backups, synced folders, video calls and uploads you have made yourself.")
         }
 
+        for (listed, meaning) in [
+            (Listed.malware, "The name is on a public list of sites that spread malware or control computers that have it. Such lists are sometimes wrong, and some name a site that was broken into and has been put right since. Find out which program it was and what it fetched."),
+            (.phishing, "The name is on a public list of sites that trick people out of passwords. Such lists are sometimes wrong, and a link in a mail is enough to end up there. What matters is whether something was typed in or downloaded."),
+        ] {
+            let found = outside.filter { $0.flow.listed == listed }
+            if !found.isEmpty { add(isTrusted ? .medium : .high, "Has contacted a site that is known for \(listed.what)", Self.summary(found) + origin, meaning) }
+        }
+        // Others are kept open by design, as by apps for messages.
+        let lasting = outside.filter { $0.flow.transport == .tcp && $0.longest >= Self.long }
+        if !lasting.isEmpty, !isTrusted || isShell || isInterpreter {
+            add(isShell ? .high : .medium, "Keeps a connection open for a long time", ["The longest for \(Int((lasting.map(\.longest).max() ?? 0) / 3600)) hours"] + Self.summary(lasting) + script + origin,
+                "Someone who controls a computer wants to stay connected. So do tools for developers, VPNs and apps for messages.")
+        }
+        // Lookups are tiny. macOS makes them for the apps, so one that makes its own and sends a lot is after something else.
+        let chatty = outside.filter { $0.flow.port == 53 }, asked = chatty.reduce(0) { $0 + $1.up }
+        if asked > 1_000_000, f.signature != .apple {
+            add(.medium, "Sends a lot over DNS", ["\(Self.megabytes(asked)) sent to port 53"] + Self.summary(chatty) + origin, "DNS is let through nearly everywhere, so data can be smuggled out in it. DNS servers, ad blockers and some VPNs also send a lot.")
+        }
+
         // Who can reach it
         let open = p.listeners.filter { $0.reach != .thisMac }, ports = Set(open.filter { $0.transport == .tcp }.map(\.port))
         let visitors = outside.filter { $0.flow.transport == .tcp && ($0.flow.opener.map { $0 == .there } ?? ports.contains($0.flow.localPort)) && $0.down > 0 }
@@ -377,17 +405,23 @@ public struct SecurityCheck {
     /// Signs in what has been looked up. Who asked is not known.
     private func lookups() -> [Sign] {
         var signs: [Sign] = []
-        func base(_ host: String) -> String { TargetResolver.baseDomain(host) }
         let missing = Set(tracker.answers.filter { $0.outcome == .notFound }.map(\.host)), random = missing.filter { Self.looksRandom($0) }
         if random.count >= 10 {
             signs.append(Sign(level: .medium, title: "Many names that look random and do not exist", app: "", path: "", evidence: ["\(random.count) names, such as \(random.sorted().prefix(5).joined(separator: ", "))"],
                               meaning: "Some malware tries made-up names until one answers. Chromium browsers also look up a few random names when they start."))
         }
-        for (domain, hosts) in Dictionary(grouping: Set(tracker.answers.map(\.host)), by: base) {
+        let tunnels = DNSTunnel.find(in: pastLookups + tracker.answers).prefix(10)
+        for (domain, hosts) in Dictionary(grouping: Set(tracker.answers.map(\.host)), by: TargetResolver.baseDomain) where !tunnels.contains(where: { $0.domain == domain }) {
             let long = hosts.filter { $0.count - domain.count > 40 }
             guard long.count >= 20 else { continue }
             signs.append(Sign(level: .medium, title: "Many long names under one domain", app: "", path: "", evidence: ["\(long.count) different names under \(domain)"],
                               meaning: "Data can be smuggled out inside lookups. Security products and some content networks also use long names."))
+        }
+        for tunnel in tunnels {
+            signs.append(Sign(level: tunnel.kinds.isEmpty ? .medium : .high, title: "Data may be hidden in DNS lookups", app: "", path: "",
+                              evidence: ["\(tunnel.names) different names under \(tunnel.domain), holding \(Self.megabytes(Double(tunnel.letters)))", "Such as \(tunnel.example)"]
+                                + (tunnel.kinds.isEmpty ? [] : ["Asks for \(tunnel.kinds.joined(separator: ", ")), which can bring a lot back"]),
+                              meaning: "Names that are long, made up and never the same carry data past firewalls, in both directions. Security products and some content networks also use such names. Look up who has the domain."))
         }
         return signs
     }

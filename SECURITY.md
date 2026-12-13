@@ -13,9 +13,11 @@ Only the latest version gets fixes. **Check for Updates…** in Mother's menu in
 - **No program gets to know anything without your yes**, which lasts until that program ends.
 - **Updates are signed.** Mother only installs a version whose checksums are signed with the release key. The private key is only on GitHub, where each use needs the owner's approval. Someone who can push code or change a release cannot make an update that Mother accepts. This protects updates. The first copy you download is only checked if you do it by hand, as the README tells.
 
+- **Mother sends as little as possible.** On its own it only asks GitHub for new versions. If you turn on lists of trackers and harmful sites, it fetches those from GitHub and abuse.ch too. The lists are read as text from a stranger: only names are taken from them, and a list that does not look right is not used. Your key to abuse.ch is encrypted like the history and never sent anywhere else, also if the server points to another place. Tracing a route sends small packets to the server you chose, when you ask for it.
+
 ## What it does not protect against
 
-- **Your own account.** A program that runs as you can change `Mother.app`, if it lies where you can write. A changed Mother gets nothing from the helper, but could ask you for the password to be let in. It can also throw the history away. Without the helper, it can read what is saved from then on if it replaces both the history and its key with its own.
+- **Your own account.** A program that runs as you can change `Mother.app`, if it lies where you can write. A changed Mother gets nothing from the helper, but could ask you for the password to be let in. It can also throw the history away, and change the settings and the lists of trackers and harmful sites, so that something goes unmarked or no notification comes. Without the helper, it can read what is saved from then on if it replaces both the history and its key with its own.
 - **A Mother from elsewhere.** Mother is not signed with a Developer ID, so macOS cannot tell who made it. Only install it from this repository's releases, or build it yourself.
 - **An assistant that you have allowed.** Whatever can make it ask Mother, or run code in it, can also read the answer. Mother refuses programs started with the known settings for that, but cannot know all ways, so it asks you about each new session.
 - **Malware with control over the kernel**, which can hide from every program on the Mac.

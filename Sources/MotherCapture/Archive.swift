@@ -30,6 +30,10 @@ public final class Archive: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS connections_open ON connections(pid, local_port) WHERE ended IS NULL;
         CREATE TABLE IF NOT EXISTS lookups(time REAL NOT NULL, sealed BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS lookups_time ON lookups(time);
+        CREATE TABLE IF NOT EXISTS seen(mark BLOB PRIMARY KEY, sealed BLOB NOT NULL, first REAL NOT NULL, last REAL NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS networks(mark BLOB PRIMARY KEY, sealed BLOB NOT NULL, chosen INTEGER NOT NULL, last REAL NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS usage(network BLOB NOT NULL, day TEXT NOT NULL, down REAL NOT NULL, up REAL NOT NULL, PRIMARY KEY(network, day)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;
         DROP TABLE IF EXISTS askers;
         """
 
@@ -158,6 +162,65 @@ public final class Archive: @unchecked Sendable {
         guard !items.isEmpty || !answers.isEmpty else { return }
         let all = items.map { ($0, Contact($0, in: tracker).couldBeNamed) }
         queue.async { self.attempt { try self.write(all, answers, now) } }
+    }
+
+    /// What has been seen on the networks, and how much each has been used. The last part is whole each time, not what has been added.
+    public func save(_ seen: [Seen], _ networks: [NetworkUsage.Network], at now: Double) {
+        guard days > 0, !seen.isEmpty || !networks.isEmpty else { return }
+        queue.async { self.attempt {
+            if self.database == nil { try self.open() }
+            guard let database = self.database, let sealer = self.sealer else { return }
+            try database.together {
+                for item in seen {
+                    let fields = [item.kind.rawValue, item.scope, item.value]
+                    try database.run("INSERT INTO seen VALUES(?, ?, ?, ?) ON CONFLICT(mark) DO UPDATE SET last = excluded.last",
+                                     [.data(sealer.mark(fields, "seen")), .data(sealer.close(fields, "seen")), .number(now), .number(now)])
+                }
+                for item in networks {
+                    let mark = Database.Value.data(sealer.mark([item.id], "networks"))
+                    try database.run("INSERT OR REPLACE INTO networks VALUES(?, ?, ?, ?)",
+                                     [mark, .data(sealer.close([item.id, item.title, item.name, "\(item.limit)", item.told], "networks")), .integer(item.isChosen ? 1 : 0), .number(item.last)])
+                    for (day, used) in item.days { try database.run("INSERT OR REPLACE INTO usage VALUES(?, ?, ?, ?)", [mark, .text(day), .number(used.down), .number(used.up)]) }
+                }
+            }
+        } }
+    }
+
+    /// Something of the user's that only Mother may read, such as a key to a service. Kept with the history, as the key to that is well guarded
+    /// and one in the keychain would make macOS ask after every update. Nil takes it away.
+    public func keep(secret: String?, for name: String) {
+        queue.async { self.attempt {
+            if self.database == nil { try self.open() }
+            guard let database = self.database, let sealer = self.sealer else { return }
+            if let secret { try database.run("INSERT OR REPLACE INTO secrets VALUES(?, ?)", [.text(name), .data(sealer.close([name, secret], "secrets"))]) }
+            else { try database.run("DELETE FROM secrets WHERE name = ?", [.text(name)]) }
+        } }
+    }
+
+    /// Nothing happens if the file could not be opened yet. Ask again later.
+    public func secret(for name: String, then: @escaping @Sendable (String?) -> Void) {
+        queue.async {
+            guard let database = self.database, let sealer = self.sealer else { return }
+            var found: String?
+            do { try database.run("SELECT sealed FROM secrets WHERE name = ?", [.text(name)]) { r in
+                if let f = sealer.open(r.data(0), "secrets"), f.count == 2, f[0] == name { found = f[1] }
+                return false
+            } } catch { return }
+            then(found)
+        }
+    }
+
+    /// What was known when Mother started, for telling what is new.
+    public struct Memory: Sendable {
+        public var programs: [KnownPrograms.Past] = [], seen: [(seen: Seen, first: Double)] = [], networks: [NetworkUsage.Network] = []
+    }
+
+    /// Nothing happens if the file could not be opened yet. Ask again later.
+    public func recall(then: @escaping @Sendable (Memory) -> Void) {
+        queue.async {
+            guard let sealer = self.sealer, let reader = try? ArchiveReader(self.path, sealer), let memory = try? reader.memory(before: Double(self.session) / 1000) else { return }
+            then(memory)
+        }
     }
 
     /// The tracker is about to count from nothing again. What it has seen is still saved.
@@ -291,10 +354,14 @@ public final class Archive: @unchecked Sendable {
             for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last")] {
                 try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
             }
+            try database.run("DELETE FROM seen WHERE last < ?", [.number(oldest)])
             try database.execute("PRAGMA incremental_vacuum")
             ids.removeAll()
         }
         try forget()
+        // A limit is for a whole month, which can be a day longer than the rest is kept. What the user has chosen for a network stays.
+        try database.run("DELETE FROM usage WHERE day < date(?, 'unixepoch', 'localtime')", [.number(now - 31 * 86400)])
+        try database.run("DELETE FROM networks WHERE chosen = 0 AND mark NOT IN (SELECT network FROM usage)")
         // The oldest goes first, a day at a time and then an hour. Lookups first, as others can cause them and they say the least.
         func shrink(_ forget: (Double) throws -> Void) throws {
             var before = oldest
@@ -380,16 +447,19 @@ final class ArchiveReader {
         var fields: [String] = []
         try database.run("SELECT sealed FROM \(table) WHERE id = ?", [.integer(Int64(id))]) { fields = sealer.open($0.data(0), table) ?? []; return false }
         // So that a damaged row is empty, and not the end of the answer.
-        fields += [String](repeating: "", count: max(4 - fields.count, 0))
+        fields += [String](repeating: "", count: max(5 - fields.count, 0))
         // Not saved, as it can be looked up.
-        if table == "places" { fields[3] = AddressBook.owners?.owner(of: fields[1]) ?? "" }
+        if table == "places" {
+            fields[3] = AddressBook.owners?.owner(of: fields[1]) ?? ""
+            fields[4] = fields[0].isEmpty ? "" : Lists.standard.look(up: fields[0])?.rawValue ?? ""
+        }
         opened[table, default: [:]][id] = fields
         return fields
     }
 
     private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil, opener: Opener?) throws -> Flow {
         let program = try names("programs", program), place = try names("places", place)
-        return Flow(id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
+        return Flow(listed: place[4].isEmpty ? nil : Listed(rawValue: place[4]), id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
                     host: place[0].isEmpty ? nil : place[0], ip: place[1], port: UInt16(truncatingIfNeeded: port), localPort: UInt16(truncatingIfNeeded: localPort),
                     country: place[2], owner: place[3], path: program[0], security: security, opener: opener)
     }
@@ -435,7 +505,7 @@ final class ArchiveReader {
         // Ports above 49151 are picked at random for each connection. Below that, or when the other side opened it, it is a door that others have come in through.
         try database.run("""
             SELECT program, place, max(pid), udp, max(proto), port, CASE WHEN local_port < 49152 OR \(newer[0]) = 1 THEN local_port ELSE 0 END AS door,
-                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER)), \(newer[0]) AS way
+                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER)), \(newer[0]) AS way, max(coalesce(ended, seen) - opened)
             FROM connections c WHERE seen >= ? AND opened <= ? AND (? < 0 OR pid = ?) AND \(Self.isNew)\(chosen.count < 200 ? " AND program IN (\(chosen.map(String.init).joined(separator: ",")))" : "")
             GROUP BY program, place, port, udp, door, way
             """, [.number(from), .number(to), .integer(Int64(pid ?? -1)), .integer(Int64(pid ?? -1)), .integer(session)]) { r in
@@ -443,7 +513,7 @@ final class ArchiveReader {
             let flow = try flow(0, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), opener: Self.opener(r, 14))
             let times = r.integer(7) < 2 ? [r.number(10)] : r.text(13).split(separator: ",").compactMap { Double($0) }
             let key = Key(program: r.integer(0), place: flow.destination, port: r.integer(5), isUDP: r.integer(3) == 1, door: r.integer(6), opener: flow.opener)
-            let new = Contact(flow: flow, count: r.integer(7), down: r.number(8), up: r.number(9), times: times, first: r.number(10), last: r.number(11), couldBeNamed: r.integer(12) == 1)
+            let new = Contact(flow: flow, count: r.integer(7), down: r.number(8), up: r.number(9), times: times, first: r.number(10), last: r.number(11), couldBeNamed: r.integer(12) == 1, longest: r.number(15))
             // The same name often has many addresses.
             if all[key] == nil { all[key] = new } else { all[key]!.add(new) }
             return true
@@ -453,6 +523,27 @@ final class ArchiveReader {
             c.times = Array(c.times.sorted().suffix(5000))
             return c
         }
+    }
+
+    /// `before` is when this run of Mother began, so that what it has saved itself is not taken for old.
+    func memory(before: Double) throws -> Archive.Memory {
+        var memory = Archive.Memory()
+        memory.programs = try programs().filter { $0.first < before && !$0.path.isEmpty }.map { .init(path: $0.path, app: $0.app, signature: $0.signature, first: $0.first) }
+        try database.run("SELECT sealed, first FROM seen WHERE first < ?", [.number(before)]) { r in
+            if let f = sealer.open(r.data(0), "seen"), f.count == 3, let kind = Seen.Kind(rawValue: f[0]) { memory.seen.append((Seen(kind, f[1], f[2]), r.number(1))) }
+            return true
+        }
+        var days: [Data: [String: Usage]] = [:]
+        try database.run("SELECT network, day, down, up FROM usage") { r in
+            days[r.data(0), default: [:]][r.text(1)] = Usage(down: r.number(2), up: r.number(3))
+            return true
+        }
+        try database.run("SELECT mark, sealed, last FROM networks") { r in
+            guard let f = sealer.open(r.data(1), "networks"), f.count == 5 else { return true }
+            memory.networks.append(.init(id: f[0], title: f[1], name: f[2], limit: Double(f[3]) ?? 0, told: f[4], days: days[r.data(0)] ?? [:], last: r.number(2)))
+            return true
+        }
+        return memory
     }
 
     struct Program { let id: Int, app, process, path: String, signature: Signature, first: Double, last: Double }

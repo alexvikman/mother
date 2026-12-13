@@ -4,9 +4,9 @@ extension ConnectionTracker {
     public func findings(window: Double = 300) -> [Finding] {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
         let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
-        guard seesPackets else { return common }
+        guard seesPackets else { return common + [listFinding(since, name)].compactMap { $0 } }
         return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, refusalFinding(since, name), passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
-                         conflictFinding(since, name)] + [tunnelFinding(since, name)].compactMap { $0 }
+                         conflictFinding(since, name)] + [tunnelFinding(since, name), smuggleFinding, listFinding(since, name)].compactMap { $0 }
     }
 
     private func handshakeFinding(_ since: Double, _ window: String) -> Finding {
@@ -125,6 +125,23 @@ extension ConnectionTracker {
         return Finding(title: "VPN", severity: failed.isEmpty ? .good : latest.values.contains(false) ? .bad : .warning, verdict: failed.isEmpty ? "Answers" : "No answer",
                        summary: "\(failed.count) of \(Self.count(tries.count, "handshake")) got no answer", window: window,
                        evidence: grouped(failed.map { ($0.flow, "No answer, \($0.flow.proto.rawValue)") }), isOccasional: true)
+    }
+
+    /// Nil when nothing that has been contacted is on a list, or when there are no lists.
+    private func listFinding(_ since: Double, _ window: String) -> Finding? {
+        let harmful = harmful.filter { $0.time >= since }, trackers = openConnections.filter { $0.flow.listed == .tracker }
+        guard !harmful.isEmpty || !trackers.isEmpty else { return nil }
+        func words(_ n: Int, _ what: String) -> String { "\(Self.count(n, "connection")) to \(what)" }
+        return Finding(title: "Known names", severity: harmful.isEmpty ? .good : .bad, verdict: harmful.isEmpty ? "Trackers" : "Harmful",
+                       summary: [harmful.isEmpty ? nil : words(harmful.count, "sites known for phishing or malware"), trackers.isEmpty ? nil : words(trackers.count, "known trackers")].compactMap { $0 }.joined(separator: ", "), window: harmful.isEmpty ? "open now" : window,
+                       evidence: grouped(harmful.map { ($0.flow, "Known for \($0.flow.listed?.what ?? "harm")") }) + grouped(trackers.map { ($0.flow, "Tracker") }), isOccasional: true)
+    }
+
+    /// Nil when no lookups look like it, which is nearly always.
+    private var smuggleFinding: Finding? {
+        guard !tunnels.isEmpty else { return nil }
+        return Finding(title: "Data in lookups", severity: .warning, verdict: "Suspected", summary: "Many long names that look made up, as when data is hidden in DNS", window: "1 h",
+                       evidence: tunnels.map { .init(app: "", subject: "*.\($0.domain)", detail: Self.count($0.names, "name"), filter: "host:\($0.domain)") }, isOccasional: true)
     }
 
     /// Malware tries made-up names until one exists.

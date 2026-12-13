@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var settings: SettingsWindow?
     private var menuBar: MenuBar?
     private var updater: Updater?
+    private var notifier: Notifier?
+    private var lists: ListKeeper?
     private var hidesAfterFullScreen = false
     /// Programs the user is being asked about.
     private var waiting: [Asker] = []
@@ -86,6 +88,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.updater = updater
             if let version = Updater.justInstalled() { model.say("Mother has been updated to \(version).") }
             updater.start()
+            let notifier = Notifier { [weak self, weak model] alert in
+                self?.showMother(nil)
+                model?.show(alert)
+            }
+            model.onAlerts = { [weak notifier] in notifier?.tell($0) }
+            self.notifier = notifier
+            let lists = ListKeeper(archive) { [weak model] in model?.listsChanged() }
+            lists.start()
+            self.lists = lists
         }
     }
 
@@ -228,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func showSettings(_ sender: Any?) {
         if settings == nil {
-            let contents = SettingsModel(model, archive, updater, permits)
+            let contents = SettingsModel(model, archive, updater, permits, notifier, lists)
             contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
             settings = SettingsWindow(contents)
         }

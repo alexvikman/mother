@@ -35,6 +35,7 @@ extension Monitor {
         switch mode {
         case .choose(let app, let host, let choices): drawChoices(app, host, choices)
         case .help: drawHelp()
+        case .route: if let route { drawRoute(route) }
         default: break
         }
     }
@@ -83,7 +84,7 @@ extension Monitor {
         canvas.text(value, r.right, y, color, align: .right)
     }
 
-    private func countryName(_ code: String) -> String {
+    func countryName(_ code: String) -> String {
         code.isEmpty ? "Unknown" : Self.countries.localizedString(forRegionCode: code) ?? code
     }
 
@@ -177,7 +178,7 @@ extension Monitor {
         }
         if case .filter = mode {
             if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
+                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  list:  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
             }
             return
         }
@@ -188,13 +189,14 @@ extension Monitor {
         case .health: [("enter", "Show connections"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
         case .sockets, .interfaces: [("c", "Copy")]
         case .dns: []
-        case .overview where group != nil: [("space", "Open or close"), ("b", "Block app"), ("a", "Ungroup"), ("t", "History"), ("s", "Sort")]
+        case .overview where group != nil: [("space", "Open or close"), ("b", "Block"), ("a", "Ungroup"), ("A", "Group by something else"), ("t", "History"), ("s", "Sort")]
         case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("i", "Names or addresses"), ("s", "Sort")]
-        case .details: [("b", "Block"), ("c", "Copy"), ("esc", "Back")]
+        case .details: [("b", "Block"), ("c", "Copy"), ("v", "Trace the route"), ("esc", "Back")]
         }
         if !isSimulated {
             hints.removeAll { $0.0 == "b" }
             if tab == .rules { hints = [] }
+        } else { hints.removeAll { $0.0 == "v" }
         }
         if held != nil { hints = [("y", "Allow once"), ("n", "Block once"), ("shift", "Always")] }
         for (key, label) in hints + [("?", "Shortcuts")] {
@@ -216,7 +218,10 @@ extension Monitor {
         heading("Connections", area.x, area.y, note: filter.isEmpty ? "\(total)" : "\(list.count) of \(total)")
         let table = Rect(x: area.x, y: area.y + 26, w: area.w - side - 40, h: area.h - 26)
         let x = toggle("History", showsHistory, right: table.right, area.y, .toggleHistory)
-        let left = toggle("Group by app", isGrouped, right: x - 6, area.y, .toggleGroups)
+        var left = x - 10
+        for item in groupings.reversed() { left = toggle(item.title, isGrouped && item == grouping, right: left, area.y, .groupBy(item)) - 4 }
+        canvas.text("Group by", left - 4, area.y - 1, Palette.tertiary, align: .right)
+        left -= canvas.width("Group by") + 10
         let names = !isSimulated && !seesPackets ? toggle("Show names…", false, right: left - 6, area.y, .readPackets) : left
         if !isSimulated, showsHistory { _ = toggle(archiveTrouble == nil ? "Saved…" : "Not saved…", false, right: names - 6, area.y, .savedHistory) }
         drawTable(isGrouped ? grouped(list) : list.map { .connection($0, nested: false) }, table)
@@ -238,7 +243,7 @@ extension Monitor {
     private func drawTable(_ list: [TableLine], _ r: Rect) {
         rows = list.map {
             switch $0 {
-            case .group(let group): .group(group.app)
+            case .group(let group): .group(group.name)
             case .connection(let c, _): .connection(c.id)
             }
         }
@@ -258,7 +263,7 @@ extension Monitor {
         }
         let gap: Float = 14, inset: Float = 8
         var fields = [
-            Field(kind: .app, title: "App", sort: .process, width: 104), Field(kind: .remote, title: "Destination", sort: .remote, width: 190),
+            Field(kind: .app, title: isGrouped && tab == .overview ? grouping.title : "App", sort: .process, width: 104), Field(kind: .remote, title: "Destination", sort: .remote, width: 190),
             Field(kind: .local, title: "Local address", width: 150, priority: 6),
             Field(kind: .proto, title: "Protocol", sort: .proto, width: 100, priority: 1), Field(kind: .country, title: "Country", width: 46, priority: 4),
             Field(kind: .state, title: "State", sort: .state, width: 76), Field(kind: .latency, title: "Latency", sort: .roundTrip, width: 60, right: true, priority: 2),
@@ -317,7 +322,8 @@ extension Monitor {
                     if !ended { put(value < 1 ? "–" : Format.rate(value), value < 1 ? Palette.tertiary : color) }
                 }
                 switch field.kind {
-                case .app where nested: canvas.text("\(c.flow.pid)", x + 16, y, selected ? soft : Palette.tertiary)
+                case .app where nested:
+                    canvas.text(grouping == .app ? "\(c.flow.pid)" : canvas.fit(c.flow.app, field.width - 16), x + 16, y, selected ? soft : grouping == .app ? Palette.tertiary : strong)
                 case .app: put(canvas.fit(c.flow.app, field.width), strong)
                 case .remote:
                     let port = c.flow.port == 0 || c.flow.otherPeers > 0 ? "" : ":\(c.flow.port)"
@@ -325,6 +331,10 @@ extension Monitor {
                     let start = c.flow.opener == .there ? canvas.text("← ", x, y, soft) : x
                     let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, x + field.width - start - canvas.width(port), keepEnd: true)
                     let end = canvas.text(port, canvas.text(host, start, y, strong), y, selected ? soft : Palette.tertiary) + 8
+                    if let listed = c.flow.listed {
+                        if x + field.width - end > 50 { canvas.text(listed.title, end, y, listed.isHarmful ? Palette.red : selected ? soft : Palette.tertiary) }
+                        continue
+                    }
                     // An address says nothing by itself.
                     if c.flow.host == nil || showsAddresses, !c.flow.owner.isEmpty, x + field.width - end > 40 {
                         canvas.text(canvas.fit(c.flow.owner, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
@@ -353,8 +363,9 @@ extension Monitor {
     }
 
     private func drawGroup(_ g: ConnectionGroup, _ row: Rect, _ fields: [(kind: Field.Kind, width: Float)], _ starts: [Float]) {
-        hits.append((row, .group(g.app)))
-        let y = row.y + 2
+        hits.append((row, .group(g.name)))
+        let y = row.y + 2, isByApp = grouping == .app
+        var end: Float = 0
         for (field, x) in zip(fields, starts) {
             let edge = x + field.width
             func rate(_ value: Double, _ color: SIMD3<Float>) {
@@ -362,11 +373,14 @@ extension Monitor {
             }
             switch field.kind {
             case .app:
-                canvas.text(expanded.contains(g.app) ? "▾" : "▸", x, y, Palette.secondary)
-                canvas.text(canvas.fit(g.app, field.width - 16, .strong), x + 16, y, Palette.primary, .strong)
+                canvas.text(expanded.contains(g.name) ? "▾" : "▸", x, y, Palette.secondary)
+                // Domains and companies have longer names than apps.
+                let room = isByApp ? field.width : field.width + 14 + (fields.first { $0.kind == .remote }?.width ?? 0) * 0.55
+                end = canvas.text(canvas.fit(g.name, room - 16, .strong), x + 16, y, Palette.primary, .strong) + 10
             case .remote:
-                let ended = g.members.count - g.open
-                canvas.text("\(g.open) open" + (ended > 0 ? ", \(ended) ended" : ""), x, y, Palette.secondary)
+                let ended = g.members.count - g.open, start = isByApp ? x : max(x, end)
+                let after = canvas.text("\(g.open) open" + (ended > 0 ? ", \(ended) ended" : ""), start, y, Palette.secondary) + 10
+                if !isByApp, edge - after > 50 { canvas.text(canvas.fit(Set(g.members.map(\.flow.app)).sorted(by: Self.alphabetical).joined(separator: ", "), edge - after), after, y, Palette.tertiary) }
             case .proto:
                 let udp = g.members.count - g.tcp
                 canvas.text(udp == 0 ? "TCP" : g.tcp == 0 ? "UDP" : "TCP, UDP", x, y, Palette.secondary)
@@ -518,6 +532,9 @@ extension Monitor {
         if !isSimulated, f.transport == .tcp, let at = facts.firstIndex(where: { $0.0 == "Protocol" }) {
             facts.insert(("Opened by", f.opener.map { $0 == .here ? "This Mac" : "The other side" } ?? "Not known", f.opener == nil ? Palette.secondary : Palette.primary), at: at)
         }
+        if let listed = f.listed, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
+            facts.insert(("Known as", listed.isHarmful ? "\(listed.title), on a public list that may be wrong" : "Tracker or advertising", listed.isHarmful ? Palette.red : Palette.primary), at: at + 1)
+        }
         if !isSimulated { facts.insert(contentsOf: programRows(f), at: 1) }
         for (i, fact) in facts.enumerated() {
             copyable(fact.1, Rect(x: area.x - 6, y: y + Float(i) * 20 - 2, w: half + 6, h: 20))
@@ -545,7 +562,12 @@ extension Monitor {
             _ = button(blocked ? "Change rule…" : "Block…", area.x, y, .chooseRule, blocked ? Palette.primary : Palette.red)
             y += 46
         } else {
-            y = max(y, right.y + 42 + 26 + 76 + Float(numbers.count) * 20) + 14
+            var end = right.y + 42 + 26 + 76 + Float(numbers.count) * 20
+            if traceable(f) != nil {
+                _ = button("Trace the route…", right.x, end + 10, .traceRoute)
+                end += 36
+            }
+            y = max(y, end) + 14
         }
 
         let siblings = listed(where: ConnectionFilter()).filter { $0.flow.app == f.app }
@@ -908,14 +930,47 @@ extension Monitor {
         _ = button("Cancel", cancel.x, cancel.y, .dismiss)
     }
 
+    private func drawRoute(_ route: Route) {
+        let most = Int((size.y - 190) / 20), hops = route.hops.prefix(most)
+        let r = panel(820, 170 + Float(max(hops.count, 8)) * 20)
+        let end = canvas.text("Route", r.x + 20, r.y + 18, Palette.primary, .title)
+        canvas.text(canvas.fit(route.host.isEmpty ? route.ip : "\(route.host), \(route.ip)", r.right - end - 120, keepEnd: true), end + 12, r.y + 25, Palette.secondary)
+        if !route.isDone { canvas.text("Asking…", r.right - 20, r.y + 25, Palette.tertiary, align: .right) }
+        let top = r.y + 60, x: [Float] = [r.x + 44, r.x + 60, r.x + 320, r.x + 620], right = r.right - 20
+        for (title, x) in zip(["Address", knowsOwners ? "Owner" : "", knowsCountries ? "Country" : ""], x.dropFirst()) { canvas.text(title, x, top, Palette.tertiary) }
+        canvas.text("Latency", right, top, Palette.tertiary, align: .right)
+        divider(r.x + 20, top + 20, r.w - 40)
+        for (i, hop) in hops.enumerated() {
+            let y = top + 27 + Float(i) * 20
+            canvas.text("\(hop.number)", x[0], y, Palette.tertiary, align: .right)
+            guard let address = hop.address else {
+                canvas.text(route.isDone ? "No answer" : "…", x[1], y, Palette.tertiary)
+                continue
+            }
+            let place = hop.place, isNear = place.owner.isEmpty && Flow.isNearby(address)
+            canvas.text(canvas.fit(address, 250), x[1], y, hop.isTarget ? Palette.green : Palette.primary)
+            canvas.text(canvas.fit(isNear ? "On the local network or inside the provider" : place.owner, 290), x[2], y, isNear ? Palette.tertiary : Palette.secondary)
+            if !place.country.isEmpty { canvas.text(canvas.fit(countryName(place.country), 110), x[3], y, Palette.secondary) }
+            canvas.text(Format.milliseconds(hop.milliseconds), right, y, Palette.secondary, align: .right)
+        }
+        let arrived = route.hops.last?.isTarget == true
+        let note = route.problem ?? (!route.isDone ? "Mother sends a few small packets, and each router on the way says where it is."
+            : arrived ? "The way back can be another. A router that answers late is usually only busy." : "It did not answer. Many servers and routers never do, so this does not have to be a problem.")
+        canvas.text(canvas.fit(note, r.w - 220), r.x + 20, r.bottom - 32, route.problem == nil ? Palette.tertiary : Palette.amber)
+        let close = r.right - 12 - buttonWidth("Close")
+        if route.isDone, !hops.isEmpty { _ = button("Copy", close - 8 - buttonWidth("Copy"), r.bottom - 38, .copyRoute) }
+        _ = button("Close", close, r.bottom - 38, .dismiss)
+    }
+
     private func drawHelp() {
         let keys: [(String, String)] = [
             ("1–9, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
             ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
-            ("c", "Copy what is selected"), ("a", "Group by app;  space or ← → opens and closes"), ("t", "Show ended connections too"),
+            ("c", "Copy what is selected"), ("a / A", "Group, or group by domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
             ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"),
             ("i", "Names or addresses"), ("w", "In Graphs and Health, how far back to look"), ("x", "Clear the statistics"),
+            ("v", "Trace the route to the server"),
             (":", "Type a command, such as  block facebook.com"),
         ]
         let r = panel(520, 76 + Float(keys.count) * 22)

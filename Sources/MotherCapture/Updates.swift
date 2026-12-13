@@ -20,8 +20,11 @@ public enum Updates {
 
     public struct Problem: LocalizedError, Equatable {
         public let text: String
+        /// What the server answered, if that was the problem.
+        let status: Int?
         public var errorDescription: String? { text }
-        public init(_ text: String) { self.text = text }
+        public init(_ text: String) { self.init(text, status: nil) }
+        init(_ text: String, status: Int?) { self.text = text; self.status = status }
     }
 
     public struct Release: Sendable, Equatable {
@@ -253,8 +256,14 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private init(_ most: Int, _ progress: @escaping @Sendable (Double) -> Void) { self.most = most; self.progress = progress }
 
-    @Sendable static func fetch(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Data {
+    @Sendable static func fetch(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Data { try await fetch(url, most, progress, isCheap: false) }
+
+    /// Not over a connection that a phone shares, or when the Mac is set to save data.
+    @Sendable static func fetchCheaply(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Data { try await fetch(url, most, progress, isCheap: true) }
+
+    private static func fetch(_ url: URL, _ most: Int, _ progress: @escaping @Sendable (Double) -> Void, isCheap: Bool) async throws -> Data {
         let settings = URLSessionConfiguration.ephemeral
+        if isCheap { settings.allowsExpensiveNetworkAccess = false; settings.allowsConstrainedNetworkAccess = false }
         settings.timeoutIntervalForRequest = 30
         // GitHub wants a name. Which version this is, and which language the Mac speaks, is nobody's business.
         settings.httpAdditionalHeaders = ["User-Agent": "Mother", "Accept-Language": "en"]
@@ -267,16 +276,21 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url?.scheme == "https" ? request : nil)
+        completionHandler(Self.mayFollow(from: task.originalRequest?.url, to: request.url) ? request : nil)
     }
 
+    static func isAbuse(_ url: URL?) -> Bool { url?.host()?.hasSuffix(".abuse.ch") == true }
+
+    /// An address at abuse.ch holds the user's key, so it stays there.
+    static func mayFollow(from: URL?, to: URL?) -> Bool { to?.scheme == "https" && (!isAbuse(from) || isAbuse(to)) }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let answer = response as? HTTPURLResponse
+        let answer = response as? HTTPURLResponse, who = Self.isAbuse(dataTask.originalRequest?.url) ? "abuse.ch" : "GitHub"
         expected = Double(max(response.expectedContentLength, 0))
         if let answer, let wait = Self.wait(answer.statusCode, answer.value(forHTTPHeaderField:), now: Date().timeIntervalSince1970) {
-            problem = Updates.Problem("GitHub does not answer more questions from this network right now. Try again in \(wait).")
+            problem = Updates.Problem("\(who) does not answer more questions from this network right now. Try again in \(wait).")
         } else if answer?.statusCode != 200 {
-            problem = Updates.Problem("GitHub did not have what Mother asked for. Try again later.")
+            problem = Updates.Problem("\(who) did not have what Mother asked for. Try again later.", status: answer?.statusCode)
         } else if expected > Double(most) {
             problem = Updates.Problem("The file is larger than it should be.")
         }

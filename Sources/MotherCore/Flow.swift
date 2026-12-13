@@ -97,6 +97,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public let localIP: String
     public let localPort: UInt16
     public internal(set) var place: Place
+    /// What public lists say about the host. Missing when they say nothing, or are not used.
+    public internal(set) var listed: Listed?
     public var country: String { place.country }
     public var owner: String { place.owner }
 
@@ -119,12 +121,13 @@ public struct Flow: Sendable, Identifiable, Equatable {
     }
 
     /// The same, with what was learned about it later.
-    public init(id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
+    public init(listed: Listed? = nil, id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
                 localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil) {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
                   localPort: localPort, country: country, owner: owner, path: path)
         self.security = security
         self.opener = opener
+        self.listed = listed
     }
 
     mutating func apply(_ identity: Identity) {
@@ -152,7 +155,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
 
     public var destination: String { host ?? address }
     /// On the same network, rather than on the internet.
-    public var isNearby: Bool {
+    public var isNearby: Bool { Self.isNearby(ip) }
+    public static func isNearby(_ ip: String) -> Bool {
         let parts = ip.split(separator: ".").compactMap { UInt8($0) }
         if parts.count == 4 {
             return switch (parts[0], parts[1]) {

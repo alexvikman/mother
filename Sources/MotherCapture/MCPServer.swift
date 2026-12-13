@@ -98,6 +98,7 @@ private final class Watcher: @unchecked Sendable {
         capture = try KernelCapture(hasNames: false)
         tracker = ConnectionTracker(step: KernelCapture.step, seesPackets: false)
         tracker.leastLatency = capture.leastLatency
+        tracker.lists = { Lists.standard.look(up: $0) }
         tracker.date = Date().timeIntervalSince1970
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + KernelCapture.step, repeating: KernelCapture.step)

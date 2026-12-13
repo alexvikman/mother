@@ -198,6 +198,11 @@ public struct ConnectionTracker: Sendable {
     private(set) var resets: [(time: Double, flow: Flow)] = []
     private(set) var notices: [(time: Double, flow: Flow, notice: Notice)] = []
     private(set) var conflicts: [(time: Double, conflict: Conflict)] = []
+    /// Connections to what is on a list of harmful names.
+    public private(set) var harmful: [(time: Double, flow: Flow)] = []
+    /// Lookups during the last hour that seem to carry data. Takes some work, so it is only done now and then.
+    public private(set) var tunnels: [DNSTunnel] = []
+    private var sinceTunnels = 0.0, hasNewLookups = false
     private var openedNow = 0.0, closedNow = 0.0, resentNow = 0.0
     private var sinceSecond = 0.0, sinceHalf = 0.0
     private var used = Usage()
@@ -208,6 +213,8 @@ public struct ConnectionTracker: Sendable {
     /// The soonest an answer has come from each address.
     private var fastest: [String: Double] = [:]
     private let step: Double
+    /// What public lists say about a host.
+    public var lists: @Sendable (String) -> Listed? = { _ in nil } { didSet { markListed() } }
 
     /// `step` is the time between calls to `advance`.
     public init(step: Double = 0.1, seesPackets: Bool = true) {
@@ -224,6 +231,7 @@ public struct ConnectionTracker: Sendable {
         new.date = date
         new.leastLatency = leastLatency
         new.fastest = fastest
+        new.lists = lists
         for c in connections.values where c.isOpen {
             new.add(c.flow, c.status, age: clock - c.openedAt)
             new.connections[c.id]?.stats = c.stats
@@ -238,8 +246,17 @@ public struct ConnectionTracker: Sendable {
     public mutating func restore(_ past: [Connection]) {
         let room = max(Self.historyLimit - history.count, 0)
         history = past.suffix(room) + history
+        markListed()
+    }
+
+    /// Looks everything up again, as when a list has been fetched.
+    private mutating func markListed() {
+        for id in connections.keys { mark(&connections[id]!.flow) }
+        for i in history.indices { mark(&history[i].flow) }
         trimmed += 1
     }
+
+    private func mark(_ flow: inout Flow) { flow.listed = flow.host.flatMap(lists) }
 
     /// Everything seen since watching started, without what was restored.
     public var watched: [Connection] { Array(connections.values) + history.filter { !$0.isRestored } }
@@ -305,6 +322,7 @@ public struct ConnectionTracker: Sendable {
 
         case .dns(let answer):
             lookups.append(Lookup(time: clock, answer: answer))
+            hasNewLookups = true
             if resolvers[answer.server] != nil || resolvers.count < 500 { resolvers[answer.server, default: ResolverSummary(server: answer.server)].add(answer) }
             answers.append(answer)
             if answers.count >= 1000 { answers.removeFirst(500) }
@@ -389,11 +407,20 @@ public struct ConnectionTracker: Sendable {
             trim(&lookups) { $0.time }
             trim(&notices) { $0.time }
             trim(&conflicts) { $0.time }
+            trim(&harmful) { $0.time }
+            sinceTunnels += 1
+            if sinceTunnels >= 20, hasNewLookups {
+                tunnels = DNSTunnel.find(in: lookups.lazy.map(\.answer))
+                (sinceTunnels, hasNewLookups) = (0, false)
+            }
         }
     }
     private var packetsAtSecond = 0.0
 
     private mutating func add(_ flow: Flow, _ status: Connection.Status, age: Double = 0) {
+        var flow = flow
+        mark(&flow)
+        if flow.listed?.isHarmful == true { harmful.append((clock, flow)) }
         connections[flow.id] = Connection(flow: flow, status: status, openedAt: clock - age, openedOn: date - age)
         processes[flow.app, default: ProcessSummary(name: flow.app)].add(flow)
     }
@@ -416,6 +443,10 @@ public struct ConnectionTracker: Sendable {
         guard var item = connections[id] ?? past.map({ history[$0] }) else { return }
         let before = item.flow
         item.flow.apply(identity)
+        if item.flow.host != before.host {
+            mark(&item.flow)
+            if item.flow.listed?.isHarmful == true { harmful.append((clock, item.flow)) }
+        }
         if let past { history[past] = item; trimmed += 1 } else { connections[id] = item }
         guard item.flow.destination != before.destination else { return }
 

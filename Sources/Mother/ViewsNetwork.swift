@@ -132,10 +132,33 @@ extension Monitor {
         }
         let h = min(max(area.bottom - y, 0), 150)
         guard h > 40 else { return }
+        drawNetworks(Rect(x: area.x, y: y + 172, w: area.w, h: area.bottom - y - 172))
         let middle = (y + h * 0.62).rounded()
         canvas.graph(s.trendIn, Rect(x: right.x, y: y, w: half, h: middle - y), Palette.green)
         divider(right.x, middle, half)
         canvas.graph(s.trendOut, Rect(x: right.x, y: middle + 1, w: half, h: y + h - middle - 1), Palette.blue, hanging: true)
+    }
+
+    /// What each network has been used for this month, and who else is on it.
+    private func drawNetworks(_ area: Rect) {
+        guard area.h > 70 else { return }
+        let half = ((area.w - 40) / 2).rounded(), month = month, networks = networks, devices = surroundings.devices
+        heading("Networks", area.x, area.y, note: "this month, while Mother was open")
+        let left = Rect(x: area.x, y: area.y + 26, w: half, h: area.h - 26)
+        drawList(left, [Column(title: "Network"), Column(title: "Received", width: 72, right: true), Column(title: "Sent", width: 72, right: true), Column(title: "Limit", width: 110, right: true)],
+                 count: networks.count, isMain: false, hit: { .copy(networks[$0].label) }) { i in
+            let n = networks[i], used = n.used(in: month), share = n.limit > 0 ? used.sum / n.limit : 0
+            return [(n.label, usage.current.contains(n.id) ? Palette.primary : Palette.secondary), (Format.bytes(used.down), Palette.primary), (Format.bytes(used.up), Palette.primary),
+                    n.limit > 0 ? ("\(Int(share * 100))% of \(Int(n.limit / 1_000_000_000)) GB", share >= 0.8 ? Palette.amber : Palette.secondary) : ("–", Palette.tertiary)]
+        }
+        if networks.isEmpty { canvas.text("Nothing yet", left.x + 8, left.y + 30, Palette.tertiary) }
+        let x = area.x + half + 40
+        heading("Devices nearby", x, area.y, note: devices.isEmpty ? "" : "\(devices.count) that have said what they are called")
+        let right = Rect(x: x, y: area.y + 26, w: half, h: area.h - 26)
+        drawList(right, [Column(title: "Name"), Column(title: "Address", width: 250)], count: devices.count, isMain: false, hit: { .copy(devices[$0].address) }) { i in
+            [(devices[i].name, Palette.primary), (devices[i].address, Palette.secondary)]
+        }
+        if devices.isEmpty { canvas.text(seesPackets ? "None has said what it is called yet" : "Needs the helper, which also gives names to connections", right.x + 8, right.y + 30, Palette.tertiary) }
     }
 
     // MARK: - DNS
