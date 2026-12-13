@@ -13,27 +13,34 @@ public struct ConnectionFilter: Sendable, Equatable {
     /// them and the one who chooses the names they are tried on may be someone else than the user.
     final class Expression: Sendable {
         private let regex: NSRegularExpression
-        private let slow = OSAllocatedUnfairLock(initialState: 0.0)
-        private let start = ContinuousClock.now
-        /// Seconds of slow matching. A busy Mac makes ordinary ones slow now and then, so a filter that is kept gets more.
-        private var most: Double { 0.2 + min((ContinuousClock.now - start) / .seconds(1) * 0.01, 2) }
+        /// Nanoseconds that slow matches have worked. Not how long they took, as that also depends on what else the Mac is doing.
+        private let spent = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        private static let most: UInt64 = 200_000_000
         init(_ regex: NSRegularExpression) { self.regex = regex }
 
         /// After this, nothing matches.
-        var isTooSlow: Bool { slow.withLock { $0 } >= most }
+        var isTooSlow: Bool { spent.withLock { $0 } >= Self.most }
+
+        private static func worked() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
 
         func matches(_ text: String) -> Bool {
-            let left = most - slow.withLock { $0 }
-            guard left > 0 else { return false }
-            let start = ContinuousClock.now
-            var isFound = false
+            let before = spent.withLock { $0 }
+            guard before < Self.most else { return false }
+            // Looking at the clock costs more than an ordinary match, so that is only done for those that take long enough to report progress.
+            var isFound = false, start: UInt64?
             regex.enumerateMatches(in: text, options: .reportProgress, range: NSRange(text.startIndex..., in: text)) { match, _, stop in
-                if match != nil { isFound = true }
-                if isFound || (ContinuousClock.now - start) / .seconds(1) > left { stop.pointee = true }
+                if match != nil {
+                    isFound = true
+                    stop.pointee = true
+                } else if let start {
+                    if before + Self.worked() - start >= Self.most { stop.pointee = true }
+                } else { start = Self.worked() }
             }
             // Ordinary ones take a few millionths of a second, and may go on for as long as they like.
-            let time = (ContinuousClock.now - start) / .seconds(1)
-            if time > 0.005 { slow.withLock { $0 += time } }
+            if let start {
+                let time = Self.worked() - start
+                if time > 5_000_000 || before + time >= Self.most { spent.withLock { $0 += time } }
+            }
             return isFound
         }
     }

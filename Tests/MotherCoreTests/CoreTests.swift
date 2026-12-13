@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import MotherCore
 
@@ -8,10 +9,16 @@ import Testing
             t.handle(.opened(Flow(id: 1, app: "App", pid: 7, host: host, ip: "9.9.9.9", port: 443)))
             return t.connection(1)!
         }
-        let evil = ConnectionFilter("host:/^(a+)+$/"), name = item(String(repeating: "a", count: 60) + ".example"), start = ContinuousClock.now
+        let evil = ConnectionFilter("host:/^(a+)+$/"), name = item(String(repeating: "a", count: 60) + ".example")
+        // How long it has worked, as the test may have to wait for others.
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         #expect(evil.issue == nil)
         for _ in 0..<100 { #expect(!evil.matches(name)) }
-        #expect(ContinuousClock.now - start < .seconds(5) && evil.issue?.contains("too long") == true)
+        #expect(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start < 1_000_000_000)
+        #expect(evil.issue?.contains("too long") == true)
+        // It does not start over after a while.
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(evil.issue?.contains("too long") == true && !evil.matches(name))
         let good = ConnectionFilter("host:/^a+\\.example$/")
         for _ in 0..<10_000 { _ = good.matches(name) }
         #expect(good.matches(name) && good.issue == nil)
