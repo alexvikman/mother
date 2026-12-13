@@ -42,8 +42,7 @@ jobs:
       # Reads real packets after the helper has given up its rights and shut itself in.
       - name: Test the helper as root
         run: |
-          cargo test --locked --manifest-path Engine/Cargo.toml --no-run
-          TEST="$(find Engine/target/debug/deps -name 'mother_engine-*' -type f -perm -u+x | head -1)"
+          TEST="$(cargo test --locked --manifest-path Engine/Cargo.toml --no-run --message-format=json | jq -r 'select(.profile.test and .executable) | .executable')"
           sudo "$TEST" --exact capture::tests::reads_packets_from_inside_the_sandbox --ignored --nocapture | tee "$RUNNER_TEMP/helper.txt"
           grep -q "1 passed" "$RUNNER_TEMP/helper.txt"
 
