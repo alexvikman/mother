@@ -177,7 +177,7 @@ extension Monitor {
         }
         if case .filter = mode {
             if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  pid:     ! leaves out     /regex/", x, y, Palette.secondary)
+                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  pid:  direction:     ! leaves out     /regex/", x, y, Palette.secondary)
             }
             return
         }
@@ -321,8 +321,10 @@ extension Monitor {
                 case .app: put(canvas.fit(c.flow.app, field.width), strong)
                 case .remote:
                     let port = c.flow.port == 0 || c.flow.otherPeers > 0 ? "" : ":\(c.flow.port)"
-                    let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, field.width - canvas.width(port), keepEnd: true)
-                    let end = canvas.text(port, canvas.text(host, x, y, strong), y, selected ? soft : Palette.tertiary) + 8
+                    // Most connections are opened by this Mac, so only the others are marked.
+                    let start = c.flow.opener == .there ? canvas.text("← ", x, y, soft) : x
+                    let host = canvas.fit(showsAddresses ? c.flow.address : c.flow.destination, x + field.width - start - canvas.width(port), keepEnd: true)
+                    let end = canvas.text(port, canvas.text(host, start, y, strong), y, selected ? soft : Palette.tertiary) + 8
                     // An address says nothing by itself.
                     if c.flow.host == nil || showsAddresses, !c.flow.owner.isEmpty, x + field.width - end > 40 {
                         canvas.text(canvas.fit(c.flow.owner, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
@@ -462,7 +464,7 @@ extension Monitor {
         for entry in log.suffix(Int((r.bottom - y) / step)) {
             let end = canvas.text(entry.verb, r.x, y, entry.color)
             let start = max(r.x + 66, end + 8)
-            canvas.text(canvas.fit("\(entry.flow.app) → \(showsAddresses ? entry.flow.address : entry.flow.destination)", r.right - start), start, y, Palette.secondary)
+            canvas.text(canvas.fit("\(entry.flow.app) \(entry.flow.opener == .there ? "←" : "→") \(showsAddresses ? entry.flow.address : entry.flow.destination)", r.right - start), start, y, Palette.secondary)
             y += step
         }
     }
@@ -496,7 +498,7 @@ extension Monitor {
             ("Address", f.remoteAddress, Palette.primary),
             ("Local address", f.localAddress, Palette.primary),
             ("Protocol", f.protocolName, f.isCleartext ? Palette.amber : Palette.primary),
-            ("Encryption", f.encryptionNote ?? "Not known", f.weakness != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
+            ("Encryption", f.refusal?.description ?? f.encryptionNote ?? "Not known", f.weakness != nil || f.refusal != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
             ("Interface", interfaces.title(of: c.stats.interface) ?? "Not known", Palette.primary),
             ("Owner", f.owner.isEmpty ? f.isNearby ? "On the local network" : "Not known" : f.owner, f.owner.isEmpty ? Palette.secondary : Palette.primary),
             ("Country", place, f.country.isEmpty ? Palette.secondary : Palette.primary),
@@ -507,6 +509,15 @@ extension Monitor {
         if !knowsCountries { facts.removeAll { $0.0 == "Country" } }
         if !knowsOwners { facts.removeAll { $0.0 == "Owner" } }
         if isSimulated { facts.removeAll { $0.0 == "Encryption" || $0.0 == "Interface" } }
+        if f.refusal == nil, let keys = f.security?.keyExchange, let at = facts.firstIndex(where: { $0.0 == "Encryption" }) {
+            facts.insert(("Keys", keys, f.security!.isReadableLater ? Palette.amber : Palette.primary), at: at + 1)
+        }
+        if f.isNameHidden, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
+            facts.insert(("Asked for", "Hidden by the app, so the domain is " + (f.host == nil ? "not known" : "a guess"), Palette.secondary), at: at + 1)
+        }
+        if !isSimulated, f.transport == .tcp, let at = facts.firstIndex(where: { $0.0 == "Protocol" }) {
+            facts.insert(("Opened by", f.opener.map { $0 == .here ? "This Mac" : "The other side" } ?? "Not known", f.opener == nil ? Palette.secondary : Palette.primary), at: at)
+        }
         if !isSimulated { facts.insert(contentsOf: programRows(f), at: 1) }
         for (i, fact) in facts.enumerated() {
             copyable(fact.1, Rect(x: area.x - 6, y: y + Float(i) * 20 - 2, w: half + 6, h: 20))

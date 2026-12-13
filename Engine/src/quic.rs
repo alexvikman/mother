@@ -37,18 +37,24 @@ fn expand(secret: &Hkdf<Sha256>, label: &str, out: &mut [u8]) -> Option<()> {
     secret.expand(&info, out).ok()
 }
 
-/// Pieces of the ClientHello in one datagram, with where they belong. `None` if it is something else.
-pub fn crypto_frames(datagram: &[u8]) -> Option<Pieces> {
+/// Pieces of the hello in one datagram, with where they belong. `None` if it is something else. `asked` is missing for the
+/// app's own packets, and for the answers it is what the app called the server in its first one, see `destination`.
+pub fn crypto_frames(datagram: &[u8], asked: Option<&[u8]>) -> Option<Pieces> {
     let (mut pieces, mut rest) = (vec![], datagram);
     // Several packets may share a datagram.
-    while let Some((more, next)) = initial(rest) {
+    while let Some((more, next)) = initial(rest, asked) {
         pieces.extend(more);
         rest = next;
     }
     (!pieces.is_empty()).then_some(pieces)
 }
 
-fn initial(b: &[u8]) -> Option<(Pieces, &[u8])> {
+/// What the sender calls the receiver.
+pub fn destination(b: &[u8]) -> Option<&[u8]> {
+    b.get(6..6 + usize::from(*b.get(5)?))
+}
+
+fn initial<'a>(b: &'a [u8], asked: Option<&[u8]>) -> Option<(Pieces, &'a [u8])> {
     let version = be32(b, 1)?;
     let (salt, kind, labels) = match version {
         V1 => (&SALT_V1, 0, ["quic key", "quic iv", "quic hp"]),
@@ -58,10 +64,8 @@ fn initial(b: &[u8]) -> Option<(Pieces, &[u8])> {
     if b[0] & 0xc0 != 0xc0 || b[0] >> 4 & 3 != kind {
         return None;
     }
-    let mut at = 5;
-    let length = usize::from(*b.get(at)?);
-    let destination = b.get(at + 1..at + 1 + length)?;
-    at += 1 + length;
+    let receiver = destination(b)?;
+    let mut at = 6 + receiver.len();
     at += 1 + usize::from(*b.get(at)?);
     let token = usize::try_from(number(b, &mut at)?).ok()?;
     at = at.checked_add(token)?;
@@ -70,9 +74,9 @@ fn initial(b: &[u8]) -> Option<(Pieces, &[u8])> {
     let sample = b.get(at + 4..at + 20)?;
     b.get(at..end)?;
 
-    let (_, common) = Hkdf::<Sha256>::extract(Some(salt), destination);
+    let (_, common) = Hkdf::<Sha256>::extract(Some(salt), asked.unwrap_or(receiver));
     let mut secret = [0; 32];
-    expand(&common, "client in", &mut secret)?;
+    expand(&common, if asked.is_some() { "server in" } else { "client in" }, &mut secret)?;
     let secret = Hkdf::<Sha256>::from_prk(&secret).ok()?;
     let (mut key, mut iv, mut mask_key) = ([0; 16], [0; 12], [0; 16]);
     expand(&secret, labels[0], &mut key)?;
@@ -173,12 +177,22 @@ pub mod tests {
 
     /// Seals frames the way an app does.
     pub fn seal(destination: &[u8; 8], packet_number: u32, frames: &[u8]) -> Vec<u8> {
-        let (_, common) = Hkdf::<Sha256>::extract(Some(&SALT_V1), destination);
+        seal_as("client in", destination, destination, packet_number, frames)
+    }
+
+    /// Seals frames the way a server does, for an app that first called it `asked`.
+    pub fn seal_answer(asked: &[u8; 8], frames: &[u8]) -> Vec<u8> {
+        seal_as("server in", asked, &[5; 8], 0, frames)
+    }
+
+    fn seal_as(who: &str, asked: &[u8; 8], destination: &[u8; 8], packet_number: u32, frames: &[u8]) -> Vec<u8> {
+        let (_, common) = Hkdf::<Sha256>::extract(Some(&SALT_V1), asked);
         let mut secret = [0; 32];
-        expand(&common, "client in", &mut secret).unwrap();
+        expand(&common, who, &mut secret).unwrap();
         // RFC 9001, appendix A.1
-        if destination == &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08] {
-            assert_eq!(secret[..8], [0xc0, 0x0c, 0xf1, 0x51, 0xca, 0x5b, 0xe0, 0x75]);
+        if asked == &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08] {
+            let known = if who == "client in" { [0xc0, 0x0c, 0xf1, 0x51, 0xca, 0x5b, 0xe0, 0x75] } else { [0x3c, 0x19, 0x98, 0x28, 0xfd, 0x13, 0x9e, 0xfd] };
+            assert_eq!(secret[..8], known);
         }
         let secret = Hkdf::<Sha256>::from_prk(&secret).unwrap();
         let (mut key, mut iv, mut mask_key) = ([0u8; 16], [0u8; 12], [0u8; 16]);
@@ -219,10 +233,23 @@ pub mod tests {
         let id = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
         let packet = seal(&id, 2, &crypto(0, hello));
         let mut all = Assembly::default();
-        all.add(crypto_frames(&packet).unwrap());
+        all.add(crypto_frames(&packet, None).unwrap());
         assert_eq!(tls::client_hello_message(&all.start()), tls::Hello::Server(Some("example.com".into())));
         for end in 0..packet.len() {
-            crypto_frames(&packet[..end]);
+            crypto_frames(&packet[..end], None);
+        }
+    }
+
+    #[test]
+    fn opens_the_answer() {
+        let id = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let packet = seal_answer(&id, &[vec![2, 0, 0, 0, 0], crypto(0, b"hello")].concat());
+        assert_eq!(crypto_frames(&packet, Some(&id)), Some(vec![(0, b"hello".to_vec())]));
+        assert!(crypto_frames(&packet, None).is_none() && crypto_frames(&packet, Some(&[1; 8])).is_none());
+        assert_eq!(destination(&packet), Some(&[5; 8][..]));
+        for end in 0..packet.len() {
+            crypto_frames(&packet[..end], Some(&id));
+            destination(&packet[..end]);
         }
     }
 
@@ -250,9 +277,9 @@ pub mod tests {
         let first = seal(&id, 0, &[crypto(900, &hello[900..1000]), vec![1], crypto(0, &hello[..700])].concat());
         let second = seal(&id, 1, &[crypto(1000, &hello[1000..]), crypto(700, &hello[700..900])].concat());
         let mut all = Assembly::default();
-        all.add(crypto_frames(&first).unwrap());
+        all.add(crypto_frames(&first, None).unwrap());
         assert_eq!(all.start().len(), 700);
-        all.add(crypto_frames(&second).unwrap());
+        all.add(crypto_frames(&second, None).unwrap());
         assert_eq!(all.start(), hello);
         assert_eq!(tls::client_hello_message(&all.start()), tls::Hello::Server(Some("www.youtube.com".into())));
     }

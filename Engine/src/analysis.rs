@@ -30,6 +30,16 @@ struct Shell {
     server: Option<protocols::Offer>,
 }
 
+/// An encrypted connection that has been asked for but not answered.
+struct Asking {
+    since: f64,
+    /// The app can do TLS 1.3.
+    offers_newest: bool,
+    /// QUIC: what the app called the server, which its answer is hidden with, and what has come of that.
+    called: Vec<u8>,
+    pieces: quic::Assembly,
+}
+
 /// Which device has an address on the local network.
 struct Holder {
     device: [u8; 6],
@@ -41,6 +51,7 @@ struct Holder {
 #[derive(Default)]
 pub struct Analysis {
     hellos: HashMap<Pair, Waiting>,
+    asking: HashMap<Pair, Asking>,
     questions: HashMap<Asked, Question>,
     /// Ends that have said they are done, from and to, and when.
     done: HashMap<(SocketAddr, SocketAddr), f64>,
@@ -94,6 +105,7 @@ impl Analysis {
                     self.line("reset", p.transport, p.to, p.from, &[]);
                 }
             }
+            Transport::Tcp if p.is_welcome => self.opened(&p),
             Transport::Tcp => {
                 if p.is_last {
                     if self.done.len() >= MOST_WAITING {
@@ -109,6 +121,7 @@ impl Analysis {
     /// Forgets what has waited too long. Called now and then.
     pub fn clean_up(&mut self, time: f64) {
         self.hellos.retain(|_, w| time - w.since < HELLO_PATIENCE);
+        self.asking.retain(|_, a| time - a.since < HELLO_PATIENCE);
         self.done.retain(|_, since| time - *since < 30.0);
         self.peers.retain(|_, said| time - *said < PEER_INTERVAL);
         self.said.retain(|_, said| time - *said < 60.0);
@@ -181,6 +194,15 @@ impl Analysis {
             }
             self.lines.push(format!("device\t{address}\t{name}"));
             self.called.insert(address, name);
+        }
+    }
+
+    /// The one that says yes to a connection is not the one that asked for it.
+    fn opened(&mut self, p: &Packet) {
+        match (self.own.contains(&p.from.ip()), self.own.contains(&p.to.ip())) {
+            (true, false) => self.line("opened", p.transport, p.from, p.to, &["in"]),
+            (false, true) => self.line("opened", p.transport, p.to, p.from, &["out"]),
+            _ => {}
         }
     }
 
@@ -327,8 +349,15 @@ impl Analysis {
     fn tcp(&mut self, p: &Packet, time: f64) {
         let key = (p.transport, p.from, p.to);
         if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&2) {
-            if let Some((version, cipher)) = tls::server_hello(p.content) {
-                self.line("secure", p.transport, p.to, p.from, &[&format!("{version:04x}"), &format!("{cipher:04x}")]);
+            if let Some(choice) = tls::server_hello(p.content) {
+                self.secure((p.transport, p.to, p.from), &choice);
+            }
+            return;
+        }
+        if let Some(code) = tls::alert(p.content) {
+            let (local, remote) = self.ends(p);
+            if self.note(local, remote, "alert", time) {
+                self.line("alert", p.transport, local, remote, &[&code.to_string(), if p.from == local { "here" } else { "there" }]);
             }
             return;
         }
@@ -353,31 +382,68 @@ impl Analysis {
         } else {
             return self.conversation(p, time);
         }
-        let hello = tls::client_hello(&self.hellos[&key].bytes);
-        self.finish(key, hello, "tls");
+        let bytes = &self.hellos[&key].bytes;
+        let (hello, offers_newest) = (tls::client_hello(bytes), tls::offers_newest_in(bytes));
+        self.finish(key, hello, "tls", offers_newest, &[], time);
+    }
+
+    /// What the server chose. `key` goes from the app to the server.
+    fn secure(&mut self, key: Pair, c: &tls::Choice) {
+        let asking = self.asking.remove(&key);
+        let mut flaws = vec![];
+        // Servers say that they can do better to every old app. It only means something to one that can do better too.
+        if c.could_be_newer && asking.is_some_and(|a| a.offers_newest) {
+            flaws.push("downgraded");
+        }
+        if c.is_compressed {
+            flaws.push("compressed");
+        }
+        // Someone who connects to a server on this computer is the app, but not this computer.
+        let (local, remote) = if self.own.contains(&key.2.ip()) && !self.own.contains(&key.1.ip()) { (key.2, key.1) } else { (key.1, key.2) };
+        self.line("secure", key.0, local, remote, &[&format!("{:04x}", c.version), &format!("{:04x}", c.cipher), &format!("{:04x}", c.group), &flaws.join(",")]);
     }
 
     fn quic(&mut self, p: &Packet, time: f64) {
-        // Only the app's own packets can be opened. The other direction has other keys and fails.
-        let Some(pieces) = quic::crypto_frames(p.content) else { return };
+        let key = (p.transport, p.to, p.from);
+        if let Some(asking) = self.asking.get_mut(&key) {
+            if let Some(pieces) = quic::crypto_frames(p.content, Some(&asking.called)) {
+                asking.pieces.add(pieces);
+                // The key comes last and may be in the next packet.
+                if let Some(choice) = tls::server_hello_message(&asking.pieces.start()).filter(|c| c.group != 0) {
+                    self.secure(key, &choice);
+                }
+            }
+            return;
+        }
+        let Some(pieces) = quic::crypto_frames(p.content, None) else { return };
         let key = (p.transport, p.from, p.to);
         if !self.hellos.contains_key(&key) {
             self.make_room();
         }
         let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, bytes: vec![], pieces: Default::default() });
         w.pieces.add(pieces);
-        let hello = tls::client_hello_message(&w.pieces.start());
-        self.finish(key, hello, "quic");
+        let start = w.pieces.start();
+        let (hello, offers_newest) = (tls::client_hello_message(&start), tls::offers_newest(&start));
+        self.finish(key, hello, "quic", offers_newest, quic::destination(p.content).unwrap_or_default(), time);
     }
 
-    fn finish(&mut self, key: Pair, hello: tls::Hello, how: &str) {
+    fn finish(&mut self, key: Pair, hello: tls::Hello, how: &str, offers_newest: Option<bool>, called: &[u8], time: f64) {
         match hello {
             tls::Hello::Partial => return,
             // Stands in for the real name, which is encrypted.
-            tls::Hello::Server(Some(name)) if name != "cloudflare-ech.com" => self.line("name", key.0, key.1, key.2, &[&name, how]),
-            _ => {}
+            tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => self.line("hidden", key.0, key.1, key.2, &[]),
+            tls::Hello::Server(Some(name)) => self.line("name", key.0, key.1, key.2, &[&name, how]),
+            tls::Hello::Server(None) => {}
+            tls::Hello::Other => {
+                self.hellos.remove(&key);
+                return;
+            }
         }
         self.hellos.remove(&key);
+        if self.asking.len() >= MOST_WAITING {
+            self.asking.clear();
+        }
+        self.asking.insert(key, Asking { since: time, offers_newest: offers_newest.unwrap_or(false), called: called.to_vec(), pieces: Default::default() });
     }
 
     fn make_room(&mut self) {
@@ -429,7 +495,7 @@ fn http_host(b: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{protocols::tests::ssh_packet, quic::tests::{crypto, seal}, testing::*};
+    use crate::{protocols::tests::ssh_packet, quic::tests::{crypto, seal, seal_answer}, testing::*};
 
     fn lines(packets: &[Vec<u8>]) -> Vec<String> {
         let mut a = Analysis::default();
@@ -448,7 +514,59 @@ mod tests {
         let wrong = [split[0].clone(), tcp(false, 50000, 443, 9999, PUSH, &hello[1400..])];
         assert!(lines(&wrong).is_empty());
         assert_eq!(lines(&[tcp(true, 5, 443, 1, PUSH, &client_hello("a.se", 0))]), ["name\ttcp\tfd00::2\t5\t2a00::9\t443\ta.se\ttls"]);
-        assert!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("cloudflare-ech.com", 0))]).is_empty());
+        assert_eq!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("cloudflare-ech.com", 0))]), ["hidden\ttcp\t10.0.0.2\t5\t9.9.9.9\t443"]);
+    }
+
+    #[test]
+    fn tells_who_opened_a_connection() {
+        let (mut inward, mut outward) = (tcp(false, 22, 50000, 1, 0x12, b""), tcp_back(50000, 443, 0x12));
+        let mut a = Analysis::default();
+        a.take(&inward, 0.0);
+        assert!(a.lines.is_empty()); // Not known which end is ours
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take(&inward, 0.0);
+        a.take(&outward, 0.0);
+        assert_eq!(a.lines, ["opened\ttcp\t10.0.0.2\t22\t9.9.9.9\t50000\tin", "opened\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\tout"]);
+        // Only asking, which strangers do all the time
+        (inward[33], outward[33]) = (2, 2);
+        a.take(&inward, 0.0);
+        a.take(&outward, 0.0);
+        assert_eq!(a.lines.len(), 2);
+    }
+
+    #[test]
+    fn tells_what_the_server_chose() {
+        let random = [&[7; 24][..], b"DOWNGRD\x01"].concat();
+        let old = tcp_answer(50000, 443, &server_hello(0xc02f, &random, &[]));
+        let ends = "tcp\t10.0.0.2\t50000\t9.9.9.9\t443";
+        // Asked for by an app that can do better, and by one nobody has heard
+        let hello = tcp(false, 50000, 443, 1, PUSH, &client_hello("a.se", 0));
+        assert_eq!(lines(&[hello, old.clone()])[1], format!("secure\t{ends}\t0303\tc02f\t0000\tdowngraded"));
+        assert_eq!(lines(&[old]), [format!("secure\t{ends}\t0303\tc02f\t0000\t")]);
+        // Someone who connects to this computer
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take(&tcp(false, 443, 50000, 1, PUSH, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d])])), 0.0);
+        assert_eq!(a.lines, ["secure\ttcp\t10.0.0.2\t443\t9.9.9.9\t50000\t0304\t1301\t001d\t"]);
+    }
+
+    #[test]
+    fn opens_the_answer_over_quic() {
+        let hello = &client_hello("a.se", 0)[5..];
+        let answer = &server_hello(0x1301, &[7; 32], &[(43, &[3, 4]), (51, &[&[0x11, 0xec, 4, 0x60][..], &[9; 1120]].concat())])[5..];
+        let asks = udp(false, 6000, 443, &seal(&[1; 8], 0, &crypto(0, hello)));
+        let (first, second) = (udp_back(6000, 443, &seal_answer(&[1; 8], &crypto(0, &answer[..45]))), udp_back(6000, 443, &seal_answer(&[1; 8], &crypto(45, &answer[45..]))));
+        let found = lines(&[asks, first.clone(), second.clone(), second]);
+        assert_eq!(found[1..], ["secure\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\t0304\t1301\t11ec\t"]);
+        assert!(lines(&[first]).is_empty());
+    }
+
+    #[test]
+    fn tells_why_there_is_no_encryption() {
+        let (here, there) = (tcp(false, 50000, 443, 1, PUSH, &[0x15, 3, 3, 0, 2, 2, 48]), tcp_answer(50000, 443, &[0x15, 3, 3, 0, 2, 2, 40]));
+        let ends = "tcp\t10.0.0.2\t50000\t9.9.9.9\t443";
+        assert_eq!(lines(&[here.clone(), here]), [format!("alert\t{ends}\t48\there")]);
+        assert_eq!(lines(&[there]), [format!("alert\t{ends}\t40\tthere")]);
     }
 
     #[test]
@@ -587,6 +705,15 @@ mod tests {
             a.take(&p, 1.0);
         }
         assert!(a.said.len() <= MOST_WAITING);
+        let hello = client_hello("a.se", 0);
+        for i in 0..10_000u32 {
+            let mut p = tcp(false, i as u16, 443, 1, PUSH, &hello);
+            p[12..16].copy_from_slice(&i.to_be_bytes());
+            a.take(&p, 1.0);
+        }
+        assert!(!a.asking.is_empty() && a.asking.len() <= MOST_WAITING);
+        a.clean_up(10.0);
+        assert!(a.asking.is_empty());
     }
 
     #[test]
@@ -633,7 +760,9 @@ mod tests {
         let seeds = [
             tcp(false, 50000, 443, 1, PUSH, &client_hello("example.com", 300)), udp(true, 1, 53, &dns_answer(1, "a.b.c", 0, &["1.2.3.4".parse().unwrap()])),
             udp(false, 1, 443, &seal(&[1; 8], 0, &crypto(0, b"abc"))),
-            tcp(false, 443, 5, 1, ACK, &[0x16, 3, 3, 0, 50, 2, 0, 0, 46, 3, 3, 1, 1, 1]),
+            tcp(false, 443, 5, 1, ACK, &[0x16, 3, 3, 0, 50, 2, 0, 0, 46, 3, 3, 1, 1, 1]), tcp_back(50000, 443, 0x12),
+            tcp_answer(50000, 443, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d, 0, 2, 1, 1]), (43, &[3, 4])])), tcp_answer(50000, 443, &[0x15, 3, 3, 0, 2, 2, 40]),
+            udp_back(1, 443, &seal_answer(&[1; 8], &crypto(0, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d])])[5..]))), udp(false, 1, 443, &seal(&[1; 8], 0, &crypto(0, &client_hello("b.se", 0)[5..]))),
             tcp(false, 5, 22, 1, PUSH, &[b"SSH-2.0-x\r\n", ssh_packet(["a", "b", "c", "c", "d", "d"]).as_slice()].concat()),
             tcp(false, 22, 5, 1, PUSH, &[b"SSH-2.0-x\r\n", ssh_packet(["a", "b", "c", "c", "d", "d"]).as_slice()].concat()),
             tcp(false, 5, 1883, 1, PUSH, b"\x10\x14\0\x04MQTT\x04\xc2\0\0"), tcp(false, 5, 6379, 1, PUSH, b"*2\r\n$4\r\nauth\r\n$1\r\na\r\n"),

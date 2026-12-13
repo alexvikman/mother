@@ -327,6 +327,37 @@ import Testing
         #expect(throws: Inquiry.Mistake.self) { try ask("history", ["from": "last tuesday"]) }
     }
 
+    @Test func remembersWhoOpenedAlsoInOldFiles() throws {
+        defer { clean() }
+        // A file from before Mother kept track of it
+        func columns() throws -> Double? { try Database(path).number("SELECT count(*) FROM pragma_table_info('connections')") }
+        let old = archive()
+        old.save({ var t = tracker(at: now - 50); t.handle(.opened(flow(1, "old.example"))); t.handle(.closed(1, .finished)); return t }(), open: true)
+        #expect(old.finish(seconds: 10) && old.trouble == nil)
+        do {
+            let file = try Database(path)
+            for column in Archive.newer { try file.execute("ALTER TABLE connections DROP COLUMN \(column)") }
+        }
+        #expect(try columns() == 19 && all(reader()).map(\.flow.opener) == [nil])
+        #expect(try reader().contacts().count == 1)
+
+        let a = archive(session: 2)
+        var t = tracker(at: now - 20), door = flow(2, nil, app: "nc", ip: "8.8.8.8", port: 40_000, localPort: 55_555)
+        door.opener = .there
+        door.security = Security(version: 0x0303, cipher: 0xc02f, group: 0x11ec, flaws: .downgraded)
+        t.handle(.opened(door))
+        var stats = FlowStats(); stats.bytesIn = 10
+        t.handle(.updated(2, stats)); t.handle(.closed(2, .finished))
+        a.save(t, open: true)
+        #expect(a.finish(seconds: 10) && a.trouble == nil)
+        let saved = try all(reader()), new = try #require(saved.first { $0.flow.app == "nc" })
+        #expect(try columns() == 22 && saved.count == 2 && new.flow.opener == .there && new.flow.security == door.security)
+        // Nobody listens on the port any more, but someone came in.
+        let quiet = Watch(tracker: tracker(at: now), listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
+        let text = try Inquiry { [] }.answer("security_check", [:], quiet, past: .open(reader()))
+        #expect(text.contains("Someone on the internet has connected to this Mac") && text.contains("to port 55555"))
+    }
+
     @Test func findsABackDoorThatHasGone() throws {
         defer { clean() }
         let a = archive()

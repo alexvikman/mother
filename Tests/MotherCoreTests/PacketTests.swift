@@ -15,7 +15,7 @@ import Testing
 
     @Test func readsLines() {
         #expect(PacketNews(line: "name\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443\ta.se\ttls") == .name(key, "a.se", .https))
-        #expect(PacketNews(line: "secure\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443\t0304\t1301") == .secure(key, Security(version: 0x304, cipher: 0x1301)))
+        #expect(PacketNews(line: "secure\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443\t0304\t1301\t11ec\t") == .secure(key, Security(version: 0x304, cipher: 0x1301, group: 0x11ec)))
         #expect(PacketNews(line: "reset\ttcp\t10.0.0.2\t5000\t9.9.9.9\t443") == .reset(key))
         #expect(PacketNews(line: "status\treading\ten0,utun3") == .reading(["en0", "utun3"]))
         #expect(PacketNews(line: "status\treading\t") == .reading([]))

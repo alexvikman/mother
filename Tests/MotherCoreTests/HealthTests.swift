@@ -31,7 +31,7 @@ import Testing
         // Heard of before the connection, and after
         #expect(run([.opened(flow())], ["speaks\t\(ends)\tredis"]).1.connection(1)?.flow.proto == .redis)
         var (a, t) = run([.opened(flow(proto: .postgres))], [])
-        for event in a.take([], [PacketNews(line: "name\t\(ends)\tdb.se\ttls")!, PacketNews(line: "secure\t\(ends)\t0304\t1301")!], time: 2) { t.handle(event) }
+        for event in a.take([], [PacketNews(line: "name\t\(ends)\tdb.se\ttls")!, PacketNews(line: "secure\t\(ends)\t0304\t1301\t001d\t")!], time: 2) { t.handle(event) }
         // Encrypted, but still a database
         #expect(t.connection(1)?.flow.proto == .postgres && t.connection(1)?.flow.host == "db.se" && t.connection(1)?.flow.encryption != nil)
         #expect(AppProtocol(guessedFrom: 6379, .tcp) == .redis)
@@ -47,13 +47,51 @@ import Testing
 
     @Test func findsBrokenCiphers() {
         func weakness(_ version: UInt16, _ cipher: UInt16) -> String? {
-            run([.opened(flow())], ["secure\t\(ends)\t\(String(version, radix: 16))\t\(String(cipher, radix: 16))"]).1.connection(1)?.flow.weakness
+            run([.opened(flow())], ["secure\t\(ends)\t\(String(version, radix: 16))\t\(String(cipher, radix: 16))\t0\t"]).1.connection(1)?.flow.weakness
         }
         #expect(weakness(0x0303, 0x000a) == "TLS 1.2, 3DES" && weakness(0x0303, 0xc011) == "TLS 1.2, RC4" && weakness(0x0303, 0x003b) == "TLS 1.2, nothing is encrypted")
         #expect(weakness(0x0301, 0xc013) == "TLS 1.0, AES-128-CBC")
         for good: UInt16 in [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0x002f, 0x0035, 0x009c, 0xc013, 0xc014] { #expect(weakness(0x0303, good) == nil) }
         let terrapin = run([.opened(flow())], ["shell\t\(ends)\tchacha20-poly1305@openssh.com\tterrapin"]).1.connection(1)?.flow
         #expect(terrapin?.weakness == "open to the Terrapin attack" && terrapin?.encryptionNote == "SSH, chacha20-poly1305 (open to the Terrapin attack)")
+    }
+
+    @Test func tellsHowKeysWereAgreedOn() {
+        func keys(_ version: UInt16, _ cipher: UInt16, _ group: UInt16 = 0) -> String? { Security(version: version, cipher: cipher, group: group).keyExchange }
+        #expect(keys(0x0304, 0x1301, 0x11ec) == "X25519 and ML-KEM-768, made to withstand quantum computers")
+        #expect(keys(0x0304, 0x1301, 0x001d) == "X25519, not safe from future quantum computers")
+        #expect(keys(0x0304, 0x1301) == nil && keys(0x0304, 0x1301, 0x7777) == nil && keys(0x0303, 0x9999) == nil)
+        #expect(keys(0x0303, 0xc02f)?.hasPrefix("New keys every time") == true && keys(0x0303, 0x009c)?.hasPrefix("The same key every time") == true)
+        #expect(Security(version: 0x0303, cipher: 0x002f).isReadableLater && !Security(version: 0x0303, cipher: 0xc013).isReadableLater && !Security(version: 0x0304, cipher: 0x1301).isReadableLater)
+    }
+
+    @Test func noticesForcedVersionsAndCompression() {
+        func found(_ flaws: String) -> ConnectionTracker { run([.opened(flow())], ["secure\t\(ends)\t0303\tc02f\t0000\t\(flaws)"]).1 }
+        #expect(found("").connection(1)?.flow.weakness == nil && finding(found(""), "Old encryption")?.severity == .good)
+        #expect(found("downgraded").connection(1)?.flow.encryptionNote == "TLS 1.2, AES-128-GCM (an older version than both ends can do)")
+        #expect(finding(found("compressed"), "Old encryption")?.evidence.first?.detail == "compressed, which gives away secrets")
+        #expect(PacketNews(line: "secure\t\(ends)\t0303\tc02f") == nil)
+    }
+
+    @Test func tellsWhyThereWasNoEncryption() {
+        func found(_ lines: String...) -> ConnectionTracker { run([.opened(flow())], lines.map { "alert\t\(ends)\t\($0)" }).1 }
+        let distrust = found("48\there")
+        #expect(distrust.connection(1)?.flow.refusal?.description == "This Mac does not trust the certificate")
+        #expect(finding(distrust, "Failed encryption")?.severity == .warning && finding(distrust, "Failed encryption")?.verdict == "Not trusted")
+        // It happens, and is nothing to do anything about.
+        #expect(finding(found("40\tthere"), "Failed encryption")?.severity == .good && finding(found("40\tthere"), "Failed encryption")?.verdict == "A few")
+        #expect(finding(found("48\tthere"), "Failed encryption")?.severity == .good)
+        for bad in ["48", "x\there", "48\tnowhere", "999\there"] { #expect(PacketNews(line: "alert\t\(ends)\t\(bad)") == nil) }
+    }
+
+    @Test func tellsWhoOpenedAndWhatIsHidden() {
+        let (_, t) = run([.opened(flow())], ["opened\t\(ends)\tin", "hidden\t\(ends)"])
+        let item = t.connection(1)!
+        #expect(item.flow.opener == .there && item.flow.isNameHidden)
+        #expect(ConnectionFilter("direction:in").matches(item) && !ConnectionFilter("dir:out").matches(item) && !ConnectionFilter("!direction:in").matches(item))
+        let unknown = run([.opened(flow())], []).1.connection(1)!
+        #expect(unknown.flow.opener == nil && !ConnectionFilter("direction:in").matches(unknown) && !ConnectionFilter("direction:out").matches(unknown))
+        #expect(PacketNews(line: "opened\t\(ends)\tup") == nil)
     }
 
     @Test func tellsWhatWasTurnedAway() {

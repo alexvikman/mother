@@ -5,7 +5,7 @@ extension ConnectionTracker {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
         let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
         guard seesPackets else { return common }
-        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
+        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, refusalFinding(since, name), passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
                          conflictFinding(since, name)] + [tunnelFinding(since, name)].compactMap { $0 }
     }
 
@@ -63,6 +63,18 @@ extension ConnectionTracker {
         return Finding(title: "Old encryption", severity: weak.isEmpty ? .good : .warning, verdict: weak.isEmpty ? "None" : "In use",
                        summary: "\(Self.count(weak.count, "connection")) with encryption that is no longer safe", window: "open now",
                        evidence: grouped(weak.map { ($0.flow, $0.flow.weakness!) }))
+    }
+
+    /// An app that does not trust a certificate is worth a look, as someone in between may be showing their own. A server that says no now and then is not.
+    private func refusalFinding(_ since: Double, _ window: String) -> Finding {
+        let failed = notices.compactMap { item -> (Flow, Refusal)? in
+            if item.time >= since, case .refused(let why) = item.notice { (item.flow, why) } else { nil }
+        }
+        let distrusted = failed.count { $0.1.isDistrust && $0.1.opener == .here }, isGood = distrusted == 0 && failed.count < 10
+        return Finding(title: "Failed encryption", severity: isGood ? .good : .warning, verdict: failed.isEmpty ? "None" : isGood ? "A few" : distrusted > 0 ? "Not trusted" : "Seen",
+                       summary: failed.isEmpty ? "No encrypted connections have been refused" : "\(Self.count(failed.count, "connection")) refused"
+                           + (distrusted > 0 ? ", \(distrusted) as this Mac did not trust the certificate" : ""), window: window,
+                       evidence: grouped(failed.map { ($0.0, $0.1.description) }), isOccasional: true)
     }
 
     /// Passwords that anyone along the way could have read.

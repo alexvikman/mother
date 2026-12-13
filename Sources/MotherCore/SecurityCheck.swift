@@ -296,7 +296,7 @@ public struct SecurityCheck {
             add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, every \(Self.duration(rhythm.seconds))"] + origin,
                 "Back doors call home on a schedule to ask for orders. So do update checks, monitoring and apps that fetch news.")
         }
-        let nameless = outside.filter { $0.flow.host == nil && $0.flow.transport == .tcp && $0.couldBeNamed && $0.down > 0 }
+        let nameless = outside.filter { $0.flow.host == nil && $0.flow.opener != .there && $0.flow.transport == .tcp && $0.couldBeNamed && $0.down > 0 }
         if !isTrusted, !nameless.isEmpty {
             add(.medium, "Connects to bare addresses, without a name", Self.summary(nameless) + origin, "Ordinary services have names. Malware often skips them, but so do file sharing, VPNs and some developer tools.")
         }
@@ -309,7 +309,7 @@ public struct SecurityCheck {
 
         // Who can reach it
         let open = p.listeners.filter { $0.reach != .thisMac }, ports = Set(open.filter { $0.transport == .tcp }.map(\.port))
-        let visitors = outside.filter { $0.flow.transport == .tcp && ports.contains($0.flow.localPort) && $0.down > 0 }
+        let visitors = outside.filter { $0.flow.transport == .tcp && ($0.flow.opener.map { $0 == .there } ?? ports.contains($0.flow.localPort)) && $0.down > 0 }
         if !visitors.isEmpty {
             add(.high, "Someone on the internet has connected to this Mac", visitors.prefix(8).map { "\($0.flow.remoteAddress) \($0.flow.country) to port \($0.flow.localPort)" } + origin,
                 "This is only right if you run a server that others are meant to reach.")

@@ -90,6 +90,14 @@ pub fn client_hello(name: &str, padding: usize) -> Vec<u8> {
     r
 }
 
+/// A ServerHello with these extensions.
+pub fn server_hello(cipher: u16, random: &[u8], extensions: &[(u16, &[u8])]) -> Vec<u8> {
+    let e: Vec<u8> = extensions.iter().flat_map(|(kind, body)| [&kind.to_be_bytes()[..], &(body.len() as u16).to_be_bytes(), body].concat()).collect();
+    let m = [&[3, 3][..], random, &[0], &cipher.to_be_bytes(), &[0], &(e.len() as u16).to_be_bytes(), &e].concat();
+    let length = (m.len() as u16).to_be_bytes();
+    [&[0x16, 3, 3][..], &(m.len() as u16 + 4).to_be_bytes(), &[2, 0], &length, &m].concat()
+}
+
 /// An answer where the name is an alias for another, as is usual.
 pub fn dns_answer(id: u16, name: &str, code: u8, addresses: &[IpAddr]) -> Vec<u8> {
     let mut b = id.to_be_bytes().to_vec();

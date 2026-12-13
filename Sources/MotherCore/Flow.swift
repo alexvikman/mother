@@ -21,12 +21,18 @@ public enum CloseReason: String, Sendable {
     public var isFailure: Bool { self != .finished && self != .abandoned }
 }
 
+/// Which end something comes from: this Mac or the other one.
+public enum Opener: Sendable { case here, there }
+
 /// What has been learned about a connection after it was opened. Only what is new is filled in.
 public struct Identity: Sendable, Equatable {
     public var host: String?
     public var proto: AppProtocol?
     public var security: Security?
     public var shell: Shell?
+    public var refusal: Refusal?
+    public var opener: Opener?
+    public var isNameHidden = false
     /// For connections that the kernel knows no address for.
     public var peer: Peer?
     public init(host: String? = nil, proto: AppProtocol? = nil, security: Security? = nil, shell: Shell? = nil, peer: Peer? = nil) {
@@ -71,6 +77,12 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var security: Security?
     /// The same for SSH.
     public internal(set) var shell: Shell?
+    /// Why there was no encryption. Missing when nobody gave up.
+    public internal(set) var refusal: Refusal?
+    /// Who asked for the connection. Missing when it is not known, and for UDP, which has no beginning.
+    public internal(set) var opener: Opener?
+    /// The app has encrypted the name it asks for, so the host is at best a guess.
+    public internal(set) var isNameHidden = false
     /// Empty when it is not known, as for a UDP port that can send to anyone.
     public internal(set) var ip: String
     public internal(set) var port: UInt16
@@ -102,10 +114,11 @@ public struct Flow: Sendable, Identifiable, Equatable {
 
     /// The same, with what was learned about it later.
     public init(id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
-                localPort: UInt16, country: String, owner: String, path: String, security: Security?) {
+                localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil) {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
                   localPort: localPort, country: country, owner: owner, path: path)
         self.security = security
+        self.opener = opener
     }
 
     mutating func apply(_ identity: Identity) {
@@ -114,13 +127,16 @@ public struct Flow: Sendable, Identifiable, Equatable {
         if let proto = identity.proto, proto != .tls || self.proto == .unknown { self.proto = proto }
         if let security = identity.security { self.security = security }
         if let shell = identity.shell { self.shell = shell }
+        if let refusal = identity.refusal { self.refusal = refusal }
+        if let opener = identity.opener { self.opener = opener }
+        if identity.isNameHidden { isNameHidden = true }
         if let peer = identity.peer { ip = peer.ip; port = peer.port; otherPeers = peer.others; place = peer.place }
     }
 
     /// Nil when it is not known, or when there is none.
     public var encryption: String? { security?.description ?? shell?.description }
     /// What is no longer safe about the encryption.
-    public var weakness: String? { security.flatMap { $0.isWeak ? $0.description : nil } ?? shell?.weakness }
+    public var weakness: String? { security?.weakness ?? shell?.weakness }
     /// The encryption, and what is wrong with it when that cannot be seen from its name.
     public var encryptionNote: String? {
         guard let encryption, let weakness, weakness != encryption else { return encryption }
@@ -219,6 +235,8 @@ public enum Notice: Sendable, Equatable {
     case tunnel(isAnswered: Bool)
     /// Something along the way said that what was sent could not be delivered.
     case undelivered(Undelivered)
+    /// One side gave up before there was any encryption.
+    case refused(Refusal)
 }
 
 public enum Undelivered: String, Sendable {

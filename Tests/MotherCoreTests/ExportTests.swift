@@ -22,7 +22,7 @@ import Testing
         let row = try #require(lines.first { $0.contains("a.se") })
         #expect(row.hasPrefix("\"'=Evil, \"\"Inc\"\"\",") && row.contains(",1234,") && row.hasSuffix(",12.35"))
         // Nothing where nothing is known
-        #expect(try #require(lines.first { $0.hasPrefix("B,") }).hasPrefix("B,B,0,UDP,,,,,,7,,,"))
+        #expect(try #require(lines.first { $0.hasPrefix("B,") }).hasPrefix("B,B,0,UDP,,,,,,7,,,,,,,,"))
         #expect(lines.dropLast().dropFirst(2).allSatisfy { !$0.contains("nil") && !$0.contains("Optional") })
     }
 

@@ -70,6 +70,32 @@ import Testing
         #expect(rate == 0)
     }
 
+    @Test func worksOutWhoOpenedAConnection() {
+        func listener(_ id: UInt64, port: UInt16, on ip: String = "", time: Double) -> SocketReading {
+            var r = socket(id, state: .listen, to: "", port: 0, made: 60, time: time)
+            r.localPort = port; r.localIP = ip
+            return r
+        }
+        func opener(_ localPort: UInt16, from port: UInt16 = 50_000, state: SocketReading.TCPState = .established, _ others: [SocketReading] = [], later: Bool = false) -> Opener? {
+            var a = FlowAssembler(start: 50), r = socket(1, state: state, port: port, time: 101)
+            r.localPort = localPort; r.localIP = "10.0.0.2"
+            if later { _ = a.take(others, removed: others.map(\.id)) }
+            // The other ones last, as the kernel gives them in any order.
+            for case .opened(let flow) in a.take([r] + (later ? [] : others), removed: []) { return flow.opener }
+            return nil
+        }
+        #expect(opener(51_000, from: 443) == .here && opener(22, from: 51_000) == nil)
+        #expect(opener(4444, from: 51_000, state: .synSent) == .here)
+        #expect(opener(22, [listener(2, port: 22, time: 101)]) == .there)
+        #expect(opener(65_106, from: 443, [listener(2, port: 65_106, on: "10.0.0.2", time: 101)]) == .there)
+        // Only open to this Mac, or on another address
+        #expect(opener(51_000, from: 443, [listener(2, port: 51_000, on: "127.0.0.1", time: 101)]) == .here)
+        #expect(opener(51_000, from: 443, [listener(2, port: 51_000, on: "10.0.0.9", time: 101)]) == .here)
+        // A back door that lets one in and then closes
+        #expect(opener(4444, [listener(2, port: 4444, time: 100.5)], later: true) == .there)
+        #expect(opener(4444, [listener(2, port: 4444, time: 90)], later: true) == nil)
+    }
+
     @Test func tellsTimeoutsFromChangedMinds() {
         var a = FlowAssembler(start: 50)
         _ = a.take([socket(1, state: .synSent, time: 100.1), socket(2, state: .synSent, time: 100.1)], removed: [])

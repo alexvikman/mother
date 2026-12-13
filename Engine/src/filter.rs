@@ -92,6 +92,9 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.label("tcp");
     a.op(LD_B_IND, link + 13);
     a.jump(JSET, 0x05, L("keep"), Next); // Reset, or done sending
+    a.jump(JSET, 0x02, Next, L("content"));
+    a.jump(JSET, 0x10, L("little"), Next); // The answer to a connection being opened, which tells who asked for it
+    a.label("content");
     a.op(ST, 0); // M0: flags
     a.op(LD_H_IND, link + 2);
     a.op(ST, 1); // M1: destination port
@@ -104,11 +107,15 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_B_IND, link);
     a.jump(JEQ, 0x17, L("drop"), Next); // Encrypted content
     a.jump(JEQ, 0x16, L("hello"), Next);
+    a.jump(JEQ, 0x15, L("alert?"), Next);
     a.jump(JEQ, 0, L("zero"), L("pushed?"));
     a.label("hello");
     a.op(LD_B_IND, link + 5);
     a.jump(JEQ, 1, L("keep"), Next); // ClientHello
     a.jump(JEQ, 2, L("keep"), L("drop")); // ServerHello
+    a.label("alert?");
+    a.op(LD_H_IND, link + 3);
+    a.jump(JEQ, 2, L("little"), L("pushed?")); // Why there will be no encryption. Longer ones are encrypted themselves
     a.label("zero");
     a.op(LD_MEM, 1);
     a.jump(JEQ, 443, L("pushed?"), Next);
@@ -180,6 +187,12 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_H_IND, link);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 5353, L("keep"), Next); // Devices on the local network that say what they are called
+    a.jump(JEQ, 443, Next, L("receiver"));
+    a.op(LD_B_IND, link + 8);
+    a.op(AND, 0xf0);
+    a.jump(JEQ, 0xc0, L("keep"), Next); // The first answer over QUIC
+    a.jump(JEQ, 0xd0, L("keep"), Next); // The same in its second version
+    a.label("receiver");
     a.op(LD_H_IND, link + 2);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 443, Next, L("tunnel?"));
@@ -258,6 +271,12 @@ mod tests {
             assert!(keeps(&udp(v6, 50000, 53, b"query")));
             assert!(keeps(&udp(v6, 53, 50000, b"answer")));
             assert!(keeps(&udp(v6, 50000, 443, &[0xc3, 0, 0, 0, 1])));
+
+            assert!(keeps(&tcp(v6, 443, 50000, 1, 0x12, b"")) && !keeps(&tcp(v6, 50000, 443, 1, 0x02, b"")));
+            assert!(keeps(&tcp(v6, 50000, 443, 1, 0x02, &hello))); // Sent along with the question
+            assert!(keeps(&tcp(v6, 443, 50000, 1, ACK, &[0x15, 3, 3, 0, 2, 2, 40])) && !keeps(&tcp(v6, 443, 50000, 1, PUSH, &[0x15, 3, 3, 0, 26, 2, 40])));
+            assert!(keeps(&udp(v6, 443, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 443, 50000, &[0xd1, 0x6b])));
+            assert!(!keeps(&udp(v6, 443, 50000, &[0xe1, 0, 0, 0, 1])) && !keeps(&udp(v6, 443, 50000, &[0x41, 0, 0, 0, 1])));
 
             assert!(!keeps(&tcp(v6, 50000, 443, 1, ACK, b"")));
             assert!(!keeps(&tcp(v6, 50000, 443, 1, PUSH, &[0x17, 3, 3, 1, 0, 9])));

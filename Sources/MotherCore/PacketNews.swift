@@ -15,10 +15,60 @@ public struct Endpoints: Sendable, Hashable {
 /// The encryption two ends agreed on.
 public struct Security: Sendable, Equatable {
     public let version: UInt16, cipher: UInt16
-    public init(version: UInt16, cipher: UInt16) { self.version = version; self.cipher = cipher }
+    /// How the keys were agreed on. 0 when it is not known, as before TLS 1.3.
+    public let group: UInt16
+    public let flaws: Flaws
 
-    /// Versions and ciphers that should not be used any more.
-    public var isWeak: Bool { version < 0x0303 || flaw != nil }
+    /// What is wrong besides the version and the cipher.
+    public struct Flaws: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        /// Both ends can do better, but did not.
+        public static let downgraded = Flaws(rawValue: 1)
+        /// What is sent gives away secrets by its length.
+        public static let compressed = Flaws(rawValue: 2)
+    }
+
+    public init(version: UInt16, cipher: UInt16, group: UInt16 = 0, flaws: Flaws = []) {
+        self.version = version; self.cipher = cipher; self.group = group; self.flaws = flaws
+    }
+
+    /// What should not be used any more. Nil when all is well.
+    public var weakness: String? {
+        var all: [String] = []
+        if flaws.contains(.downgraded) { all.append("an older version than both ends can do") }
+        if flaws.contains(.compressed) { all.append("compressed, which gives away secrets") }
+        return !all.isEmpty ? all.joined(separator: ", ") : version < 0x0303 || flaw != nil ? description : nil
+    }
+
+    /// How the keys were agreed on, and how long that holds. Nil when it is not known.
+    public var keyExchange: String? {
+        let quantum = [0x11ec: "X25519 and ML-KEM-768", 0x11eb: "P-256 and ML-KEM-768", 0x11ed: "P-384 and ML-KEM-1024", 0x0200: "ML-KEM-512", 0x0201: "ML-KEM-768", 0x0202: "ML-KEM-1024",
+                       0x6399: "X25519 and Kyber-768", 0x639a: "P-256 and Kyber-768"] as [UInt16: String]
+        let ordinary = [0x0017: "P-256", 0x0018: "P-384", 0x0019: "P-521", 0x001d: "X25519", 0x001e: "X448", 0x0100: "FFDHE-2048", 0x0101: "FFDHE-3072", 0x0102: "FFDHE-4096",
+                        0x0103: "FFDHE-6144", 0x0104: "FFDHE-8192"] as [UInt16: String]
+        if let name = quantum[group] { return "\(name), made to withstand quantum computers" }
+        if let name = ordinary[group] { return "\(name), not safe from future quantum computers" }
+        guard group == 0, version < 0x0304 else { return nil }
+        return isReadableLater ? "The same key every time, so whoever gets it can read old traffic" : hasNewKeys ? "New keys every time, not safe from future quantum computers" : nil
+    }
+
+    /// The key of the server opens everything that has been recorded.
+    public var isReadableLater: Bool {
+        guard version < 0x0304 else { return false }
+        return switch cipher {
+        case 0x0001...0x000a, 0x002f, 0x0035, 0x003b...0x003d, 0x0041, 0x0084, 0x0096, 0x009c, 0x009d, 0x00ba, 0x00c0, 0xc050, 0xc051, 0xc09c, 0xc09d, 0xc0a0, 0xc0a1: true
+        case 0xc001...0xc005, 0xc00b...0xc00f, 0xc025, 0xc026, 0xc029, 0xc02a, 0xc02d, 0xc02e, 0xc031, 0xc032: true
+        default: false
+        }
+    }
+    private var hasNewKeys: Bool {
+        switch cipher {
+        case 0x0011...0x0016, 0x0032, 0x0033, 0x0038, 0x0039, 0x0040, 0x0067, 0x006a, 0x006b, 0x009e, 0x009f, 0x00a2, 0x00a3: true
+        case 0xc006...0xc00a, 0xc010...0xc014, 0xc023, 0xc024, 0xc027, 0xc028, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xc09e, 0xc09f, 0xc0a2, 0xc0a3, 0xc0ac...0xc0af, 0xcca8...0xccaa: true
+        default: false
+        }
+    }
 
     /// What is wrong with the cipher. Nil for those that hold.
     private var flaw: String? {
@@ -55,6 +105,34 @@ public struct Security: Sendable, Equatable {
     }
 }
 
+/// Why there was no encrypted connection, and who gave up.
+public struct Refusal: Sendable, Equatable {
+    /// As numbered in TLS.
+    public let code: Int
+    public let opener: Opener
+    public init(code: Int, by opener: Opener) { self.code = code; self.opener = opener }
+
+    /// It may be someone in between who shows a certificate of their own.
+    public var isDistrust: Bool { [42, 43, 44, 45, 46, 48].contains(code) }
+
+    public var description: String {
+        let who = opener == .here ? "This Mac" : "The other side"
+        return switch code {
+        case 44: "\(who) says that the certificate has been revoked"
+        case 45: "\(who) says that the certificate has expired"
+        case 42, 43, 46, 48: "\(who) does not trust the certificate"
+        case 40, 71: "\(who) accepts none of the encryption it was offered"
+        case 70: "\(who) accepts none of the TLS versions it was offered"
+        case 112: "\(who) does not know the name"
+        case 116: "\(who) wants a certificate"
+        case 120: "\(who) speaks none of the protocols it was offered"
+        case 49: "\(who) denies access"
+        case 80: "\(who) failed, for a reason of its own"
+        default: "\(who) gave up, with TLS error \(code)"
+        }
+    }
+}
+
 /// The encryption of an SSH connection.
 public struct Shell: Sendable, Equatable {
     /// Empty for the first version of SSH.
@@ -71,6 +149,10 @@ public struct Shell: Sendable, Equatable {
 public enum PacketNews: Sendable, Equatable {
     case name(Endpoints, String, AppProtocol)
     case secure(Endpoints, Security)
+    case refused(Endpoints, Refusal)
+    case opened(Endpoints, Opener)
+    /// The app has encrypted the name it asks for.
+    case hidden(Endpoints)
     case reset(Endpoints)
     /// Someone uses a UDP port that is open to anyone.
     case peer(Endpoints)
@@ -127,8 +209,18 @@ public enum PacketNews: Sendable, Equatable {
                 let proto: AppProtocol = switch parts[7] { case "quic": .quic; case "http": .http; default: remote == 443 ? .https : .tls }
                 self = .name(ends, parts[6], proto)
             case "secure":
-                guard parts.count == 8, let version = UInt16(parts[6], radix: 16), let cipher = UInt16(parts[7], radix: 16) else { return nil }
-                self = .secure(ends, Security(version: version, cipher: cipher))
+                guard parts.count == 10, let version = UInt16(parts[6], radix: 16), let cipher = UInt16(parts[7], radix: 16), let group = UInt16(parts[8], radix: 16) else { return nil }
+                var flaws: Security.Flaws = []
+                if parts[9].contains("downgraded") { flaws.insert(.downgraded) }
+                if parts[9].contains("compressed") { flaws.insert(.compressed) }
+                self = .secure(ends, Security(version: version, cipher: cipher, group: group, flaws: flaws))
+            case "alert":
+                guard parts.count == 8, let code = UInt8(parts[6]), ["here", "there"].contains(parts[7]) else { return nil }
+                self = .refused(ends, Refusal(code: Int(code), by: parts[7] == "here" ? .here : .there))
+            case "opened":
+                guard parts.count == 7, ["in", "out"].contains(parts[6]) else { return nil }
+                self = .opened(ends, parts[6] == "in" ? .there : .here)
+            case "hidden": self = .hidden(ends)
             case "speaks":
                 guard parts.count == 7, let proto = Self.protocols[parts[6]] else { return nil }
                 self = .speaks(ends, proto)
@@ -239,6 +331,11 @@ public struct Annotator: Sendable {
         case .conflict(let conflict): result.append(.conflict(conflict))
         case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
         case .secure(let key, let security): identify(key) { $0.security = security }
+        case .refused(let key, let refusal):
+            identify(key) { $0.refusal = refusal }
+            notice(key, .refused(refusal))
+        case .opened(let key, let opener): identify(key) { $0.opener = opener }
+        case .hidden(let key): identify(key) { $0.isNameHidden = true }
         case .reset(let key):
             if let known = flows[key] { cut.insert(known.id) } else { early[key, default: Early(time: time)].isCut = true }
         case .peer(let key):

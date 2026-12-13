@@ -49,6 +49,8 @@ public struct FlowAssembler: Sendable {
     private var loose: [UInt64: Double] = [:]
     /// Open ports, by socket.
     public private(set) var listeners: [UInt64: Listener] = [:]
+    /// Ports that were closed lately, and when. Some programs close theirs as soon as someone has come in.
+    private var shut: [(listener: Listener, time: Double)] = []
     private var nextID: UInt64 = 1
 
     public init(start: Double) { self.start = start }
@@ -56,17 +58,19 @@ public struct FlowAssembler: Sendable {
     /// Takes the latest reading of each socket, and which sockets are gone.
     public mutating func take(_ readings: [SocketReading], removed: [UInt64]) -> [FlowEvent] {
         var events: [FlowEvent] = []
+        // First, as they tell who opened the others.
+        for reading in readings { listeners[reading.id] = Listener(reading) }
+        if let now = readings.last?.time { shut.removeAll { now - $0.time > 5 } }
         for reading in readings { take(reading, &events) }
         for id in removed {
             loose[id] = nil
-            listeners[id] = nil
+            if let listener = listeners.removeValue(forKey: id), listener.transport == .tcp, let now = readings.last?.time { shut.append((listener, now)) }
             if let item = open.removeValue(forKey: id) { events.append(.closed(item.flow.id, Self.reason(item))) }
         }
         return events
     }
 
     private mutating func take(_ r: SocketReading, _ events: inout [FlowEvent]) {
-        listeners[r.id] = Listener(r)
         guard !r.isLocal, r.state != .listen else { return }
         let hasRemote = !r.remoteIP.isEmpty
         if let current = open[r.id], hasRemote, (current.flow.ip, current.flow.port) != (r.remoteIP, r.remotePort) {
@@ -89,10 +93,11 @@ public struct FlowAssembler: Sendable {
 
     private mutating func add(_ r: SocketReading, _ events: inout [FlowEvent]) {
         let guess = AppProtocol(guessedFrom: r.remotePort, r.transport)
-        let flow = Flow(id: nextID, app: r.app, process: r.process, pid: r.pid, transport: r.transport,
+        var flow = Flow(id: nextID, app: r.app, process: r.process, pid: r.pid, transport: r.transport,
                         proto: guess == .unknown ? AppProtocol(guessedFrom: r.localPort, r.transport) : guess,
                         host: nil, ip: r.remoteIP, port: r.remotePort, localIP: r.localIP, localPort: r.localPort,
                         path: r.path)
+        flow.opener = opener(r)
         nextID += 1
         // What was sent before Mother started watching is not counted as traffic now.
         let isOld = r.age > r.time - start
@@ -106,6 +111,19 @@ public struct FlowAssembler: Sendable {
         } else {
             events.append(.opened(flow))
         }
+    }
+
+    /// The kernel does not say who opened a connection. The packets do, when they are read, and this is for when they are not.
+    private func opener(_ r: SocketReading) -> Opener? {
+        guard r.transport == .tcp else { return nil }
+        if r.state == .synSent { return .here }
+        func isDoor(_ l: Listener) -> Bool {
+            guard l.transport == .tcp, l.port == r.localPort else { return false }
+            return switch l.reach { case .everyone: true; case .thisMac: false; case .address(let ip): ip == r.localIP }
+        }
+        if r.state == .synReceived || listeners.values.contains(where: isDoor) || shut.contains(where: { isDoor($0.listener) }) { return .there }
+        // Ports for going out are picked from the highest, and those that wait for others are seldom there.
+        return r.localPort >= 49152 && r.remotePort < 49152 ? .here : nil
     }
 
     private mutating func update(_ r: SocketReading, _ events: inout [FlowEvent]) {

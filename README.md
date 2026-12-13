@@ -72,15 +72,23 @@ sudo rm /Library/LaunchDaemons/local.mother.engine.plist /Library/PrivilegedHelp
 
 Two things to know. Any program you run can connect to the helper and see which names your apps ask for, as it cannot tell Mother from others without a Developer ID signature. And the helper is copied from `Mother.app` when it is installed, so install it only from a copy you trust.
 
-A filter in the kernel lets through only what can tell something: the first packets of connections, DNS, web requests and errors sent without encryption, resets, which device has which address on the local network, and a sample of other UDP. The rest, such as a large download, is never copied to the helper.
+A filter in the kernel lets through only what can tell something: the first packets of connections, DNS, web requests and errors sent without encryption, who opened a connection, resets, which device has which address on the local network, and a sample of other UDP. The rest, such as a large download, is never copied to the helper.
 
 Protocols are recognised by what is said, on any port: TLS, QUIC, HTTP, SSH, MySQL, PostgreSQL, Redis, MQTT, WireGuard and OpenVPN. Others are guessed from the port. If a password is sent without encryption, the helper says that it happened and how, never which password.
 
 - The name an app asks for in its first packet is certain. Without one, the latest DNS answer for the address is used, which is a good guess.
-- Apps that hide the name (Encrypted Client Hello) show the name of the outer server.
+- Apps can hide the name with Encrypted Client Hello. Mother can tell when it goes through Cloudflare, and then says in Details that the name is hidden. Elsewhere it shows the name of the outer server, as hiding a name is made to look like not hiding one.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
 - Devices on the local network, such as printers, are called what they call themselves over Bonjour. Mother only listens and never asks, so it can take a while before a name is known.
 - Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
+
+### How keys are agreed on
+
+Details also tells how the two ends agreed on the keys, read from the first packets of TLS and QUIC. Newer apps and servers use ML-KEM, which is made to withstand quantum computers. Without it, what someone records today may be possible to read the day there are such computers. That is still the case for a large part of the web, so Health says nothing about it. Amber marks the older way, where the server uses the same key every time and whoever gets it can read all that has been recorded.
+
+### Who opened a connection
+
+Details tells whether this Mac or the other side opened a TCP connection, and `←` in the table marks those that the other side opened. With names on, it is read from the first packets. Otherwise, and for connections that were open before Mother started, it is worked out from which ports are open on this Mac, which is right except for a few programs that use the same port both ways. UDP has no beginning, so nothing is said about it.
 
 ### Countries and owners
 
@@ -93,7 +101,8 @@ Large services use addresses registered in one country all over the world. When 
 ### What Health looks for
 
 - **Passwords** sent without encryption over HTTP, FTP, mail, Redis, MQTT or PostgreSQL. Change them, as anyone along the way could have read them.
-- **Old encryption**: TLS before 1.2, TLS with broken ciphers such as RC4 and 3DES, and SSH with algorithms that are no longer safe or that is open to the Terrapin attack, which lets someone along the way remove messages from the start of a connection. Updating both ends usually helps.
+- **Old encryption**: TLS before 1.2, TLS with broken ciphers such as RC4 and 3DES, and SSH with algorithms that are no longer safe or that is open to the Terrapin attack, which lets someone along the way remove messages from the start of a connection. Also TLS that is compressed, or older than what both ends can do. Updating both ends usually helps.
+- **Failed encryption**: one side gave up before there was an encrypted connection, and why. Look closer when this Mac does not trust a certificate: it may have expired, but someone along the way may also be showing their own. With TLS 1.3 the app's reason is encrypted, so this does not see everything.
 - **Undelivered**: the network answers that something cannot be delivered, because there is no way there, a firewall refuses or nobody listens on the port.
 - **Flow quality**: also receivers that are full, so that what is sent has to wait. Works without names.
 - **Web servers** that answer with errors. Only those without encryption can be read.
@@ -165,10 +174,10 @@ The check looks for things that back doors tend to have in common: programs that
 | Key | View | Shows |
 |---|---|---|
 | `1` | Overview | Every connection, live, with system status and events beside it |
-| `2` | Details | One connection, the program behind it, who signed that and what started it, and the others from the same app |
+| `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | Traffic, connections, latency and losses over a minute, ten minutes or an hour |
-| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old encryption, what could not be delivered, web errors, VPNs without answers and address conflicts |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
@@ -219,6 +228,7 @@ Words are searched for everywhere. These fields narrow it down, and every term h
 | `src:` | Local address |
 | `proto:`, `state:` | For example `quic`, `reset` |
 | `country:`, `pid:` | Country code, process id |
+| `direction:` | `in` or `out`, for TCP: who opened the connection |
 | `owner:` | Who runs the network of the address, part of it is enough |
 
 `!` in front leaves out what matches, quotes hold values with spaces (`process:"microsoft teams"`) and slashes hold a regular expression (`host:/^api\./`).

@@ -16,6 +16,8 @@ pub struct Packet<'a> {
     /// Sequence number, for TCP.
     pub sequence: u32,
     pub is_reset: bool,
+    /// Says yes to a connection that the receiver asked for.
+    pub is_welcome: bool,
     /// The sender is done.
     pub is_last: bool,
     pub content: &'a [u8],
@@ -55,10 +57,11 @@ pub fn parse(b: &[u8]) -> Option<Packet<'_>> {
             to,
             sequence: be32(body, 4)?,
             is_reset: body.get(13)? & 4 != 0,
+            is_welcome: body.get(13)? & 0x12 == 0x12,
             is_last: body.get(13)? & 1 != 0,
             content: body.get(usize::from(body.get(12)? >> 4) * 4..)?,
         }),
-        17 => Some(Packet { transport: Transport::Udp, from, to, sequence: 0, is_reset: false, is_last: false, content: body.get(8..)? }),
+        17 => Some(Packet { transport: Transport::Udp, from, to, sequence: 0, is_reset: false, is_welcome: false, is_last: false, content: body.get(8..)? }),
         _ => None,
     }
 }

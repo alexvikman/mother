@@ -30,6 +30,9 @@ public final class Archive: @unchecked Sendable {
         CREATE TABLE IF NOT EXISTS askers(mark BLOB PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;
         """
 
+    /// Columns that files from older versions of Mother lack: who opened the connection, and more about its encryption.
+    static let newer = ["inward", "key_group", "flaws"]
+
     private let path: String
     private let keys: KeyStore
     private let queue = DispatchQueue(label: "mother.archive", qos: .utility)
@@ -113,6 +116,9 @@ public final class Archive: @unchecked Sendable {
         let new = try Database(path)
         try new.execute("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")
         try new.execute(Self.layout)
+        for column in Self.newer where try new.number("SELECT count(*) FROM pragma_table_info('connections') WHERE name = ?", [.text(column)]) == 0 {
+            try new.execute("ALTER TABLE connections ADD COLUMN \(column) INTEGER")
+        }
         return new
     }
 
@@ -236,11 +242,15 @@ public final class Archive: @unchecked Sendable {
         // Mother was started again while it was open: the row from last time is about the same connection.
         try database.run("DELETE FROM connections WHERE ended IS NULL AND session <> ? AND pid = ? AND local_port = ? AND udp = ? AND (udp = 1 OR peer = ?)",
                          [.integer(session), .integer(Int64(f.pid)), port, isUDP, .integer(peer)])
-        try database.run("INSERT OR REPLACE INTO connections VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        try database.run("""
+            INSERT OR REPLACE INTO connections(session, flow, program, place, peer, pid, udp, proto, port, local_port, version, cipher, named, state, opened, ended, seen, down, up, inward, key_group, flaws)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
             .integer(session), .integer(Int64(f.id)), .integer(program), .integer(place), .integer(peer), .integer(Int64(f.pid)), isUDP, .text(f.proto.rawValue),
             .integer(Int64(f.port)), port, f.security.map { .integer(Int64($0.version)) } ?? .none, f.security.map { .integer(Int64($0.cipher)) } ?? .none,
             .integer(couldBeNamed ? 1 : 0), .text(c.stateName), .number(c.openedOn), c.endedOn.map(Database.Value.number) ?? .none, .number(c.endedOn ?? now),
             .number(c.stats.bytesIn), .number(c.stats.bytesOut),
+            f.opener.map { .integer($0 == .there ? 1 : 0) } ?? .none, f.security.map { .integer(Int64($0.group)) } ?? .none, f.security.map { .integer(Int64($0.flaws.rawValue)) } ?? .none,
         ])
     }
 
@@ -315,12 +325,16 @@ final class ArchiveReader {
     private let sealer: Sealer
     private var session: Int64 = 0
     private var opened: [String: [Int: [String]]] = [:]
+    /// The file may not have been written by this version yet.
+    private let hasNewer: Bool
+    private var newer: [String] { hasNewer ? Archive.newer : Archive.newer.map { _ in "NULL" } }
 
     /// Nil when nothing has been saved.
     init?(_ path: String, _ sealer: Sealer) throws {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         self.sealer = sealer
         database = try Database(path, readOnly: true)
+        hasNewer = try database.number("SELECT count(*) FROM pragma_table_info('connections') WHERE name IN ('\(Archive.newer.joined(separator: "','"))')") == Double(Archive.newer.count)
         try database.execute("CREATE TEMP TABLE live(flow INTEGER, pid INTEGER, udp INTEGER, local_port INTEGER, peer INTEGER)")
     }
 
@@ -358,12 +372,14 @@ final class ArchiveReader {
         return fields
     }
 
-    private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil) throws -> Flow {
+    private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil, opener: Opener?) throws -> Flow {
         let program = try names("programs", program), place = try names("places", place)
         return Flow(id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
                     host: place[0].isEmpty ? nil : place[0], ip: place[1], port: UInt16(truncatingIfNeeded: port), localPort: UInt16(truncatingIfNeeded: localPort),
-                    country: place[2], owner: place[3], path: program[0], security: security)
+                    country: place[2], owner: place[3], path: program[0], security: security, opener: opener)
     }
+
+    private static func opener(_ r: Database.Row, _ column: Int32) -> Opener? { r.isNull(column) ? nil : r.integer(column) == 1 ? .there : .here }
 
     /// When the oldest that is kept was seen.
     var since: Double? { (try? database.number("SELECT min(seen) FROM connections")) ?? nil }
@@ -372,12 +388,14 @@ final class ArchiveReader {
     func connections(from: Double, to: Double, clock: Double = 0, now: Double, visit: (Connection) -> Bool) throws {
         var number = Connection.restoredIDs
         try database.run("""
-            SELECT program, place, pid, udp, proto, port, local_port, version, cipher, state, opened, ended, seen, down, up
+            SELECT program, place, pid, udp, proto, port, local_port, version, cipher, state, opened, ended, seen, down, up, \(newer.joined(separator: ", "))
             FROM connections c WHERE seen >= ? AND opened <= ? AND \(Self.isNew) ORDER BY seen DESC
             """, [.number(from), .number(to), .integer(session)]) { r in
             number += 1
-            let security = r.isNull(7) ? nil : Security(version: UInt16(truncatingIfNeeded: r.integer(7)), cipher: UInt16(truncatingIfNeeded: r.integer(8)))
-            let flow = try flow(number, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), security: security)
+            let security = r.isNull(7) ? nil : Security(version: UInt16(truncatingIfNeeded: r.integer(7)), cipher: UInt16(truncatingIfNeeded: r.integer(8)),
+                                                              group: UInt16(truncatingIfNeeded: r.integer(16)), flaws: Security.Flaws(rawValue: r.integer(17)))
+            let flow = try flow(number, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), security: security,
+                                opener: Self.opener(r, 15))
             var stats = FlowStats()
             stats.bytesIn = r.number(13); stats.bytesOut = r.number(14)
             // If Mother was closed while it was open, how it ended is not known, only when it was last seen.
@@ -397,19 +415,19 @@ final class ArchiveReader {
     func contacts(from: Double = 0, to: Double = .greatestFiniteMagnitude, where fits: (Program) -> Bool = { _ in true }, pid: Int32? = nil) throws -> [Contact] {
         let chosen = Set(try programs().filter(fits).map(\.id))
         guard !chosen.isEmpty else { return [] }
-        struct Key: Hashable { let program: Int, place: String, port: Int, isUDP: Bool, door: Int }
+        struct Key: Hashable { let program: Int, place: String, port: Int, isUDP: Bool, door: Int, opener: Opener? }
         var all: [Key: Contact] = [:]
-        // Ports above 49151 are picked at random for each connection. Below that, it is a door that others have come in through.
+        // Ports above 49151 are picked at random for each connection. Below that, or when the other side opened it, it is a door that others have come in through.
         try database.run("""
-            SELECT program, place, max(pid), udp, max(proto), port, CASE WHEN local_port < 49152 THEN local_port ELSE 0 END AS door,
-                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER))
+            SELECT program, place, max(pid), udp, max(proto), port, CASE WHEN local_port < 49152 OR \(newer[0]) = 1 THEN local_port ELSE 0 END AS door,
+                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER)), \(newer[0]) AS way
             FROM connections c WHERE seen >= ? AND opened <= ? AND (? < 0 OR pid = ?) AND \(Self.isNew)\(chosen.count < 200 ? " AND program IN (\(chosen.map(String.init).joined(separator: ",")))" : "")
-            GROUP BY program, place, port, udp, door
+            GROUP BY program, place, port, udp, door, way
             """, [.number(from), .number(to), .integer(Int64(pid ?? -1)), .integer(Int64(pid ?? -1)), .integer(session)]) { r in
             guard chosen.contains(r.integer(0)) else { return true }
-            let flow = try flow(0, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6))
+            let flow = try flow(0, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), opener: Self.opener(r, 14))
             let times = r.integer(7) < 2 ? [r.number(10)] : r.text(13).split(separator: ",").compactMap { Double($0) }
-            let key = Key(program: r.integer(0), place: flow.destination, port: r.integer(5), isUDP: r.integer(3) == 1, door: r.integer(6))
+            let key = Key(program: r.integer(0), place: flow.destination, port: r.integer(5), isUDP: r.integer(3) == 1, door: r.integer(6), opener: flow.opener)
             let new = Contact(flow: flow, count: r.integer(7), down: r.number(8), up: r.number(9), times: times, first: r.number(10), last: r.number(11), couldBeNamed: r.integer(12) == 1)
             // The same name often has many addresses.
             if all[key] == nil { all[key] = new } else { all[key]!.add(new) }

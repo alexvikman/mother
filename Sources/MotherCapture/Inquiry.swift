@@ -35,7 +35,7 @@ public final class Inquiry {
         var parameters: [(String, String, String)] = []
     }
 
-    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: owner: (who runs the network of the address) pid:. "
+    static let filterHelp = "Words are searched for everywhere. Fields: process: host: port: sport: dport: src: proto: state: country: owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP). "
         + "Every term has to match, ! leaves out, quotes hold spaces and /.../ is a regular expression. Example: process:safari !country:us"
 
     static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
@@ -351,6 +351,10 @@ public final class Inquiry {
         if c.isStalled(at: w.tracker.clock) { o["note"] = "Waits for a receiver that is full" }
         if let encryption = f.encryption { o["encryption"] = encryption }
         if let weakness = f.weakness { o["weak_encryption"] = weakness }
+        if let keys = f.security?.keyExchange { o["key_exchange"] = keys }
+        if let refusal = f.refusal { o["encryption_failed"] = refusal.description }
+        if f.isNameHidden { o["name"] = "Hidden by the app (ECH), so any name here is a guess from DNS" }
+        if let opener = f.opener { o["opened_by"] = opener == .here ? "this Mac" : "the other side, to port \(f.localPort) here" }
         if let ended = c.endedOn { o["ended"] = Self.time(ended) }
         return o
     }

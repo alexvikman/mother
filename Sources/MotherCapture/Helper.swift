@@ -7,7 +7,7 @@ import Foundation
 /// open, and starts the helper when Mother connects.
 enum Helper {
     /// What this Mother understands. `VERSION` in `Engine/src/main.rs` has to be the same.
-    static let version = 3
+    static let version = 4
     static let label = "local.mother.engine"
     static let program = "/Library/PrivilegedHelperTools/\(label)"
     static let settings = "/Library/LaunchDaemons/\(label).plist"
