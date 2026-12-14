@@ -1232,7 +1232,7 @@ final class Monitor {
         case .share(let item): open(.process(item.name))
         case .finding: explainFinding()
         case .evidence(let item):
-            guard !item.filter.isEmpty else { return }
+            guard !item.filter.isEmpty else { return explainFinding() }
             setFilter(item.filter)
             // What failed has usually ended.
             if !tracker.connections.values.contains(where: filter.matches) { showsHistory = true }

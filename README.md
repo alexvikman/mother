@@ -219,7 +219,7 @@ When the screen has been locked or off for ten minutes or more, Mother shows wha
 - **Under load**: apps that send or receive so much that all others have to wait. Works without names.
 - **Web servers** that answer with errors. Only those without encryption can be read.
 - **VPN** handshakes that get no answer, for WireGuard and OpenVPN. Shown when there have been any.
-- **Unknown names**: at least 20 different names within a minute that do not exist. Malware guesses like that, but so can a wrong setting for search domains.
+- **Unknown names**: names that were looked up but do not exist. A few are normal, and macOS asks for some by itself to find printers. Mother warns at 20 different names within a minute. Malware guesses like that, but so can a wrong setting for search domains.
 - **Data in lookups**: at least 40 different names under one domain within an hour that are long and look made up. Data can be smuggled past firewalls like that. So do some security products.
 - **Known names**: connections to trackers and harmful sites, if the lists are on.
 - **What is new**: what Mother has told you about since it started.

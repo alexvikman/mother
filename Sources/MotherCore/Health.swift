@@ -168,11 +168,22 @@ extension ConnectionTracker {
             most = max(most, counts.count)
         }
         let names = Set(missing.map(\.answer.host)), isMany = most >= Self.manyGuesses
-        let places = !isMany ? [] : Dictionary(grouping: names, by: TargetResolver.baseDomain).sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+        let places = Dictionary(grouping: names, by: TargetResolver.baseDomain).sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+        // A few can be read one by one, with the latest first. Of many, what they have in common says more.
+        var latest: [String] = [], times: [String: Int] = [:]
+        for item in missing.reversed() {
+            if times[item.answer.host] == nil { latest.append(item.answer.host) }
+            times[item.answer.host, default: 0] += 1
+        }
+        let few = latest.map { Finding.Evidence(app: "", subject: $0, detail: (Self.isSearch($0) ? "macOS looks for shared services" : "No such name") + (times[$0]! > 1 ? " ×\(times[$0]!)" : ""), filter: "") }
         return Finding(title: "Unknown names", severity: isMany ? .warning : .good, verdict: isMany ? "Many" : "Normal",
-                       summary: names.isEmpty ? "All names that were looked up exist" : "\(Self.count(names.count, "name")) that \(names.count == 1 ? "does" : "do") not exist" + (isMany ? ", \(most) within a minute" : ""), window: window,
-                       evidence: places.map { .init(app: "", subject: $0.value.count == 1 ? $0.value[0] : "*.\($0.key)", detail: Self.count($0.value.count, "name"), filter: "") }, isOccasional: true)
+                       summary: names.isEmpty ? "All names that were looked up in the last \(window) exist" : "\(Self.count(names.count, "name")) that \(names.count == 1 ? "does" : "do") not exist" + (isMany ? ", \(most) within a minute" : ""), window: window,
+                       evidence: !isMany ? few : places.map { .init(app: "", subject: $0.value.count == 1 ? $0.value[0] : "*.\($0.key)", detail: Self.count($0.value.count, "name"), filter: "") }, isOccasional: true)
     }
+
+    /// Asked by macOS now and then, to find out if the network has a list of printers and the like. Few have.
+    static func isSearch(_ name: String) -> Bool { ["b.", "db.", "lb.", "r.", "dr."].contains { name.lowercased().hasPrefix($0 + "_dns-sd._udp.") } }
+
     private static let manyGuesses = 20
 
     private func conflictFinding(_ since: Double, _ window: String) -> Finding {

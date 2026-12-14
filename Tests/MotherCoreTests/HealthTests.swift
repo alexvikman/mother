@@ -244,6 +244,15 @@ import Testing
         #expect(finding(tracker(25, every: 1), "Unknown names")?.evidence.first?.subject == "*.evil.com")
         #expect(finding(tracker(25, every: 1), "Unknown names")?.severity == .warning)
         #expect(finding(tracker(25, every: 8), "Unknown names")?.severity == .good)
+        // A few are shown one by one, with the latest first, and say so when it is only macOS that asks.
+        var few = ConnectionTracker(step: 1)
+        #expect(finding(few, "Unknown names")?.summary == "All names that were looked up in the last 5 min exist")
+        for host in ["typo.se", "b._dns-sd._udp.localdomain", "typo.se", "b._dns-sd._udp.localdomain"] { few.handle(.dns(DNSAnswer(host: host, outcome: .notFound, latency: 1))) }
+        few.handle(.dns(DNSAnswer(host: "wrong.se", outcome: .notFound, latency: 1)))
+        let names = finding(few, "Unknown names")!
+        #expect(names.severity == .good && names.evidence.map(\.subject) == ["wrong.se", "b._dns-sd._udp.localdomain", "typo.se"])
+        #expect(names.evidence.map(\.detail) == ["No such name", "macOS looks for shared services ×2", "No such name ×2"])
+        #expect(Explanation.of(names, names.evidence[1])!.text.contains("Every Mac") && !Explanation.of(names, names.evidence[0])!.text.contains("Every Mac"))
         // The same name again and again is only one guess.
         var t = ConnectionTracker(step: 1)
         for _ in 0..<50 { t.handle(.dns(DNSAnswer(host: "a.se", outcome: .notFound, latency: 1))) }

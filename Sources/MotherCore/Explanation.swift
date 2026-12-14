@@ -201,10 +201,13 @@ public struct Explanation: Sendable, Equatable {
 
     /// A line in Health. Nil when there is nothing to say about it.
     public static func of(_ finding: Finding, _ item: Finding.Evidence?) -> Explanation? {
-        guard let (what, todo) = health[finding.title] else { return nil }
+        guard var (what, todo) = health[finding.title] else { return nil }
         let level: Level = finding.severity == .good ? .calm : finding.severity == .warning ? .look : .serious
         var seen = "\(finding.summary) (\(finding.window))."
         if let item { seen += " Here: \([item.app, item.subject, item.detail].filter { !$0.isEmpty }.map { Alert.tidy($0, 100) }.joined(separator: ", "))." }
+        if finding.title == "Unknown names", let item, ConnectionTracker.isSearch(item.subject) {
+            (what, todo) = ("macOS asks now and then whether the network has a list of printers and other shared services. Few networks have one, and then the answer is that there is no such name.", "Nothing. Every Mac does this.")
+        }
         // The texts are about when something is wrong, and must not sound as if it were when nothing is.
         return Explanation(title: finding.title, subject: finding.verdict, level: level, parts: [
             Part("What was seen", seen), Part(level == .calm && finding.evidence.isEmpty ? "What to look for" : "What it means", what),
