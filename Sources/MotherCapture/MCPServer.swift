@@ -167,10 +167,13 @@ private final class Watcher: @unchecked Sendable {
     deinit { timer?.cancel() }
 
     func answer(_ tool: String, _ arguments: [String: Any]) throws -> String {
-        let watch = lock.withLock {
-            Watch(tracker: tracker, listeners: capture.listeners, interfaces: interfaces.all, engine: capture.packets,
+        var watch = lock.withLock {
+            var watch = Watch(tracker: tracker, listeners: capture.listeners, interfaces: interfaces.all, engine: capture.packets,
                   source: "this MCP server, as Mother is not open. It only goes back to the first question, and has no names")
+            watch.readers = capture.packetReaders
+            return watch
         }
+        if tool == "security_check" { watch.protection = ProtectionReader.read() }
         return try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? .closed("Not included, as Mother is not open and cannot ask the user. Open Mother, and ask again") : .none)
     }
 }

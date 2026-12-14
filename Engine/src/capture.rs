@@ -4,7 +4,7 @@
 //! makes sure that it is Mother, opens the devices, gives up its rights for good, shuts itself in and only then looks at what
 //! strangers send.
 
-use crate::{analysis::Analysis, filter, identity::{self, Want}, sandbox};
+use crate::{analysis::Analysis, filter, identity::{self, Want}, sandbox, sockets};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, c_int, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Devices without an interface, for those that appear later, such as a VPN.
 const SPARES: usize = 4;
-/// How many can run at a time. macOS has 256 devices for all programs.
+/// How many of each kind can run at a time. macOS has 256 devices for all programs.
 const MOST: usize = 6;
 const BUFFER: u32 = 256 * 1024;
 
@@ -55,12 +55,22 @@ pub fn serve(owner: u32) -> io::Result<()> {
     let Some(want) = identity::let_in(0, folder, |number| say(&format!("question\t{number}")))? else {
         return say("stranger");
     };
-    if want != Want::Packets {
-        let key = identity::key(&want, folder, owner)?;
-        return say(&format!("key\t{}", key.map_or("none".into(), |k| identity::hex(&k))));
+    match want {
+        Want::Packets => {}
+        Want::Sockets => {
+            let _place = take_place("sockets.")?;
+            sockets::open()?;
+            give_up_rights()?;
+            sandbox::enter()?;
+            return sockets::run();
+        }
+        _ => {
+            let key = identity::key(&want, folder, owner)?;
+            return say(&format!("key\t{}", key.map_or("none".into(), |k| identity::hex(&k))));
+        }
     }
 
-    let _place = take_place()?;
+    let _place = take_place("")?;
     let (mut opened, mut spares) = (vec![], vec![]);
     for name in interfaces() {
         let device = open_device()?;
@@ -79,9 +89,9 @@ pub fn serve(owner: u32) -> io::Result<()> {
 }
 
 /// Held until the process ends. `/var/run` can only be written to by root, and is emptied when the Mac starts.
-fn take_place() -> io::Result<File> {
+fn take_place(kind: &str) -> io::Result<File> {
     for i in 0..MOST {
-        let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW).open(format!("/var/run/local.mother.engine.{i}"))?;
+        let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW).open(format!("/var/run/local.mother.engine.{kind}{i}"))?;
         if file.try_lock().is_ok() {
             return Ok(file);
         }
@@ -90,7 +100,7 @@ fn take_place() -> io::Result<File> {
 }
 
 /// Becomes `nobody`, who owns nothing and whom the user's other programs cannot look into.
-fn give_up_rights() -> io::Result<()> {
+pub fn give_up_rights() -> io::Result<()> {
     const NOBODY: u32 = -2i32 as u32;
     // SAFETY: plain calls. The group goes first, as changing it takes the rights that the user change gives up.
     unsafe {
@@ -250,7 +260,7 @@ fn records(mut b: &[u8], mut each: impl FnMut(&[u8])) {
 /// Waits until something can be read. Ends the process when Mother has hung up.
 ///
 /// Uses `select`, as `poll` does not support devices on macOS.
-fn ready(devices: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<RawFd>> {
+pub fn ready(devices: &[RawFd], timeout: Option<Duration>) -> io::Result<Vec<RawFd>> {
     let highest = devices.iter().copied().max().unwrap_or(0);
     if highest as usize >= libc::FD_SETSIZE {
         return Err(Error::other("too many open files"));

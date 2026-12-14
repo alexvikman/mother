@@ -47,19 +47,12 @@ fn apply(profile: &CStr) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::capture;
+    use crate::{capture, testing::alone};
     use std::fs::File;
     use std::io::{ErrorKind, Read};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::os::unix::net::UnixStream;
     use std::process::Command;
-
-    /// Runs one of the tests below in a process of its own, as there is no way out of the sandbox.
-    fn alone(name: &str) {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--ignored", "--nocapture"]).output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success() && text.contains("1 passed"), "{text}");
-    }
 
     #[test]
     fn keeps_everything_else_out() {

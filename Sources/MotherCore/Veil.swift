@@ -175,6 +175,12 @@ public struct Veil: Sendable {
         return new
     }
 
+    public mutating func cover(_ r: PacketReader) -> PacketReader {
+        var new = r
+        if !r.isMother { new.app = app(r.app); new.process = r.process == r.app ? new.app : app(r.process); new.path = "" }
+        return new
+    }
+
     /// Says what sort of thing it is, but not what.
     public mutating func cover(_ a: Alert) -> Alert {
         let title = switch a.kind {
@@ -188,6 +194,8 @@ public struct Veil: Sendable {
         case .wanted: "Something that one of your rules is about has happened"
         case .unusual: "An app uses the network more than usual"
         case .crowded: "An app slows down everything else"
+        case .packets: "An app has direct access to the network card"
+        case .protection: "A protection in macOS is lower than before"
         }
         return Alert(a.kind, title: title, text: "Privacy mode hides the rest.", app: app(a.app), subject: "Hidden", date: a.date)
     }

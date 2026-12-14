@@ -9,6 +9,13 @@ public struct KernelCapture {
 
     private let statistics: KernelStatistics
     private let engine: PacketEngine
+    private let system = SystemSockets()
+    private var merge = SocketMerge()
+    /// Programs with sockets that only the helper can see.
+    public private(set) var systemPrograms: Set<String> = []
+    private var access = PacketAccess(), lookedAtAccess = -Double.infinity
+    /// Programs that read or send packets straight through the network card, also those that have stopped. Nil when the kernel does not say.
+    public var packetReaders: [PacketReader]? { access.all }
     private var assembler: FlowAssembler
     private var annotator: Annotator
     /// When the databases of countries and owners were made. Nil when there is none.
@@ -36,7 +43,15 @@ public struct KernelCapture {
 
     /// `news` is added to what the packet engine says, for trying things out without it.
     public mutating func poll(adding news: [PacketNews] = []) -> [FlowEvent] {
-        let sockets = statistics.poll(), now = KernelStatistics.now
+        let now = KernelStatistics.now
+        // The helper is asked when it is known to let this Mother in.
+        if case .reading = engine.state { system.start(now) } else { system.stop() }
+        let sockets = merge.take(statistics.poll(), system.poll(now), time: now)
+        for r in sockets.readings where r.isSystem && !r.path.isEmpty && systemPrograms.count < 5000 { systemPrograms.insert(r.path) }
+        if now - lookedAtAccess > 0.9 {
+            lookedAtAccess = now
+            access.look(Date().timeIntervalSince1970)
+        }
         if now - askedForResolvers > 5 {
             askedForResolvers = now
             annotator.resolvers = Self.resolvers()
@@ -108,6 +123,8 @@ public struct KernelCapture {
     public mutating func readInterfaces() -> [InterfaceReading] { reader.read() }
 
     public var packets: PacketEngine.State { engine.state }
+    /// Whether programs of macOS itself, and those that run with all rights, can be seen.
+    public var seesSystem: Bool { system.isWatching }
     public var hasHelper: Bool { engine.isInstalled }
     /// For when Mother starts: asks for the password at once if it is needed and has not been refused.
     public func offerHelper() { engine.offer() }

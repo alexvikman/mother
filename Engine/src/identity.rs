@@ -33,6 +33,8 @@ pub type Key = [u8; 32];
 #[derive(Debug, PartialEq)]
 pub enum Want {
     Packets,
+    /// Every socket on the Mac, also those of the system.
+    Sockets,
     /// The key to the history, if there is one.
     Key,
     /// A key that Mother has used so far, to be kept here from now on.
@@ -131,6 +133,7 @@ fn answer(line: &str, number: &str) -> Option<(Want, [u32; 3], Option<Proof>)> {
     }
     let want = match (want, key) {
         ("packets", "-") => Want::Packets,
+        ("sockets", "-") => Want::Sockets,
         ("key", "-") => Want::Key,
         ("renew", "-") => Want::Renew,
         ("keep", key) => Want::Keep(unhex(key)?),

@@ -79,7 +79,7 @@ public final class PacketEngine: Sendable {
         }
         hangUp(.asking)
         Helper.runAsRoot(Helper.install, [source.path, description, checksum, "\(build) \(Fingerprint.version)"],
-                         prompt: before == .stranger ? "Mother wants to install its helper again, as it only talks to the copy of Mother that installed it." : "Mother wants to install a helper that reads the names of the servers your apps connect to. Without it, Mother shows addresses instead.") { [weak self] outcome in
+                         prompt: before == .stranger ? "Mother wants to install its helper again, as it only talks to the copy of Mother that installed it." : "Mother wants to install a helper that reads the names of the servers your apps connect to, and sees what macOS itself does on the network. Without it, Mother shows addresses, and only your own programs.") { [weak self] outcome in
             switch outcome {
             case .done:
                 Helper.declined = nil

@@ -77,7 +77,7 @@ import Testing
         #expect(good.level == .calm && good.parts[1].title == "What to look for")
         let names = Explanation.of(Finding(title: "Unknown names", severity: .good, verdict: "Normal", summary: "", window: "", evidence: []), nil)!
         #expect(names.parts[2].text.components(separatedBy: "Nothing").count == 2)
-        for title in ["VPN", "Known names", "Data in lookups", "Interfaces"] {
+        for title in ["VPN", "Known names", "Data in lookups", "Interfaces", "Protection"] {
             #expect(Explanation.of(Finding(title: title, severity: .warning, verdict: "", summary: "", window: "", evidence: []), nil) != nil, "\(title)")
         }
         for kind in Alert.Kind.allCases {

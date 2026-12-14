@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that the user may want to know at once.
 public struct Alert: Sendable, Equatable {
-    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual, crowded }
+    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual, crowded, packets, protection }
     public let kind: Kind
     public let title: String, text: String
     /// For one line in a list: which app, if any, and what it is about.
@@ -30,11 +30,13 @@ public struct Alert: Sendable, Equatable {
 
 /// Something that is the same from one time to the next, so that a new one stands out.
 public struct Seen: Sendable, Hashable {
-    public enum Kind: String, Sendable { case port, device, server, proxy }
+    public enum Kind: String, Sendable { case port, device, server, proxy, packets, protection }
     public let kind: Kind
     /// Where it belongs, such as one network. What is new in one place may be old in another.
     public let scope: String
     public let value: String
+    /// The scope for what only the helper can see.
+    public static let system = "system"
     public init(_ kind: Kind, _ scope: String, _ value: String) { self.kind = kind; self.scope = scope; self.value = value }
 }
 
@@ -49,7 +51,7 @@ public struct Novelty: Sendable {
     /// Someone on the network can make up as many devices as they like.
     static let mostInScope = 1000
     /// How long a place has to have been known, in seconds. Settings are there from the start. Devices and ports come and go.
-    static func patience(_ kind: Seen.Kind) -> Double { kind == .server || kind == .proxy ? 3600 : 86400 }
+    static func patience(_ kind: Seen.Kind) -> Double { [.server, .proxy, .protection].contains(kind) ? 3600 : 86400 }
 
     public init() {}
 
@@ -83,6 +85,11 @@ public struct Novelty: Sendable {
         return !item.value.isEmpty && date - start >= Self.patience(item.kind)
     }
 
+    /// Whether it has been known for long enough to tell what is new there.
+    public func isSettled(_ kind: Seen.Kind, _ scope: String, at date: Double) -> Bool {
+        since[Scope(kind: kind, name: scope)].map { date - $0 >= Self.patience(kind) } ?? false
+    }
+
     public mutating func takeUnsaved() -> [Seen] {
         defer { unsaved.removeAll() }
         return unsaved
@@ -94,7 +101,8 @@ extension Listener {
     /// opened for each lookup and call, so they say little.
     public var mark: Seen? {
         guard transport == .tcp, reach != .thisMac else { return nil }
-        return Seen(.port, "", "\(app)\t\(port >= 49152 ? "any" : "\(port)")")
+        // Those of the system came into sight later than the others, and were not new then.
+        return Seen(.port, isSystem ? Seen.system : "", "\(app)\t\(port >= 49152 ? "any" : "\(port)")")
     }
 
     /// macOS opens ports by itself for AirPlay, Handoff and the like. Those that let someone sign in are another matter.
@@ -130,8 +138,8 @@ extension Alert {
     /// For Health. Nil when nothing has happened.
     public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
         guard !alerts.isEmpty else { return nil }
-        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual, .crowded].contains($0.kind) }
-        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount"), (.crowded, "slowdown")]
+        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual, .crowded, .packets, .protection].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount"), (.crowded, "slowdown"), (.packets, "packet reader"), (.protection, "lowered protection")]
         let parts = names.compactMap { kind, name in
             let n = alerts.count { $0.kind == kind }
             return n == 0 ? nil : "\(n) \(name)\(n == 1 || kind == .wanted ? "" : "s")"
@@ -152,6 +160,8 @@ extension Alert {
         case .wanted: "Asked for"
         case .unusual: "More than usual"
         case .crowded: "Others wait"
+        case .packets: "Reads packets"
+        case .protection: "Lowered"
         }
     }
 }

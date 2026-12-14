@@ -144,10 +144,10 @@ m.keyStatus = "For URLhaus and ThreatFox."
             set(\.isAsking, state == .asking || state == .starting)
             if case .reading = state { set(\.helperIsReading, true) } else { set(\.helperIsReading, false) }
             let words = switch state {
-            case .off: "Off. Mother shows addresses instead of names."
+            case .off: "Off. Mother shows addresses instead of names, and only your own programs."
             case .asking: "Waiting for the password…"
             case .starting: "Connecting…"
-            case .reading: "On. Names, DNS and encryption are shown."
+            case .reading: monitor.seesSystem ? "On. Names, DNS and encryption are shown, and what macOS itself does." : "On. Names, DNS and encryption are shown, but only for your own programs."
             case .outdated: "The helper is of another version than this Mother."
             case .stranger: "The helper was installed by another copy of Mother, and does not talk to this one."
             case .failed(let reason): reason
@@ -392,9 +392,9 @@ struct SettingsView: View {
 
     @ViewBuilder private var notifications: some View {
         Section("Notifications") {
-            topic(.apps, "New and changed apps, and open ports", "When a program uses the network for the first time, is signed by someone else than before, or lets others connect to it.")
+            topic(.apps, "New and changed apps, and open ports", "When a program uses the network for the first time, is signed by someone else than before, lets others connect to it, or goes straight to the network card.")
             topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper, under Names.")
-            topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
+            topic(.settings, "Changed proxy, name servers or protection", "When what this Mac sends starts to go through someone else, or macOS itself is less protected than before.")
             topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites, under Trackers.")
             topic(.unusual, "Unusual amounts", "When an app sends or receives far more in a day than it has before. Needs a few days of history to know what is usual.")
             topic(.crowded, "Slow connection", "When an app sends or receives so much that all others have to wait.")

@@ -8,17 +8,19 @@ public struct Listener: Sendable, Identifiable, Equatable {
     public let transport: Transport
     public let port: UInt16
     public let reach: Reach
+    /// Only the helper can see it.
+    public let isSystem: Bool
     /// Seconds since it was opened, when it was last read.
     public var age: Double
 
     init?(_ r: SocketReading) {
         guard r.remoteIP.isEmpty, r.localPort > 0, r.state == .listen || r.transport == .udp else { return nil }
-        id = r.id; app = r.app; process = r.process; path = r.path; pid = r.pid; transport = r.transport; port = r.localPort; age = r.age
+        id = r.id; app = r.app; process = r.process; path = r.path; pid = r.pid; transport = r.transport; port = r.localPort; age = r.age; isSystem = r.isSystem
         reach = r.localIP.hasPrefix("127.") || r.localIP == "::1" ? .thisMac : r.localIP.isEmpty ? .everyone : .address(r.localIP)
     }
 
     private init(_ old: Listener, _ app: String, _ process: String, _ reach: Reach) {
-        id = old.id; pid = old.pid; transport = old.transport; port = old.port; age = old.age; path = ""
+        id = old.id; pid = old.pid; transport = old.transport; port = old.port; age = old.age; isSystem = old.isSystem; path = ""
         self.app = app; self.process = process; self.reach = reach
     }
     /// The same with other names, and without saying where the program is.

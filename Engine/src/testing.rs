@@ -1,6 +1,13 @@
-//! Makes packets for tests.
+//! Makes packets for tests, and runs those that cannot be run among others.
 
 use std::net::IpAddr;
+
+/// Runs an ignored test in a process of its own, as there is no way out of the sandbox.
+pub fn alone(name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--ignored", "--nocapture"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && text.contains("1 passed"), "{text}");
+}
 
 pub const ACK: u8 = 0x10;
 pub const PUSH: u8 = 0x18;

@@ -48,6 +48,7 @@ What follows from that:
 - Destinations are addresses until names are turned on, see below.
 - Protocols are guessed from the port until names are turned on.
 - A connection that was never answered is "Timed out" after three seconds and "Not connected" before that, as apps often try several addresses and drop the slower ones. Refused and reset connections can only be told apart with names turned on.
+- macOS only shows Mother what your own programs do. What macOS itself does, and programs that run with all rights, can only be seen with the helper, see below.
 - Traffic within the Mac itself is left out.
 - Traffic through a VPN app shows up twice: once for the app that sends it and once for the VPN.
 - `NetworkStatistics` is a private framework. It may change with macOS, and rules out the App Store.
@@ -63,6 +64,7 @@ The helper is `mother-engine`, written in Rust:
 - By then it has also shut itself in a sandbox. Someone who takes it over with a packet can read no files, open no connections, start no programs and reach no services. All that is allowed is to read the network, ask which interfaces there are and write to Mother. If the sandbox does not work, the helper stops.
 - When it is installed, root copies only what is in the file, not the rights that someone may have put on it, and checks that it is the one that Mother asked for, in case another program changes it while you type the password.
 - It only talks to the Mother that installed it, and to newer releases signed with Mother's key. Mother gets names and facts about connections, never the packets.
+- A second process of the same helper tells which sockets there are on the whole Mac, also those of macOS itself, of programs that run as root and of other users. The kernel decides who may know when someone connects to its statistics, so the process starts as root, connects, and then gives up its rights and shuts itself in like the first. It never reads a packet. Without it, a program that runs as root can have a port open that Mother does not show.
 
 **Remove…** in Settings takes it away, which also needs the password. A Mother that needs a newer helper asks for the password when it starts, and so does one that you have built yourself, as the helper does not know it. To remove the helper by hand, and with it the key to the saved history:
 
@@ -95,6 +97,16 @@ Details also tells how the two ends agreed on the keys, read from the first pack
 ### Who opened a connection
 
 Details tells whether this Mac or the other side opened a TCP connection, and `←` in the table marks those that the other side opened. With names on, it is read from the first packets. Otherwise, and for connections that were open before Mother started, it is worked out from which ports are open on this Mac, which is right except for a few programs that use the same port both ways. Once a connection is marked as opened by the other side it stays so, as a false alarm is better than a visitor that slips by. UDP has no beginning, so nothing is said about it.
+
+### Programs that need no connection
+
+A program with administrator rights can read all that passes the network card, and send packets of its own making, without a port or a connection. Wireshark, `tcpdump` and `nmap` do that, as do some VPNs and virtual machines, and a back door can wait for orders like that. macOS keeps a list of those that have the card open, which Mother reads once a second, with or without the helper. Sockets shows who they are, which interfaces they listen to and how many packets they have sent. Mother's own helper is among them.
+
+What cannot be seen is where such packets go, programs that were done in less than a second, and the older raw sockets that `ping` and the like can use.
+
+### If the kernel itself has been taken over
+
+Mother gets all it knows from the kernel. Someone who controls that can hide from every program on the Mac, so only something outside it, such as the router, could tell. What Mother can do is to look at the locks: System Integrity Protection, the seal on the system disk, startup security, the settings the kernel was started with and whether extensions from others than Apple are loaded. Health shows them under **Protection**, and the security check tells assistants.
 
 ### Countries and owners
 
@@ -141,6 +153,8 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **A program uses the network for the first time**, or has not used it for as long as history is kept. An app that has been updated or moved is not new if its maker is the same. Parts of macOS are left out, except shells and the like.
 - **A program is signed by someone else than before**, or is no longer signed. An update from the same maker says nothing, and neither does a program that was never signed by a known maker. Mother looks twice, half a minute apart, so that an update under way is not mistaken for this.
 - **A program opens a port** for TCP that others on the network can reach.
+- **A program goes straight to the network card**, see below. Parts of macOS are left out.
+- **macOS is less protected than before**, such as when System Integrity Protection has been turned off, or someone else's extension runs in the kernel.
 - **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only tells about those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
 - **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
 - **Something contacts a harmful site**, if the lists are on.
@@ -149,7 +163,7 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **An app slows down everything else**, see below.
 - **One of your own rules is met**, see below.
 
-Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports and each new network, and for an hour with name servers and proxies. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
+Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports, readers of packets and each new network, and for an hour with name servers, proxies and protection. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
 
 ### In plain words
 
@@ -223,6 +237,7 @@ When the screen has been locked or off for ten minutes or more, Mother shows wha
 - **Data in lookups**: at least 40 different names under one domain within an hour that are long and look made up. Data can be smuggled past firewalls like that. So do some security products.
 - **Known names**: connections to trackers and harmful sites, if the lists are on.
 - **What is new**: what Mother has told you about since it started.
+- **Protection**: what keeps the kernel from being changed, see below. Works without names.
 - **Local network**: two devices that take the same address from each other within a minute. It can be a wrong setting, or someone who pretends to be the router to listen in. Only for IPv4.
 
 ## Privacy mode
@@ -310,7 +325,7 @@ Any assistant that can start a local MCP server over stdio can use Mother, if it
 | `network_overview` | What is going on: busiest apps, countries, owners, interfaces and health, what is new, other devices and how much each network has been used |
 | `list_connections` | Connections, open and ended, with the same filter as in the app |
 | `inspect_program` | One program: signature, what started it, whether it starts by itself, where it connects and how regularly |
-| `list_open_ports` | Who can be reached, by whom |
+| `list_open_ports` | Who can be reached, by whom, and which programs go straight to the network card |
 | `dns_lookups` | Names that have been looked up |
 | `list_rules` | Your own rules, and how often they have been met today |
 | `try_rule` | What a rule would have done with what is saved |
@@ -351,7 +366,7 @@ The check looks for things that back doors tend to have in common: programs that
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | What was received and sent, connections opened and closed, latency and what was sent again, over a minute, ten minutes, an hour, a day, 7 days or 30 days. Down and up have a scale each, as one is often much larger than the other. Below are the apps, kinds and sites behind it. Click a bar or drag over several to choose a period, and click an app, a kind or a site to see only that. What is longer than an hour comes from the history |
 | `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers, data in lookups and address conflicts |
-| `6` | Sockets | Ports that programs on this Mac have open, and who can reach them |
+| `6` | Sockets | Ports that programs on this Mac have open, and who can reach them. Those of macOS itself need the helper. Also programs that read all traffic |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
 | `9` | Rules | Your own rules: what each is about, how often it has been met today and what it would have done so far |

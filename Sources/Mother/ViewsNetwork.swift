@@ -61,13 +61,15 @@ extension Monitor {
         }.filter { seen.insert(Same(pid: $0.pid, port: $0.port, transport: $0.transport, reach: $0.reach)).inserted }
         rows = list.map { .listener($0.id) }
         let open = list.filter { $0.reach != .thisMac }.count
-        heading("Open ports", area.x, area.y, note: "\(open) open to the network unless a firewall stops it, \(list.count - open) only to this Mac")
+        heading("Open ports", area.x, area.y, note: "\(open) open to the network unless a firewall stops it, \(list.count - open) only to this Mac\(seesSystem ? "" : ". Those of macOS itself need the helper")")
         var users: [String: Int] = [:]
         for c in tracker.openConnections { users["\(c.flow.pid) \(c.flow.transport) \(c.flow.localPort)", default: 0] += 1 }
         let columns = [Column(title: "Port", width: 50, right: true), Column(title: "Protocol", width: 120), Column(title: "App", width: 150),
                        Column(title: "Process", width: 170), Column(title: "PID", width: 50, right: true), Column(title: "Open to"),
                        Column(title: "In use", width: 50, right: true), Column(title: "Open for", width: 90, right: true)]
-        drawList(Rect(x: area.x, y: area.y + 26, w: area.w - 10, h: area.h - 26), columns, count: list.count, selected: selectedRow,
+        let below = heightOfReaders(in: area)
+        drawReaders(Rect(x: area.x, y: area.bottom - below, w: area.w - 10, h: below))
+        drawList(Rect(x: area.x, y: area.y + 26, w: area.w - 10, h: area.h - 26 - below), columns, count: list.count, selected: selectedRow,
                  hit: { .listener(list[$0].id) }) { i in
             let l = list[i], isLocal = l.reach == .thisMac, main = isLocal ? Palette.secondary : Palette.primary
             let guess = AppProtocol(guessedFrom: l.port, l.transport)
@@ -77,9 +79,34 @@ extension Monitor {
             case .address(let ip): ("The network, on \(ip)", Palette.primary)
             }
             let count = users["\(l.pid) \(l.transport) \(l.port)"] ?? 0
+            // launchd keeps ports open for services that are not running.
+            let process = l.pid == 1 ? SecurityCheck.remoteAccess[l.port] ?? "" : l.process == l.app ? "" : l.process
             return [("\(l.port)", main), (guess == .unknown ? l.transport.rawValue : "\(l.transport.rawValue) · \(guess.rawValue)", Palette.secondary),
-                    (l.app, main), (l.process == l.app ? "" : l.process, Palette.tertiary), ("\(l.pid)", Palette.secondary), reach,
+                    (l.app, main), (process, Palette.tertiary), ("\(l.pid)", Palette.secondary), reach,
                     (count == 0 ? "–" : "\(count)", count == 0 ? Palette.tertiary : Palette.green), (Format.duration(l.age), Palette.secondary)]
+        }
+    }
+
+    /// The latest few, as only those that examine networks do this often.
+    private static let mostReaders = 4
+
+    private func heightOfReaders(in area: Rect) -> Float {
+        guard let count = packetReaders?.count, area.h > 300 else { return 0 }
+        return count == 0 ? 40 : 71 + Float(min(count, Self.mostReaders)) * Self.rowHeight
+    }
+
+    /// Programs that need no port, as they read all that passes.
+    private func drawReaders(_ r: Rect) {
+        guard r.h > 0, let all = packetReaders else { return }
+        let others = all.filter { !$0.isMother && $0.isOpen }.count
+        heading("Straight to the network card", r.x, r.y + 16, note: others == 0 ? "No other program than Mother reads all traffic now" : "\(others) other \(others == 1 ? "program" : "programs") can read all traffic now")
+        guard !all.isEmpty else { return }
+        let columns = [Column(title: "App", width: 206), Column(title: "Process", width: 150), Column(title: "PID", width: 50, right: true), Column(title: "Listens on"),
+                       Column(title: "Packets sent", width: 90, right: true), Column(title: "First seen", width: 110, right: true)]
+        drawList(Rect(x: r.x, y: r.y + 42, w: r.w, h: r.bottom - r.y - 42), columns, count: min(all.count, Self.mostReaders), isMain: false, hit: { _ in nil }) { i in
+            let item = all[i], color = item.isMother || !item.isOpen ? Palette.secondary : Palette.amber
+            return [(item.app, color), (item.process == item.app || item.isMother ? "" : item.process, Palette.tertiary), ("\(item.pid)", Palette.secondary),
+                    (item.isOpen ? item.places : "Has stopped", Palette.secondary), (item.sent == 0 ? "–" : "\(item.sent)", item.sent == 0 ? Palette.tertiary : Palette.amber), (Self.clock(item.first), Palette.secondary)]
         }
     }
 

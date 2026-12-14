@@ -169,11 +169,13 @@ public struct SecurityCheck {
     public let past: [Contact]
     /// Also from before.
     public let pastLookups: [DNSAnswer]
+    /// Those that go straight to the network card, and how well the kernel is protected. Nil when it is not known.
+    public let readers: [PacketReader], protection: Protection?
     /// By path and process id. The id is 0 for what is not running.
     public let facts: (String, Int32) -> ProgramFacts
 
-    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], past: [Contact] = [], pastLookups: [DNSAnswer] = [], facts: @escaping (String, Int32) -> ProgramFacts) {
-        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.past = past; self.pastLookups = pastLookups; self.facts = facts
+    public init(tracker: ConnectionTracker, listeners: [Listener], startup: [StartupItem], past: [Contact] = [], pastLookups: [DNSAnswer] = [], readers: [PacketReader] = [], protection: Protection? = nil, facts: @escaping (String, Int32) -> ProgramFacts) {
+        self.tracker = tracker; self.listeners = listeners; self.startup = startup; self.past = past; self.pastLookups = pastLookups; self.readers = readers; self.protection = protection; self.facts = facts
     }
 
     // MARK: - Kinds of programs
@@ -187,7 +189,7 @@ public struct SecurityCheck {
     /// Where Mother's own helper is. Others can use its name, but only an administrator can put something here.
     static let helper = (label: "local.mother.engine", file: "/Library/LaunchDaemons/local.mother.engine.plist", program: "/Library/PrivilegedHelperTools/local.mother.engine")
     /// Ports that macOS opens for controlling the Mac or reading its files.
-    static let remoteAccess: [UInt16: String] = [22: "Remote Login (SSH)", 5900: "Screen Sharing", 3283: "Remote Management", 445: "File Sharing", 548: "File Sharing (AFP)", 3031: "Remote Apple Events"]
+    public static let remoteAccess: [UInt16: String] = [22: "Remote Login (SSH)", 5900: "Screen Sharing", 3283: "Remote Management", 445: "File Sharing", 548: "File Sharing (AFP)", 3031: "Remote Apple Events"]
     /// Where tools for taking over computers listen unless told otherwise, and where Tor and IRC are.
     static let oddPorts: Set<UInt16> = [1337, 4444, 4445, 5555, 6660, 6661, 6662, 6663, 6664, 6665, 6666, 6667, 6668, 6669, 6697, 9001, 9030, 9050, 12345, 31337]
 
@@ -268,8 +270,10 @@ public struct SecurityCheck {
         var signs: [Sign] = []
         for program in programs.values { signs += look(at: program) }
         signs += startup.filter { wanted == nil || $0.program == wanted }.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
+        // Run many times, it is still the same program.
+        for group in Dictionary(grouping: readers.filter { !$0.isMother && (wanted == nil || wanted == key($0.path, $0.process)) }, by: { key($0.path, $0.process) }).values { signs.append(look(at: group)) }
         guard wanted == nil else { return signs.sorted { ($1.level, $0.title) < ($0.level, $1.title) } }
-        signs += lookups()
+        signs += lookups() + (protection?.signs ?? [])
         for conflict in Dictionary(tracker.conflicts.map { ($0.conflict.ip, $0.conflict) }, uniquingKeysWith: { $1 }).values {
             signs.append(Sign(level: .medium, title: "Two devices use the same address on the local network", app: "", path: "", evidence: ["\(conflict.ip): \(conflict.devices.joined(separator: " and "))"],
                               meaning: "Someone who wants to listen in pretends to be the router like this. A wrong setting in the network, or a device that answers for one that sleeps, looks the same. Compare with the router's address."))
@@ -379,6 +383,19 @@ public struct SecurityCheck {
                 "A back door can wait for its owner like this. So do development servers, file sharing and apps that talk to your phone.")
         }
         return signs
+    }
+
+    /// One program that goes straight to the network card, each time it has done so.
+    private func look(at group: [PacketReader]) -> Sign {
+        let r = group.last { $0.isOpen } ?? group[0], f = facts(r.path, r.isOpen ? r.pid : 0), kind = Self.kind(r.process), sent = group.reduce(0) { $0 + $1.sent }
+        let isKnown = f.signature.isTrusted && !Self.shells.contains(kind) && !Self.interpreters.contains(kind) && !r.path.isEmpty
+        var evidence = [r.isOpen ? "Listens on \(r.places)" : "Has stopped", "Signature: \(f.signature.description)"]
+        if sent > 0 { evidence.append("Has sent \(sent) \(sent == 1 ? "packet" : "packets") that do not show up as connections. Where to is not known") }
+        if r.path.isEmpty { evidence.append("The program that opened it is gone, but something still uses it") }
+        if !f.script.isEmpty { evidence.append("Runs \(f.script)") }
+        if !f.ancestors.isEmpty { evidence.append("Started by \(f.ancestors.joined(separator: " < "))") }
+        return Sign(level: isKnown ? .low : sent > 0 && !Self.homebrew(r.path) ? .high : .medium, title: "Goes straight to the network card", app: r.app, path: r.path, evidence: evidence,
+                    meaning: "It can read what all programs send and receive, apart from what is encrypted, and needs no open port to take orders. It takes administrator rights. Tools for examining networks, some VPNs, virtual machines and parts of macOS do this.")
     }
 
     private func look(at item: StartupItem, isOnline: Bool) -> Sign? {

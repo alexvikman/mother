@@ -92,7 +92,7 @@ import Testing
 
     @Test func coversWhatIsBesideTheTracker() {
         var veil = Veil()
-        for kind in [Alert.Kind.app, .changed, .port, .device, .settings, .harmful, .limit, .wanted, .unusual, .crowded] {
+        for kind in [Alert.Kind.app, .changed, .port, .device, .settings, .harmful, .limit, .wanted, .unusual, .crowded, .packets, .protection] {
             #expect(leaks(veil.cover(Alert(kind, title: "Dropbox", text: "Alexander", app: "Dropbox", subject: "acme.com", filter: "app:dropbox", date: 1))) == [])
         }
         var interfaces = InterfaceTracker(step: 1), reading = InterfaceReading(name: "utun4", title: "Acme VPN")

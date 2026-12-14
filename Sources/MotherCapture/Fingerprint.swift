@@ -47,13 +47,14 @@ enum Fingerprint {
 
 /// What Mother says to the helper, and keeps there.
 enum HelperDoor {
-    enum Want: Equatable { case packets, key, keep(Data), renew }
+    enum Want: Equatable { case packets, sockets, key, keep(Data), renew }
 
     /// The answer to the helper's question. Nobody else can give it, as the kernel tells the helper which program did.
     static func answer(_ number: String, _ want: Want, version: String = Fingerprint.version, proof: String? = Fingerprint.Proof.saved(for: Fingerprint.version)) -> String? {
         guard number.count == 32, number.allSatisfy(\.isHexDigit) else { return nil }
         let (verb, key) = switch want {
         case .packets: ("packets", "-")
+        case .sockets: ("sockets", "-")
         case .key: ("key", "-")
         case .keep(let key): ("keep", Fingerprint.hex(Array(key)))
         case .renew: ("renew", "-")

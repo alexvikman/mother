@@ -7,6 +7,10 @@ public struct Watch: Sendable {
     public var listeners: [Listener]
     public var interfaces: [InterfaceSummary]
     public var engine: PacketEngine.State
+    /// Whether programs of macOS itself, and those that run with all rights, are among what is known.
+    public var seesSystem = false
+    /// Those that go straight to the network card, and how well the kernel is protected. Nil when it is not known.
+    public var readers: [PacketReader]?, protection: Protection?
     /// Who has been watching, as the one asking needs to know how far back it goes.
     public var source: String
     /// What has been new since Mother was opened, who else is on the network, and how much each network has been used this month.
@@ -83,7 +87,7 @@ public final class Inquiry {
              description: "Everything known about one app or process: file, signature, what started it, whether it starts by itself, where it connects and how regularly, and its open ports. Looks at all that is saved, also for programs that have been deleted.",
              parameters: [("name", "string", "Name of the app or process, or part of it."), ("pid", "integer", "Process id, instead of a name.")]),
         Tool(name: "list_open_ports", title: "List open ports",
-             description: "Ports that programs on this Mac have open, who can reach them and who signed the program."),
+             description: "Ports that programs on this Mac have open, who can reach them and who signed the program. Also programs that read or send packets straight through the network card, without a port."),
         Tool(name: "dns_lookups", title: "List DNS lookups",
              description: "Names that have been looked up: the latest, the most common and those that failed. It is not known which app asked. The last 24 hours unless told otherwise, and up to 30 days back. Needs Mother's helper.",
              parameters: [("contains", "string", "Only names with this in them."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
@@ -165,7 +169,7 @@ public final class Inquiry {
         case "list_connections": try connections(w, arguments, past.reader)
         case "history": try history(w, arguments, past)
         case "inspect_program": try inspect(w, arguments, past.reader)
-        case "list_open_ports": ["ports": ports(w.listeners)]
+        case "list_open_ports": listening(w)
         case "dns_lookups": try lookups(w, arguments, past.reader)
         case "list_rules": try rules(w)
         case "try_rule": try attempt(w, arguments, past.reader)
@@ -184,6 +188,7 @@ public final class Inquiry {
         default: "Mother's helper is not running, so domain names, DNS and encryption are not known. Open Mother and choose Show names… to turn it on"
         }
         var o: Object = ["by": w.source, "since": Self.time(w.tracker.since), "seconds": Int(w.tracker.date - w.tracker.since), "names": names]
+        if !w.seesSystem { o["not_seen"] = Self.unseen }
         switch past {
         case .open(let reader): o["history"] = reader.since.map { "Also what was saved earlier, from \(Self.time($0)). Only while Mother was open" } ?? "Nothing has been saved yet"
         case .closed(let reason): o["history"] = reason
@@ -191,6 +196,8 @@ public final class Inquiry {
         }
         return o
     }
+
+    static let unseen = "Open ports and connections of macOS itself and of programs that run as root, as only Mother's helper can see them. Do not say that there are none"
 
     /// The period asked for, in seconds since 1970.
     private func period(_ arguments: [String: Any], _ w: Watch, days: Double) throws -> ClosedRange<Double> {
@@ -233,15 +240,19 @@ public final class Inquiry {
         var asked: [DNSAnswer] = []
         // A tunnel is busy, so the latest day says enough.
         try reader?.lookups(from: w.tracker.date - 86400, to: w.tracker.date) { _, answer in asked.append(answer); return asked.count < 50_000 }
-        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, pastLookups: asked, facts: try facts(reader)).run()
+        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, pastLookups: asked, readers: w.readers ?? [], protection: w.protection, facts: try facts(reader)).run()
         let programs = Set(watched.map(\.flow.path) + past.map(\.flow.path)).union(w.listeners.map(\.path))
         var cannot = [
             (reader == nil ? "Anything before watching started, and anything" : "Anything older than what is saved, and anything") + " that happened while Mother was not open",
             "Programs that do not use the network and do not start by themselves",
             "Login items, cron jobs, configuration profiles and browser extensions",
             "The contents of encrypted traffic, such as what a trusted app like a browser sends",
-            "Malware with control over the kernel, which can hide from every program on the Mac",
+            "Malware with control over the kernel, which can hide from every program on the Mac. Whether the kernel is protected is checked, but one that has been taken over can lie about that too",
+            "Where packets go that a program sends straight through the network card. That a program does so is seen",
         ]
+        if w.readers == nil { cannot.append("Which programs read packets straight from the network card, as macOS does not say") }
+        if w.protection == nil { cannot.append("Whether the protections of the kernel are on") }
+        if !w.seesSystem { cannot.insert(Self.unseen, at: 0) }
         if case .reading = w.engine {} else { cannot.insert("Domain names and DNS, as Mother's helper is not running", at: 0) }
         return [
             "signs": signs.map { s -> Object in
@@ -512,6 +523,15 @@ public final class Inquiry {
         if let changed = f.changed { o["file_changed"] = Self.time(changed) }
         if let place = SecurityCheck.oddPlace(f.path) { o["note"] = "Runs from \(place)" }
         return o
+    }
+
+    private func listening(_ w: Watch) -> Object {
+        var answer: Object = ["ports": ports(w.listeners)]
+        answer["straight_to_the_network_card"] = w.readers?.prefix(50).map { r -> Object in
+            ["app": r.app, "process": r.process, "pid": Int(r.pid), "listens_on": r.interfaces, "packets_sent": r.sent, "is_open": r.isOpen, "first_seen": Self.time(r.first),
+             "signed_by": inspector.facts(r.path, 0).signature.description, "is_mothers_own_helper": r.isMother]
+        }
+        return answer
     }
 
     private func ports(_ listeners: [Listener]) -> [Object] {

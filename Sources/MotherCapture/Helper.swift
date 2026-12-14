@@ -121,7 +121,7 @@ enum Helper {
 
     static let remove = """
         /bin/launchctl bootout system/\(label) 2>/dev/null
-        /bin/rm -f "\(program)" "\(settings)" "\(socket)" /var/run/\(label).[0-9]
+        /bin/rm -f "\(program)" "\(settings)" "\(socket)" /var/run/\(label).[0-9] /var/run/\(label).sockets.[0-9]
         /bin/rm -rf "\(folder)"
         """
 

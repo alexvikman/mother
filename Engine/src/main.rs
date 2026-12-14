@@ -1,4 +1,4 @@
-//! Reads the few packets that tell what connections are about, and reports to Mother.
+//! Reads the few packets that tell what connections are about, and which sockets the system has, and reports to Mother.
 //!
 //!     mother-engine serve <user id>   started by launchd when Mother connects
 
@@ -11,6 +11,7 @@ mod packet;
 mod protocols;
 mod quic;
 mod sandbox;
+mod sockets;
 #[cfg(test)]
 mod testing;
 mod tls;

@@ -1,0 +1,113 @@
+import Foundation
+
+/// A program that reads or sends packets straight through the network card, without a connection of its own. It takes administrator rights, and
+/// can see what all other programs send and receive.
+public struct PacketReader: Sendable, Equatable {
+    public var app: String, process: String, path: String
+    public let pid: Int32
+    /// Those it listens to now. Empty when it has opened the way in but not chosen any.
+    public var interfaces: [String] = []
+    /// How many packets it has sent past the ordinary connections. Where they went is not known.
+    public var sent: UInt64 = 0
+    /// When it was first and last seen, in seconds since 1970.
+    public var first: Double, last: Double
+    public var isOpen = true
+
+    public init(app: String, process: String, path: String, pid: Int32, date: Double) {
+        self.app = app; self.process = process; self.path = path; self.pid = pid; first = date; last = date
+    }
+
+    /// Only an administrator can put something where the helper is.
+    public var isMother: Bool { path == SecurityCheck.helper.program }
+    public var mark: Seen? { isMother ? nil : Seen(.packets, "", path.isEmpty ? process : path) }
+    /// Parts of macOS ask for an address or look for other devices like this. The tools that come with it are for whoever runs them.
+    public func isWorthTelling(_ signature: Signature) -> Bool { signature != .apple || path.hasPrefix("/usr/sbin/") || path.hasPrefix("/usr/bin/") }
+    public var places: String {
+        switch interfaces.count { case 0: "none yet"; case 1, 2: interfaces.joined(separator: " and "); default: "\(interfaces[0]) and \(interfaces.count - 1) more" }
+    }
+}
+
+/// What keeps the innermost part of macOS from being changed. Mother gets all it knows from there, so it cannot tell for sure if someone has
+/// already taken it over, but it can tell whether the doors are locked.
+public struct Protection: Sendable, Equatable {
+    public enum Startup: String, Sendable { case full = "Full Security", reduced = "Reduced Security", permissive = "Permissive Security" }
+    public struct Extension: Sendable, Equatable {
+        public let name: String, path: String
+        public init(name: String, path: String) { self.name = name; self.path = path }
+    }
+    /// System Integrity Protection.
+    public var isSystemProtected = true
+    /// Whether macOS checks that the disk it starts from is as Apple made it.
+    public var isDiskSealed = true
+    /// Whether the kernel's own code is locked once it has started.
+    public var isKernelLocked = true
+    /// Nil on a Mac without Apple's own chip, where it cannot be told.
+    public var startup: Startup?
+    public var allowsExtensions = false
+    /// Settings that the kernel was started with, normally none.
+    public var arguments = ""
+    /// Those in the kernel now that do not come from Apple.
+    public var extensions: [Extension] = []
+
+    public init() {}
+
+    struct Weakness {
+        /// The same from one time to the next.
+        let mark: String
+        let level: Sign.Level
+        let title: String, evidence: String, meaning: String
+    }
+
+    var weaknesses: [Weakness] {
+        var all: [Weakness] = []
+        func add(_ mark: String, _ level: Sign.Level, _ title: String, _ evidence: String, _ meaning: String) {
+            all.append(Weakness(mark: mark, level: level, title: title, evidence: evidence, meaning: meaning))
+        }
+        let restart = "It can only be changed by someone who sits at the Mac and starts it in recovery."
+        if !isSystemProtected {
+            add("system", .medium, "System Integrity Protection is off", "Off, or partly off", "Programs with all rights can change macOS itself and hide there. Some developers turn it off on purpose. \(restart) Turn it on there with csrutil enable.")
+        }
+        if !isDiskSealed {
+            add("disk", .medium, "macOS does not check its own disk", "The seal is not required", "Changes to macOS are not noticed when the Mac starts. \(restart) Turn it on there with csrutil authenticated-root enable.")
+        }
+        if !isKernelLocked { add("lock", .medium, "The kernel can be changed while it runs", "Its lock is off", "Only those who develop for the kernel need this. \(restart)") }
+        if startup == .permissive {
+            add("startup", .medium, "The Mac can start a system that Apple has not signed", Startup.permissive.rawValue, "This is the lowest level, for those who build their own kernel. \(restart) It is called Startup Security Utility.")
+        }
+        if !arguments.isEmpty {
+            // Known words only, as macOS ignores the others unless the protection is lowered.
+            add("arguments", isSystemProtected && startup != .permissive ? .low : .medium, "The kernel was started with special settings", String(arguments.prefix(200)), "They can turn protections off. They are also used for finding faults, such as -v, which only shows more text when the Mac starts.")
+        }
+        for item in extensions {
+            add("extension \(item.name)", .medium, "An extension from someone else runs in the kernel", "\(item.name), \(item.path)", "It can see and change everything on the Mac, also what Mother is told. Drivers, disk tools and virtual machines from before 2020 work like this. Remove the app it belongs to if you do not use it.")
+        }
+        if extensions.isEmpty, allowsExtensions {
+            add("allowed", .low, "Extensions from others are allowed in the kernel", "None is loaded. Startup security: \(startup?.rawValue ?? "lowered")", "An app that brings one still needs your yes and a restart. \(restart) Choose Full Security there if you no longer use an app that needs it.")
+        }
+        return all
+    }
+
+    public var marks: [(seen: Seen, alert: (Double) -> Alert)] {
+        weaknesses.map { w in
+            (Seen(.protection, "", w.mark), { Alert(.protection, title: w.title, text: "\(w.evidence). \(w.meaning)", subject: w.title, date: $0) })
+        }
+    }
+
+    public var signs: [Sign] { weaknesses.map { Sign(level: $0.level, title: $0.title, app: "", path: "", evidence: [$0.evidence], meaning: $0.meaning) } }
+
+    /// For Health.
+    public var finding: Finding {
+        let all = weaknesses, isGood = all.allSatisfy { $0.level == .low }
+        return Finding(title: "Protection", severity: isGood ? .good : .warning, verdict: isGood ? "On" : "Lowered",
+                       summary: isGood ? "The kernel is protected from being changed\(all.isEmpty ? "" : ", but it could be stricter")" : "\(all.count) \(all.count == 1 ? "thing makes" : "things make") it easier to change macOS", window: "now",
+                       evidence: all.map { .init(app: "", subject: $0.title, detail: $0.evidence, filter: "") })
+    }
+}
+
+extension Alert {
+    public static func packets(_ r: PacketReader, signature: Signature, date: Double) -> Alert {
+        Alert(.packets, title: "\(r.app) has direct access to the network card",
+              text: "It can read what all programs on this Mac send and receive, apart from what is encrypted, and send packets that do not show up as connections. That takes administrator rights. Signed by: \(signature).\(r.path.isEmpty ? "" : " It is at \(r.path).")",
+              app: r.app, subject: r.places, date: date)
+    }
+}

@@ -189,8 +189,8 @@ public actor ProgramDesk {
     public func facts(_ path: String, _ pid: Int32) -> ProgramFacts { inspector.facts(path, pid) }
 
     /// What the security check says about one program, going by what has happened since Mother was opened.
-    public func signs(_ tracker: ConnectionTracker, _ listeners: [Listener], path: String, process: String) -> [Sign] {
+    public func signs(_ tracker: ConnectionTracker, _ listeners: [Listener], _ readers: [PacketReader], path: String, process: String) -> [Sign] {
         guard !path.isEmpty else { return [] }
-        return SecurityCheck(tracker: tracker, listeners: listeners, startup: ProgramInspector.startupItems()) { [inspector] in inspector.facts($0, $1) }.run(only: (path, process))
+        return SecurityCheck(tracker: tracker, listeners: listeners, startup: ProgramInspector.startupItems(), readers: readers) { [inspector] in inspector.facts($0, $1) }.run(only: (path, process))
     }
 }

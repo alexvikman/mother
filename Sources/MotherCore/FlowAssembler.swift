@@ -9,6 +9,10 @@ public struct SocketReading: Sendable, Equatable {
     public var id: UInt64
     public var app = "", process = "", path = ""
     public var pid: Int32 = 0
+    /// The number of the process that is never used again, and when the socket was made, in the kernel's own unit. 0 when not known.
+    public var unique: UInt64 = 0, started: UInt64 = 0
+    /// Only the helper can see it, as it belongs to macOS or to a program that runs with all rights.
+    public var isSystem = false
     public var transport = Transport.tcp
     public var localIP = "", remoteIP = ""
     public var localPort: UInt16 = 0, remotePort: UInt16 = 0

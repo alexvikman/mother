@@ -21,7 +21,7 @@ struct ProcessNames {
         return name
     }
 
-    private func look(up pid: Int32, _ fallback: String) -> Name {
+    func look(up pid: Int32, _ fallback: String) -> Name {
         guard let path = Self.path(of: pid) else {
             let name = fallback.isEmpty ? (pid == 0 ? "kernel" : "pid \(pid)") : fallback
             return Name(app: name, process: name, path: "")

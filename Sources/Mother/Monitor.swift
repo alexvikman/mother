@@ -131,6 +131,10 @@ final class Monitor {
     // What has names in it has two of each from here on: the real one, which is private, and the one to show.
     private var openPorts: [Listener] = []
     private var cards = InterfaceTracker(step: 1)
+    /// Those that go straight to the network card. Nil when macOS does not say.
+    var packetReaders: [PacketReader]? { hidesNames ? capture?.packetReaders?.map { veil.cover($0) } : capture?.packetReaders }
+    /// How well the kernel is protected, and how many seconds ago that was looked at.
+    private var protection: Protection?, sinceProtection = 60
     var listeners: [Listener] { hidesNames ? openPorts.map { veil.cover($0) } : openPorts }
     var interfaces: InterfaceTracker { hidesNames ? veil.cover(cards) : cards }
     private var sinceInterfaces = 0.0
@@ -144,6 +148,8 @@ final class Monitor {
     var rehearsal: [PacketNews] = []
     /// Whether names, DNS and resets are known.
     var seesPackets: Bool { live.seesPackets }
+    /// Whether programs of macOS itself, and those that run with all rights, can be seen.
+    var seesSystem: Bool { capture?.seesSystem ?? false }
     var hasHelper: Bool { capture?.hasHelper ?? false }
     /// When the database of countries was made.
     var countriesFrom: Date? { capture?.countriesFrom }
@@ -589,13 +595,16 @@ final class Monitor {
     /// About once a second.
     private func lookForNews(_ readings: [InterfaceReading]) {
         guard let reader else { return }
+        if seesSystem { novelty.begin(.port, Seen.system, at: live.date) }
         for (path, flow) in unjudged where knownPrograms != nil {
             unjudged[path] = nil
             guard !knownPrograms!.isKnown(path) else { continue }
+            // Those of the system came into sight later than the others, and had used the network long before.
+            let isLate = capture?.systemPrograms.contains(path) == true && !novelty.isSettled(.port, Seen.system, at: live.date)
             Task { [weak self] in
                 // Checking the signature takes a moment.
                 let signature = await ProgramDesk.shared.facts(path, flow.pid).signature
-                guard let self, knownPrograms?.isNew(path, flow.app, signature, at: live.date) == true else { return }
+                guard let self, knownPrograms?.isNew(path, flow.app, signature, at: live.date) == true, !isLate else { return }
                 tell([.newApp(flow.app, path: path, signature: signature, destination: flow.destination, date: live.date)])
             }
         }
@@ -609,6 +618,28 @@ final class Monitor {
                 let signature = await ProgramDesk.shared.facts(item.path, item.pid).signature
                 guard let self, item.isWorthTelling(signature) else { return }
                 tell([.newPort(item, signature: signature, date: live.date)])
+            }
+        }
+        if let readers = capture?.packetReaders {
+            novelty.begin(.packets, "", at: live.date)
+            for item in readers {
+                guard let mark = item.mark, novelty.isNew(mark, at: live.date) else { continue }
+                Task { [weak self] in
+                    let signature = await ProgramDesk.shared.facts(item.path, item.pid).signature
+                    guard let self, item.isWorthTelling(signature) else { return }
+                    tell([.packets(item, signature: signature, date: live.date)])
+                }
+            }
+        }
+        sinceProtection += 1
+        if sinceProtection >= 60 {
+            sinceProtection = 0
+            Task { [weak self] in
+                let found = await Task.detached(priority: .utility) { ProtectionReader.read() }.value
+                guard let self else { return }
+                protection = found
+                novelty.begin(.protection, "", at: live.date)
+                tell(found.marks.filter { self.novelty.isNew($0.seen, at: self.live.date) }.map { $0.alert(self.live.date) })
             }
         }
         for (time, flow) in live.harmful.reversed() {
@@ -775,7 +806,7 @@ final class Monitor {
         explaining?.cancel()
         explained = (app, nil, "")
         mode = .explain
-        let hasNames = seesPackets, tracker = tracker, listeners = listeners, other = one.flatMap { device(of: $0.flow) }
+        let hasNames = seesPackets, tracker = tracker, listeners = listeners, readers = packetReaders ?? [], other = one.flatMap { device(of: $0.flow) }
         func finish(_ facts: ProgramFacts?, _ signs: [Sign]) {
             explained = (app, one.map { .of($0, facts: facts, signs: signs, hasNames: hasNames, device: other) } ?? .of(app, known, facts: facts, signs: signs), "")
             isDirty = true
@@ -783,7 +814,7 @@ final class Monitor {
         if isSimulated { return finish(nil, []) }
         // Reading who signed a large app takes a moment.
         explaining = Task {
-            let facts = await ProgramDesk.shared.facts(path, pid), signs = await ProgramDesk.shared.signs(tracker, listeners, path: path, process: process)
+            let facts = await ProgramDesk.shared.facts(path, pid), signs = await ProgramDesk.shared.signs(tracker, listeners, readers, path: path, process: process)
             guard !Task.isCancelled, explained?.name == app else { return }
             finish(facts, signs)
         }
@@ -901,6 +932,9 @@ final class Monitor {
     var watch: Watch {
         var watch = Watch(tracker: live, listeners: capture?.listeners ?? [], interfaces: cards.all, engine: capture?.packets ?? .off, source: "Mother, which is open")
         let month = month
+        watch.seesSystem = seesSystem
+        watch.readers = capture?.packetReaders
+        watch.protection = protection
         watch.alerts = told
         watch.devices = surroundings.devices
         watch.own = watchlist.all.map { ($0, watchlist.used($0, day: today, date: live.date), watchlist.hits($0, day: today)) }
@@ -1364,7 +1398,7 @@ final class Monitor {
 
     /// What the tracker finds, and the interfaces.
     func findings(window: Double = 300) -> [Finding] {
-        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding]) + (Alert.finding(alerts, time: Self.clock).map { [$0] } ?? [])
+        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding] + (protection.map { [$0.finding] } ?? [])) + (Alert.finding(alerts, time: Self.clock).map { [$0] } ?? [])
     }
 
     /// In hours and minutes, with the day when it was not today.

@@ -115,18 +115,35 @@ public final class KernelStatistics: Sendable {
 
     public static var now: Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 }
 
-    private static let secondsPerTick: Double = {
+    static let secondsPerTick: Double = {
         var base = mach_timebase_info()
         mach_timebase_info(&base)
         return Double(base.numer) / Double(base.denom) / 1e9
     }()
 
     private static func read(_ d: NSDictionary, _ id: UInt64, _ identity: Identity, _ reader: Reader) -> SocketReading? {
+        guard var r = read(d, id) else { return nil }
+        // Traffic within the Mac is not shown, but ports that are open to it are.
+        if !r.isLocal || r.remoteIP.isEmpty {
+            // Looked up once, while the process is most likely still running.
+            if identity.name == nil { identity.name = reader.names.name(pid: r.pid, unique: r.unique, fallback: r.process) }
+            r.app = identity.name!.app
+            r.process = identity.name!.process
+            r.path = identity.name!.path
+        }
+        return r
+    }
+
+    /// With the name that the kernel has for the process, which is short.
+    static func read(_ d: NSDictionary, _ id: UInt64) -> SocketReading? {
         func number(_ key: String) -> Double { (d[key] as? NSNumber)?.doubleValue ?? 0 }
         guard let provider = d["provider"] as? String else { return nil }
         var r = SocketReading(id: id)
         r.transport = provider.hasPrefix("UDP") ? .udp : .tcp
         r.pid = (d["processID"] as? NSNumber)?.int32Value ?? 0
+        r.unique = (d["uniqueProcessID"] as? NSNumber)?.uint64Value ?? 0
+        r.started = (d["startAbsoluteTime"] as? NSNumber)?.uint64Value ?? 0
+        r.process = d["processName"] as? String ?? ""
         (r.localIP, r.localPort) = address(d["localAddress"] as? Data)
         (r.remoteIP, r.remotePort) = address(d["remoteAddress"] as? Data)
         r.isLocal = (d["ifLoopback"] as? Bool) == true || r.remoteIP == "::1" || r.remoteIP.hasPrefix("127.")
@@ -143,17 +160,6 @@ public final class KernelStatistics: Sendable {
         r.time = now
         r.window = number("txWindow")
         r.interface = (d["interface"] as? NSNumber)?.uint32Value ?? 0
-        // Traffic within the Mac is not shown, but ports that are open to it are.
-        if !r.isLocal || r.remoteIP.isEmpty {
-            // Looked up once, while the process is most likely still running.
-            if identity.name == nil {
-                identity.name = reader.names.name(pid: r.pid, unique: (d["uniqueProcessID"] as? NSNumber)?.uint64Value ?? 0,
-                                                  fallback: d["processName"] as? String ?? "")
-            }
-            r.app = identity.name!.app
-            r.process = identity.name!.process
-            r.path = identity.name!.path
-        }
         return r
     }
 
