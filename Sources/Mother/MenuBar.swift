@@ -70,7 +70,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         apps.forEach(menu.addItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Show Mother", action: #selector(AppDelegate.showMother), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(AppDelegate.showSettings), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Settings", action: #selector(AppDelegate.showSettings), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Mother", action: #selector(NSApplication.terminate), keyEquivalent: ""))
         refresh()

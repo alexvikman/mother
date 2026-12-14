@@ -20,6 +20,10 @@ enum Preferences {
         get { UserDefaults.standard.bool(forKey: "HidesNames") }
         set { UserDefaults.standard.set(newValue, forKey: "HidesNames") }
     }
+    static var theme: Theme {
+        get { UserDefaults.standard.string(forKey: "Theme").flatMap(Theme.init(rawValue:)) ?? .standard }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "Theme") }
+    }
     /// How long history is kept. 0 saves nothing.
     static var days: Int {
         get { (UserDefaults.standard.object(forKey: "HistoryDays") as? Int).map { min(max($0, 0), Archive.mostDays) } ?? Archive.mostDays }
@@ -66,6 +70,8 @@ final class SettingsModel: ObservableObject {
     @Published var opensAtLogin = false
     @Published var staysOpen = false
     @Published var showsInMenuBar = true
+    @Published var theme = Theme.standard
+    var onTheme: ((Theme) -> Void)?
     var onMenuBar: (() -> Void)?
     @Published var days = 30
     @Published var helper = ""
@@ -98,6 +104,7 @@ final class SettingsModel: ObservableObject {
     /// Simulated traffic has no helper and no history.
     var isReal: Bool { monitor != nil || isSample }
     private var isSample = false
+    @Published var section = SettingsSection.general
 
     init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?, _ permits: Permits?, _ notifier: Notifier?, _ lists: ListKeeper?) {
         self.permits = permits
@@ -154,6 +161,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
             if case .found = updater.state { set(\.hasUpdate, true) } else { set(\.hasUpdate, false) }
             switch updater.state { case .looking, .installing: set(\.canLook, false); default: set(\.canLook, Updater.canLook) }
         }
+        set(\.theme, Palette.theme)
         set(\.topics, Set(Notifier.Topic.allCases.filter(\.isOn)))
         set(\.tellsOfAbsence, Preferences.tellsOfAbsence)
         if let monitor {
@@ -189,6 +197,16 @@ m.keyStatus = "For URLhaus and ThreatFox."
         }
     }
 
+    /// When the settings come up. What was left from last time is of no use.
+    func begin() {
+        copied = nil
+        typedKey = ""
+        keyProblem = nil
+        problem = nil
+        lookAtNotifications()
+        refresh()
+    }
+
     func openAtLogin(_ on: Bool) {
         problem = nil
         do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch { problem = "macOS said no: \(error.localizedDescription)" }
@@ -196,6 +214,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
         refresh()
     }
 
+    func wear(_ theme: Theme) { onTheme?(theme); refresh() }
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
     func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
     func notify(_ topic: Notifier.Topic, _ on: Bool) { topic.isOn = on; refresh() }
@@ -302,145 +321,185 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("General") {
-                Toggle("Open Mother at login", isOn: Binding { model.opensAtLogin } set: { model.openAtLogin($0) })
-                Toggle(isOn: Binding { model.staysOpen } set: { model.stayOpen($0) }) {
-                    Text("Keep watching when the window is closed")
-                    Text("Otherwise Mother quits. Nothing is saved while it is not running.")
-                }
-                if model.isReal { Toggle("Show Mother in the menu bar", isOn: Binding { model.showsInMenuBar } set: { model.showInMenuBar($0) }) }
-                if let problem = model.problem { Text(problem).foregroundStyle(.orange) }
-            }
-            if model.isReal {
-                Section("Updates") {
-                    LabeledContent {
-                        if model.hasUpdate { Button("Update…") { model.update() }.disabled(!model.canLook) }
-                        else { Button("Check Now") { model.look() }.disabled(!model.canLook) }
-                    } label: {
-                        Text("Mother \(model.version)")
-                        Text(model.updates)
-                    }
-                    Toggle(isOn: Binding { model.looksForUpdates } set: { model.lookForUpdates($0) }) {
-                        Text("Check for updates")
-                        Text("Asks GitHub at start and once a day. Nothing is installed by itself.")
-                    }
-                }
-                Section("Names") {
-                    LabeledContent {
-                        if model.hasHelper {
-                            if !model.helperIsReading { Button("Turn On…") { model.turnOnHelper() }.disabled(model.isAsking) }
-                            Button("Remove…") { model.removeHelper() }.disabled(model.isAsking)
-                        } else {
-                            Button("Install…") { model.turnOnHelper() }.disabled(model.isAsking)
-                        }
-                    } label: {
-                        Text("Helper")
-                        Text(model.helper)
-                    }
-                }
-                Section("Notifications") {
-                    topic(.apps, "New and changed apps, and open ports", "When a program uses the network for the first time, is signed by someone else than before, or lets others connect to it.")
-                    topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper above.")
-                    topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
-                    topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites below.")
-                    topic(.unusual, "Unusual amounts", "When an app sends or receives far more in a day than it has before. Needs a few days of history to know what is usual.")
-                    LabeledContent {
-                        Button("Show Rules…") { model.showRules() }
-                    } label: {
-                        Text("Your own rules")
-                        Text(model.rules)
-                    }
-                    Toggle(isOn: Binding { model.tellsOfAbsence } set: { model.tellOfAbsence($0) }) {
-                        Text("What happened while you were away")
-                        Text("Shown in Mother’s window, not as a notification, when the screen has been locked or off for ten minutes or more.")
-                    }
-                    if model.isSilenced {
-                        LabeledContent {
-                            Button("Open System Settings…") { model.openNotificationSettings() }
-                        } label: {
-                            Text("Notifications are turned off").foregroundStyle(.orange)
-                            Text("macOS does not let Mother show any. What is new is still shown in Health.")
-                        }
-                    }
-                }
-                Section {
-                    ForEach(model.lists) { list in
-                        Toggle(isOn: Binding { list.isOn } set: { model.use(list, $0) }) {
-                            Text(list.name)
-                            Text("\(list.what) \(list.status)")
-                        }.disabled(!list.canChange)
-                    }
-                    LabeledContent {
-                        if model.hasKey { Button("Remove Key") { model.removeKey() } } else {
-                            SecureField("Key", text: $model.typedKey, prompt: Text("Auth-Key")).labelsHidden().frame(width: 130).onSubmit { model.saveKey() }
-                            Button("Save") { model.saveKey() }.disabled(model.typedKey.isEmpty)
-                            Button("Get a Key…") { model.getKey() }
-                        }
-                    } label: {
-                        Text("Key to abuse.ch")
-                        Text(model.keyStatus)
-                    }
-                    if let problem = model.keyProblem { Text(problem).foregroundStyle(.orange) }
-                } header: { Text("Trackers and harmful sites") } footer: {
-                    note("The first two are fetched from GitHub every third day, around 6 MB. The last two come from abuse.ch four times a day, with a key that is free if you are not using it commercially. Companies may have to pay. The key is saved encrypted.")
-                }
-                Section {
-                    ForEach(model.networks) { network in NetworkRow(network: network, model: model) }
-                    if model.networks.isEmpty { Text("No network has been used yet.").foregroundStyle(.secondary) }
-                } header: { Text("Networks") } footer: {
-                    note("Counts all that goes through each network while Mother is open. Mother tells you at 80% of a limit and when it is reached, but does not stop the traffic.")
-                }
-                Section {
-                    Picker("Keep history for", selection: Binding { model.days } set: { model.keep($0, in: window()) }) {
-                        Text("30 days").tag(30)
-                        Text("7 days").tag(7)
-                        Divider()
-                        Text("Save nothing new").tag(0)
-                    }
-                    LabeledContent {
-                        Button("Erase…", role: .destructive) { model.erase(in: window()) }
-                    } label: {
-                        Text("Saved")
-                        Text(model.saved)
-                    }
-                    if model.isLost {
-                        Text("The key to what had been saved was gone or had been replaced when Mother started, so the history started over. If you did not do it, another program may have.").foregroundStyle(.orange)
-                    }
-                    if let trouble = model.trouble {
-                        LabeledContent {
-                            Button("Try Again") { model.tryAgain() }
-                        } label: {
-                            Text("Not saving").foregroundStyle(.orange)
-                            Text("\(trouble). If macOS asks about the key “Mother history”, choose Always Allow.")
-                        }
-                    }
-                } header: { Text("History") } footer: {
-                    note("Names of apps, sites and addresses are encrypted, with a key that \(model.hasHelper ? "Mother's helper" : "macOS") only gives to Mother.")
-                }
-                Section {
-                    ForEach(model.programs) { program in
-                        Toggle(isOn: Binding { program.isAllowed } set: { model.allow(program, $0) }) {
-                            Text(program.name)
-                            Text(program.details)
-                        }
-                    }
-                    if model.programs.isEmpty { Text("No program that is running has asked.").foregroundStyle(.secondary) }
-                    ForEach(SettingsModel.Assistant.allCases, id: \.self) { assistant in
-                        LabeledContent {
-                            Button(model.copied == assistant ? "Copied" : "Copy Command") { model.copyCommand(assistant) }
-                        } label: {
-                            Text("Add Mother to \(assistant.name)")
-                            Text(assistant == .claude ? "Run the command in Terminal. Mother never adds itself to other programs." : "Also for the ChatGPT app, which uses the same settings.")
-                        }
-                    }
-                } header: { Text("AI assistants") } footer: {
-                    note("Mother asks for each new session. Those that are on may see the traffic and the saved history until they end, and what they see is sent to the company behind them. They can suggest alerts, but you have to say yes to each.")
-                }
+            switch model.section {
+            case .general: general
+            case .names: names
+            case .notifications: notifications
+            case .lists: lists
+            case .networks: networks
+            case .history: history
+            case .assistants: assistants
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540)
-        .fixedSize(horizontal: true, vertical: false)
+        // Mother shows through, with what moves in it.
+        .scrollContentBackground(.hidden)
+        .fontDesign(model.theme == .standard ? nil : .monospaced)
+        .textCase(model.theme.isCapitals ? .uppercase : nil)
+        .tint(model.theme == .standard ? nil : Color(Palette.green))
+        // What is white or grey gets the colour of the theme, and keeps how bright it is compared to the rest.
+        .colorMultiply(model.theme == .standard ? .white : Color(Palette.primary))
+        // Starts at the top each time.
+        .id(model.section)
+    }
+
+    @ViewBuilder private var general: some View {
+        Section("General") {
+            Toggle("Open Mother at login", isOn: Binding { model.opensAtLogin } set: { model.openAtLogin($0) })
+            Toggle(isOn: Binding { model.staysOpen } set: { model.stayOpen($0) }) {
+                Text("Keep watching when the window is closed")
+                Text("Otherwise Mother quits. Nothing is saved while it is not running.")
+            }
+            if model.isReal { Toggle("Show Mother in the menu bar", isOn: Binding { model.showsInMenuBar } set: { model.showInMenuBar($0) }) }
+            Picker("Theme", selection: Binding { model.theme } set: { model.wear($0) }) {
+                ForEach(Theme.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            if let problem = model.problem { Text(problem).foregroundStyle(.orange) }
+        }
+        if model.isReal {
+            Section("Updates") {
+                LabeledContent {
+                    if model.hasUpdate { Button("Update…") { model.update() }.disabled(!model.canLook) }
+                    else { Button("Check Now") { model.look() }.disabled(!model.canLook) }
+                } label: {
+                    Text("Mother \(model.version)")
+                    Text(model.updates)
+                }
+                Toggle(isOn: Binding { model.looksForUpdates } set: { model.lookForUpdates($0) }) {
+                    Text("Check for updates")
+                    Text("Asks GitHub at start and once a day. Nothing is installed by itself.")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var names: some View {
+        Section("Names") {
+            LabeledContent {
+                if model.hasHelper {
+                    if !model.helperIsReading { Button("Turn On…") { model.turnOnHelper() }.disabled(model.isAsking) }
+                    Button("Remove…") { model.removeHelper() }.disabled(model.isAsking)
+                } else {
+                    Button("Install…") { model.turnOnHelper() }.disabled(model.isAsking)
+                }
+            } label: {
+                Text("Helper")
+                Text(model.helper)
+            }
+        }
+    }
+
+    @ViewBuilder private var notifications: some View {
+        Section("Notifications") {
+            topic(.apps, "New and changed apps, and open ports", "When a program uses the network for the first time, is signed by someone else than before, or lets others connect to it.")
+            topic(.devices, "New devices", model.hasHelper ? "When something that has not been there before turns up on a network you use, and says what it is called." : "Needs the helper, under Names.")
+            topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
+            topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites, under Trackers.")
+            topic(.unusual, "Unusual amounts", "When an app sends or receives far more in a day than it has before. Needs a few days of history to know what is usual.")
+            LabeledContent {
+                Button("Show Rules…") { model.showRules() }
+            } label: {
+                Text("Your own rules")
+                Text(model.rules)
+            }
+            Toggle(isOn: Binding { model.tellsOfAbsence } set: { model.tellOfAbsence($0) }) {
+                Text("What happened while you were away")
+                Text("Shown in Mother’s window, not as a notification, when the screen has been locked or off for ten minutes or more.")
+            }
+            if model.isSilenced {
+                LabeledContent {
+                    Button("Open System Settings…") { model.openNotificationSettings() }
+                } label: {
+                    Text("Notifications are turned off").foregroundStyle(.orange)
+                    Text("macOS does not let Mother show any. What is new is still shown in Health.")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var lists: some View {
+        Section {
+            ForEach(model.lists) { list in
+                Toggle(isOn: Binding { list.isOn } set: { model.use(list, $0) }) {
+                    Text(list.name)
+                    Text("\(list.what) \(list.status)")
+                }.disabled(!list.canChange)
+            }
+            LabeledContent {
+                if model.hasKey { Button("Remove Key") { model.removeKey() } } else {
+                    SecureField("Key", text: $model.typedKey, prompt: Text("Auth-Key")).labelsHidden().frame(width: 130).onSubmit { model.saveKey() }
+                    Button("Save") { model.saveKey() }.disabled(model.typedKey.isEmpty)
+                    Button("Get a Key…") { model.getKey() }
+                }
+            } label: {
+                Text("Key to abuse.ch")
+                Text(model.keyStatus)
+            }
+            if let problem = model.keyProblem { Text(problem).foregroundStyle(.orange) }
+        } header: { Text("Trackers and harmful sites") } footer: {
+            note("The first two are fetched from GitHub every third day, around 6 MB. The last two come from abuse.ch four times a day, with a key that is free if you are not using it commercially. Companies may have to pay. The key is saved encrypted.")
+        }
+    }
+
+    @ViewBuilder private var networks: some View {
+        Section {
+            ForEach(model.networks) { network in NetworkRow(network: network, model: model) }
+            if model.networks.isEmpty { Text("No network has been used yet.").foregroundStyle(.secondary) }
+        } header: { Text("Networks") } footer: {
+            note("Counts all that goes through each network while Mother is open. Mother tells you at 80% of a limit and when it is reached, but does not stop the traffic.")
+        }
+    }
+
+    @ViewBuilder private var history: some View {
+        Section {
+            Picker("Keep history for", selection: Binding { model.days } set: { model.keep($0, in: window()) }) {
+                Text("30 days").tag(30)
+                Text("7 days").tag(7)
+                Divider()
+                Text("Save nothing new").tag(0)
+            }
+            LabeledContent {
+                Button("Erase…", role: .destructive) { model.erase(in: window()) }
+            } label: {
+                Text("Saved")
+                Text(model.saved)
+            }
+            if model.isLost {
+                Text("The key to what had been saved was gone or had been replaced when Mother started, so the history started over. If you did not do it, another program may have.").foregroundStyle(.orange)
+            }
+            if let trouble = model.trouble {
+                LabeledContent {
+                    Button("Try Again") { model.tryAgain() }
+                } label: {
+                    Text("Not saving").foregroundStyle(.orange)
+                    Text("\(trouble). If macOS asks about the key “Mother history”, choose Always Allow.")
+                }
+            }
+        } header: { Text("History") } footer: {
+            note("Names of apps, sites and addresses are encrypted, with a key that \(model.hasHelper ? "Mother's helper" : "macOS") only gives to Mother.")
+        }
+    }
+
+    @ViewBuilder private var assistants: some View {
+        Section {
+            ForEach(model.programs) { program in
+                Toggle(isOn: Binding { program.isAllowed } set: { model.allow(program, $0) }) {
+                    Text(program.name)
+                    Text(program.details)
+                }
+            }
+            if model.programs.isEmpty { Text("No program that is running has asked.").foregroundStyle(.secondary) }
+            ForEach(SettingsModel.Assistant.allCases, id: \.self) { assistant in
+                LabeledContent {
+                    Button(model.copied == assistant ? "Copied" : "Copy Command") { model.copyCommand(assistant) }
+                } label: {
+                    Text("Add Mother to \(assistant.name)")
+                    Text(assistant == .claude ? "Run the command in Terminal. Mother never adds itself to other programs." : "Also for the ChatGPT app, which uses the same settings.")
+                }
+            }
+        } header: { Text("AI assistants") } footer: {
+            note("Mother asks for each new session. Those that are on may see the traffic and the saved history until they end, and what they see is sent to the company behind them. They can suggest alerts, but you have to say yes to each.")
+        }
     }
 
     private func topic(_ topic: Notifier.Topic, _ title: String, _ text: String) -> some View {
@@ -476,51 +535,63 @@ private struct NetworkRow: View {
     }
 }
 
+/// The form of the section that is chosen, which lies on top of Mother's own view while Settings is shown.
 @MainActor
-final class SettingsWindow: NSObject, NSWindowDelegate {
-    private let model: SettingsModel, window: NSWindow
+final class SettingsPane {
+    let model: SettingsModel
+    private let view: NSHostingView<SettingsView>
     private var timer: Timer?
 
     init(_ model: SettingsModel) {
         self.model = model
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: model.isReal ? min(911, (NSScreen.main?.visibleFrame.height ?? 1000) - 40) : 170), styleMask: [.titled, .closable], backing: .buffered, defer: true)
-        super.init()
-        window.title = "Settings"
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        let view = NSHostingView(rootView: SettingsView(model: model) { [weak window] in window })
+        weak var shown: NSView?
+        view = NSHostingView(rootView: SettingsView(model: model) { shown?.window })
+        shown = view
+        view.appearance = NSAppearance(named: .darkAqua)
         view.sizingOptions = []
-        window.contentView = view
-        window.center()
     }
 
-    func show() {
-        model.copied = nil
-        model.typedKey = ""
-        model.keyProblem = nil
-        model.problem = nil
-        model.lookAtNotifications()
-        model.refresh()
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.model.refresh() } }
+    /// Takes it away without a place to be in.
+    func place(_ r: Rect?, _ section: SettingsSection, in console: NSView) {
+        guard let r else {
+            guard view.superview != nil else { return }
+            timer?.invalidate()
+            timer = nil
+            // Or keys would go to a field that is gone.
+            if let focus = console.window?.firstResponder as? NSView, focus.isDescendant(of: view) { console.window?.makeFirstResponder(console) }
+            return view.removeFromSuperview()
+        }
+        if model.section != section { model.section = section }
+        view.frame = NSRect(r)
+        guard view.superview == nil else { return }
+        model.begin()
+        console.addSubview(view)
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.view.window?.occlusionState.contains(.visible) == true { self?.model.refresh() } }
+        }
     }
 
-    func windowWillClose(_ notification: Notification) { timer?.invalidate(); timer = nil }
-
-    /// Without showing the window.
-    func picture() -> NSBitmapImageRep {
-        let view = window.contentView!
-        // Tall enough for everything, which the window itself scrolls through.
-        view.setFrameSize(NSSize(width: 540, height: 2700))
+    /// Without showing it, to put in a picture of the rest.
+    func picture(_ r: Rect, _ section: SettingsSection, scale: CGFloat) -> NSBitmapImageRep {
+        model.section = section
+        model.theme = Palette.theme
+        view.frame = NSRect(origin: .zero, size: NSRect(r).size)
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale), pixelsHigh: Int(view.bounds.height * scale), bitsPerSample: 8,
+                                       samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        picture.size = view.bounds.size
         view.cacheDisplay(in: view.bounds, to: picture)
         return picture
     }
+}
+
+private extension NSRect {
+    init(_ r: Rect) { self.init(x: CGFloat(r.x), y: CGFloat(r.y), width: CGFloat(r.w), height: CGFloat(r.h)) }
+}
+
+private extension Color {
+    init(_ c: SIMD3<Float>) { self.init(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z)) }
 }
 
 enum About {

@@ -56,6 +56,7 @@ import Testing
         #expect(Command.parse("allow svt.se") == .rule(.allow, "svt.se"))
         #expect(Command.parse("filter") == .filter(""))
         #expect(Command.parse("filter port:443 safari") == .filter("port:443 safari"))
+        #expect(Command.parse("theme Matrix") == .theme("matrix") && Command.parse("theme") == nil)
         #expect(Command.parse("block") == nil)
         #expect(Command.parse("") == nil)
     }

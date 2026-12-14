@@ -4,8 +4,20 @@ import MotherCore
 import simd
 
 enum Tab: Int, CaseIterable {
-    case overview = 1, details, activity, graphs, health, sockets, interfaces, dns, rules, privacy
+    case overview = 1, details, activity, graphs, health, sockets, interfaces, dns, rules, privacy, settings
     var title: String { self == .dns ? "DNS" : "\(self)".capitalized }
+}
+
+/// What Settings is divided into, so that each part can be seen whole.
+enum SettingsSection: CaseIterable {
+    case general, names, notifications, lists, networks, history, assistants
+    var title: String {
+        switch self {
+        case .lists: "Trackers"
+        case .assistants: "AI assistants"
+        default: "\(self)".capitalized
+        }
+    }
 }
 
 enum Key: Equatable {
@@ -92,8 +104,8 @@ final class Monitor {
         case filterField, clearFilter, suggestion(Int), hideNames, pause
         case groupBy(Grouping), traceRoute, copyRoute, explain, copyExplanation, showExplained, alert(Alert), period(Int), toggleHistory, group(String), copy(String)
         case direction(Direction), activitySort(ActivityColumn)
-        case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), showAbsence, dismissAbsence, bar(Int), focus(UseLog.Focus)
-        case savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
+        case listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), unfold(String), showAbsence, dismissAbsence, bar(Int), focus(UseLog.Focus)
+        case section(SettingsSection), savedHistory, stopRecording, readPackets, installHelper, removeHelper, timeline(Int), window(Double), toggleAddresses
     }
 
     static let maxInput = 200
@@ -110,6 +122,7 @@ final class Monitor {
     var onSavedHistory: (() -> Void)?
     /// Opens the form for a rule, with one to begin with.
     var onEditRule: ((Watched?) -> Void)?
+    var onTheme: ((Theme) -> Void)?
     let recorder = Recorder()
 
     // Traffic
@@ -201,6 +214,12 @@ final class Monitor {
     // Navigation
     private(set) var tab = Tab.overview
     var mode = Mode.normal
+    private(set) var section = SettingsSection.general
+    /// Where the form of that section goes, while there is one to show. It is an ordinary view on top of what is drawn here.
+    var pane: Rect?
+    /// Made-up traffic has no helper, history or lists. For pictures of the settings.
+    var hasEverySetting = false
+    var sections: [SettingsSection] { isSimulated && !hasEverySetting ? [.general] : SettingsSection.allCases }
     var connection: UInt64?
     /// Remembered so the details stay readable after the connection is gone.
     var subject: Connection?
@@ -220,8 +239,9 @@ final class Monitor {
     var process: String?
     var listener: UInt64?
     var interface: String?
-    /// In Health: what is selected, and which findings show all they have.
+    /// In Health: the line that is selected, or else the title of the finding, and which findings show all they have.
     var evidence: Finding.Evidence?
+    var finding: String?
     private(set) var unfolded: Set<String> = []
     /// How far back Health looks, in seconds.
     private(set) var window = 300.0
@@ -272,7 +292,7 @@ final class Monitor {
     var pointer: SIMD2<Float>?
 
     // Filled in while drawing, used by the keyboard and mouse
-    enum Row: Equatable { case own(UUID), measured(String), connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence), share(UseLog.Focus) }
+    enum Row: Equatable { case own(UUID), measured(String), connection(UInt64), group(String), process(String), rule(RuleTarget), listener(UInt64), interface(String), evidence(Finding.Evidence), finding(String), share(UseLog.Focus) }
     var rows: [Row] = []
     var hits: [(rect: Rect, hit: Hit)] = []
     var scroll = 0
@@ -757,10 +777,10 @@ final class Monitor {
     }
 
     private func explainFinding() {
-        guard let evidence, let finding = findings(window: window).first(where: { $0.evidence.contains(evidence) }) else { return say("Select a line first.", Palette.amber) }
-        if finding.title == Alert.finding(alerts, time: Self.clock)?.title, let i = finding.evidence.firstIndex(of: evidence) { return explain(alerts[alerts.count - 1 - i]) }
+        guard let finding = findings(window: window).first(where: { found in evidence.map(found.evidence.contains) ?? (found.title == finding) }) else { return say("Select a line first.", Palette.amber) }
+        if let evidence, finding.title == Alert.finding(alerts, time: Self.clock)?.title, let i = finding.evidence.firstIndex(of: evidence) { return explain(alerts[alerts.count - 1 - i]) }
         guard let explanation = Explanation.of(finding, evidence) else { return say("Mother has nothing to add about that.", Palette.amber) }
-        explained = (finding.title, explanation, evidence.filter)
+        explained = (finding.title, explanation, evidence?.filter ?? "")
         mode = .explain
     }
 
@@ -994,6 +1014,18 @@ final class Monitor {
         isDirty = true
     }
 
+    func show(_ next: SettingsSection) {
+        mode = .normal
+        section = next
+        show(.settings)
+        isDirty = true
+    }
+
+    private func moveSection(_ by: Int) {
+        let i = (sections.firstIndex(of: section) ?? 0) + by
+        if sections.indices.contains(i) { section = sections[i] }
+    }
+
     var selectedRow: Int? {
         rows.firstIndex {
             switch $0 {
@@ -1006,6 +1038,7 @@ final class Monitor {
             case .listener(let id): id == listener
             case .interface(let name): name == interface
             case .evidence(let item): item == evidence
+            case .finding(let title): evidence == nil && title == finding
             case .share(let item): item == focus
             }
         }
@@ -1022,7 +1055,8 @@ final class Monitor {
         case .measured(let app): measured = app
         case .listener(let id): listener = id
         case .interface(let name): interface = name
-        case .evidence(let item): evidence = item
+        case .evidence(let item): evidence = item; finding = nil
+        case .finding(let title): finding = title; evidence = nil
         case .share(let item): focus = item
         }
         followSelection = true
@@ -1154,7 +1188,8 @@ final class Monitor {
         case .privacy: if let measured { copy(measured) }
         case .sockets: if let item = listeners.first(where: { $0.id == listener }) { copy("\(item.port)") }
         case .interfaces: if let address = interfaces.all.first(where: { $0.id == interface })?.latest.addresses.first { copy(address) }
-        case .health: if let evidence { copy(evidence.subject) }
+        case .health:
+            if let evidence { copy(evidence.subject) } else if let found = findings(window: window).first(where: { $0.title == finding }) { copy("\(found.title): \(found.verdict). \(found.summary) (\(found.window))") }
         default:
             if let group { return copy(group) }
             guard let flow = connection.flatMap({ tracker.connection($0)?.flow ?? subject?.flow }) else {
@@ -1179,6 +1214,7 @@ final class Monitor {
             show(.overview)
         case .rule, .listener, .interface: break
         case .share(let item): open(.process(item.name))
+        case .finding: explainFinding()
         case .evidence(let item):
             guard !item.filter.isEmpty else { return }
             setFilter(item.filter)
@@ -1212,6 +1248,8 @@ final class Monitor {
     private func navigate(_ key: Key) {
         let row = selectedRow
         switch key {
+        case .up where tab == .settings, .character("k") where tab == .settings: moveSection(-1)
+        case .down where tab == .settings, .character("j") where tab == .settings: moveSection(1)
         case .up, .character("k"): select((row ?? rows.count) - 1)
         case .down, .character("j"): select((row ?? -1) + 1)
         case .left where tab == .graphs: chooseBar(-1)
@@ -1239,6 +1277,7 @@ final class Monitor {
         switch c {
         case "y": decide(.allow, remember: false)
         case "Y": decide(.allow, remember: true)
+        case ",": show(.settings)
         case "n" where (tab == .rules || tab == .privacy) && held == nil: newRule()
         case "w" where tab == .privacy: privacyDays = Self.privacyPeriods[(Self.privacyPeriods.firstIndex(of: privacyDays)! + 1) % Self.privacyPeriods.count]
         case "u" where tab == .rules: putBack()
@@ -1264,7 +1303,7 @@ final class Monitor {
             let windows = ConnectionTracker.windows
             window = windows[(windows.firstIndex(of: window)! + 1) % windows.count]
         case "w" where tab == .graphs: look(at: (timeline + 1) % Span.all.count)
-        case " " where tab == .health: if let evidence { toggleFinding(of: evidence) }
+        case " " where tab == .health: if let evidence { toggleFinding(of: evidence) } else if let finding { toggleFinding(finding) }
         case "d" where tab == .activity: direction = direction == .down ? .up : .down
         case "s" where tab == .activity:
             let columns = ActivityColumn.allCases.filter { isSimulated || $0 != .blocked }
@@ -1367,7 +1406,7 @@ final class Monitor {
         pastCommands.removeAll()
         recallIndex = nil
         subject = nil
-        (group, process, measured, focus, evidence) = (nil, nil, nil, nil, nil)
+        (group, process, measured, focus, evidence, finding) = (nil, nil, nil, nil, nil, nil)
         expanded.removeAll()
         groupNames.removeAll()
         historyCache = HistoryCache()
@@ -1488,8 +1527,10 @@ final class Monitor {
         case .activitySort(let column): sortActivity(by: column)
         case .listener(let id): listener = id; followSelection = true
         case .interface(let name): interface = name; followSelection = true
-        case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; followSelection = true }
-        case .finding(let title): toggleFinding(title)
+        case .evidence(let item): if evidence == item { open(.evidence(item)) } else { evidence = item; finding = nil; followSelection = true }
+        case .finding(let title): if finding == title { open(.finding(title)) } else { finding = title; evidence = nil; followSelection = true }
+        case .unfold(let title): toggleFinding(title)
+        case .section(let next): section = next
         case .savedHistory: onSavedHistory?()
         case .stopRecording: recorder.stop()
         case .readPackets: readNames()
@@ -1755,9 +1796,21 @@ final class Monitor {
         case .filter(let text):
             setFilter(text)
             show(.overview)
+        case .theme(let name):
+            guard let theme = Theme(called: name) else { return say("The themes are default, mu-th-ur and matrix.", Palette.amber) }
+            onTheme?(theme)
         case .help:
             mode = .help
         }
+    }
+
+    /// After the theme has changed. What has been given a colour already gets the one that means the same now.
+    func themeChanged(from old: Theme.Colors, fonts: [FontMetrics]) {
+        canvas = Canvas(fonts: fonts)
+        func now(_ color: SIMD3<Float>) -> SIMD3<Float> { old.all.firstIndex(of: color).map { Palette.colors.all[$0] } ?? color }
+        for i in events.indices { events[i].color = now(events[i].color) }
+        if let m = message { message = (m.text, now(m.color), m.until) }
+        isDirty = true
     }
 
     private func runSimulated(_ command: Command) {

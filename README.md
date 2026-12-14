@@ -151,7 +151,7 @@ Nothing is new where everything is, so Mother learns in silence first: for a day
 
 ### In plain words
 
-Press `e` on a connection, an app, an open port or a line in Health, or click **Explain…** in Details. Mother says what the app is, who is at the other end and what for, whether others can read what is sent, what stands out, and what you can do about it. Parts of macOS, such as `rapportd` and `apsd`, are described too, if Apple has signed them.
+Press `e` on a connection, an app, an open port or a line or a heading in Health, or click **Explain…** in Details. Mother says what the app is, who is at the other end and what for, whether others can read what is sent, what stands out, and what you can do about it. Parts of macOS, such as `rapportd` and `apsd`, are described too, if Apple has signed them.
 
 The text is put together from what Mother knows, and no AI is involved, so it says the same each time and tells when something is not known. Nothing is sent or looked up on the internet for it. It goes by what has happened since Mother was opened. *Nothing stands out* does not mean that something is safe, only that Mother sees no reason to look closer.
 
@@ -342,6 +342,14 @@ Closed and blocked connections stay in the table for 12 seconds. After that they
 
 Colour is only used where it means something: green for download, blue for upload, amber for what needs a look, red for blocked.
 
+### Themes
+
+Choose one under **Theme** in the Window menu or in Settings, or type `:theme matrix`. Dialogs look as usual.
+
+- **Default** is calm and grey.
+- **MU-TH-UR** is the terminal of a certain spaceship: phosphor, capitals and the slightly bent glass of an old tube. What you copy is written as usual.
+- **Matrix** has green rain behind everything. It is the only theme that moves by itself, 12 times a second, so it uses more power. The rain stands still when the window cannot be seen, in Low Power Mode, and if you have asked macOS to reduce motion.
+
 ## Keys
 
 | Key | Effect |
@@ -366,15 +374,15 @@ Colour is only used where it means something: green for download, blue for uploa
 | `i` | Names or addresses |
 | `w` | In Graphs, Health and Privacy: how far back to look |
 | `←` `→`, `↑` `↓` | In Graphs: choose a period, choose an app |
-| `space`, `enter` | In Health: show all of a finding, show its connections |
+| `space`, `enter` | In Health: show all of a finding, show the connections of a line or explain a heading |
 | `x` | Clear the statistics. What is saved stays |
 | `p` | Pause the display |
 | `z`, `⇧⌘H` | [Privacy mode](#privacy-mode) on or off |
-| `:` | Command: `block x`, `allow x`, `filter x`, `ask` (simulates an unknown connection) |
+| `:` | Command: `block x`, `allow x`, `filter x`, `theme x`, `ask` (simulates an unknown connection) |
 | `?` | Help |
 | `⌘E` | Save the list to a file |
 | `⌘R` | Record packets for Wireshark, or stop |
-| `⌘,` | Settings |
+| `,`, `⌘,` | Settings, where `↑` `↓` choose a section |
 
 When several rules match, the narrowest one wins.
 
@@ -425,12 +433,12 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 .build/release/Mother --snapshot out.png --size 1512x945 --seconds 70 --keys "n /safari enter b"
 ```
 
-The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` for a picture of the settings with made-up contents, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
+The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` to see Settings with made-up contents, where `--keys down` goes to the next section, `--scale 1` to draw as on a display that is not Retina, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
 - `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs, answers MCP questions, reads which network the Mac is on, traces routes, and fetches lists and updates.
 - `Engine`: `mother-engine`, the helper that reads packets. Raise `VERSION` in its `main.rs` and in `Helper.swift` when an installed one has to be replaced, also for security fixes.
-- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the settings window, `MenuBar` the icon in the menu bar, `Updater` asks about new versions, `ListKeeper` keeps the lists fresh, `Notifier` tells what is new, `ConsoleView` is the window's view.
+- `Sources/Mother`: the app. `Monitor` holds all state, `Views` lays out the tabs on a `Canvas`, `Renderer` draws it with Metal, `Settings` is the form in the Settings tab, `MenuBar` the icon in the menu bar, `Updater` asks about new versions, `ListKeeper` keeps the lists fresh, `Notifier` tells what is new, `ConsoleView` is the window's view.
 
 The window is only redrawn when something changed, twice a second with real traffic, and not at all while it is hidden.
 

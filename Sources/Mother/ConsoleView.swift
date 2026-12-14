@@ -8,8 +8,11 @@ final class ConsoleView: MTKView, MTKViewDelegate {
     private var isShown = true
     private var scrolled = 0.0
     private var lastTick = ContinuousClock.now
-    private var traffic: Timer?
+    private var traffic: Timer?, rain: Timer?
     private var observers: [NSObjectProtocol] = []
+    /// When the form in Settings comes, goes or has to move.
+    var onPane: (() -> Void)?
+    private var pane: (place: Rect?, section: SettingsSection) = (nil, .general)
     var onFrame: (@Sendable (_ gpuMilliseconds: Double) -> Void)?
 
     init(frame: NSRect, scale: CGFloat) throws {
@@ -64,7 +67,45 @@ final class ConsoleView: MTKView, MTKViewDelegate {
                                        owner: self))
     }
 
+    /// The window has come to a display with more or fewer pixels, where the letters have to be drawn anew to be sharp.
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard let scale = window?.backingScaleFactor, Float(scale) != renderer.fonts[0].scale, (try? renderer.use(Palette.theme, scale: scale)) != nil else { return }
+        model.themeChanged(from: Palette.colors, fonts: renderer.fonts)
+        needsDisplay = true
+    }
+
+    /// Changes how everything looks, at once.
+    func wear(_ theme: Theme) {
+        do { try renderer.use(theme) } catch { return model.say("The theme could not be used: \(error)", Palette.amber) }
+        let old = Palette.colors
+        Palette.theme = theme
+        model.themeChanged(from: old, fonts: renderer.fonts)
+        model.say(theme.greeting)
+        moveRain()
+    }
+
+    /// The only thing that moves by itself, so it costs the most. Not while nobody can see it, and not for those who want things still or the battery to last.
+    private func moveRain() {
+        let moves = Palette.theme.isMoving && isShown && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        guard moves != (rain != nil) else { return }
+        rain?.invalidate()
+        rain = nil
+        guard moves else { return }
+        let timer = Timer(timeInterval: 1 / 12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.renderer.steps &+= 1
+                self.needsDisplay = true
+            }
+        }
+        timer.tolerance = 1 / 60
+        RunLoop.main.add(timer, forMode: .common)
+        rain = timer
+    }
+
     private func tick() {
+        moveRain()
         let now = ContinuousClock.now
         let elapsed = (now - lastTick) / .seconds(1)
         lastTick = now
@@ -76,7 +117,8 @@ final class ConsoleView: MTKView, MTKViewDelegate {
         let visible = !NSApp.isHidden && (window?.occlusionState.contains(.visible) ?? false)
         guard isShown != visible else { return }
         isShown = visible
-        if visible { needsDisplay = true } else { releaseDrawables() }
+        moveRain()
+        if visible { needsDisplay = true } else { releaseDrawables(); renderer.rest() }
     }
 
     // MARK: - Drawing
@@ -89,6 +131,11 @@ final class ConsoleView: MTKView, MTKViewDelegate {
     func draw(in view: MTKView) {
         guard isShown else { return }
         model.rebuild()
+        if model.pane != pane.place || model.section != pane.section {
+            pane = (model.pane, model.section)
+            // Views should not be moved in the middle of drawing.
+            DispatchQueue.main.async { [weak self] in self?.onPane?() }
+        }
         guard let drawable = currentDrawable, let commands = renderer.queue.makeCommandBuffer() else { return }
         renderer.encode(model, into: drawable.texture, commands: commands)
         if let onFrame {
@@ -102,7 +149,7 @@ final class ConsoleView: MTKView, MTKViewDelegate {
 
     private func point(_ event: NSEvent) -> SIMD2<Float> {
         let p = convert(event.locationInWindow, from: nil)
-        return SIMD2(Float(p.x), Float(p.y))
+        return Palette.theme.bend(SIMD2(Float(p.x), Float(p.y)), in: model.size)
     }
 
     override func mouseMoved(with event: NSEvent) { model.move(to: point(event)) }

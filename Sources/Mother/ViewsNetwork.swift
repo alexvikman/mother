@@ -101,8 +101,8 @@ extension Monitor {
         drawList(Rect(x: area.x, y: area.y + 26, w: area.w - 10, h: height), columns, count: list.count, selected: selectedRow,
                  hit: { .interface(list[$0].id) }) { i in
             let s = list[i], r = s.latest
-            func rate(_ value: Double, _ color: SIMD3<Float>) -> Cell { value < 1 ? ("–", Palette.tertiary) : (Format.rate(value), color) }
-            func problems(_ value: Double) -> Cell { value == 0 ? ("–", Palette.tertiary) : ("\(Int(value))", Palette.amber) }
+            @MainActor func rate(_ value: Double, _ color: SIMD3<Float>) -> Cell { value < 1 ? ("–", Palette.tertiary) : (Format.rate(value), color) }
+            @MainActor func problems(_ value: Double) -> Cell { value == 0 ? ("–", Palette.tertiary) : ("\(Int(value))", Palette.amber) }
             return [(r.title, r.isUp ? Palette.primary : Palette.tertiary), (r.name, Palette.secondary),
                     (r.isUp ? "Up" : "Down", r.isUp ? Palette.secondary : Palette.tertiary), (r.addresses.first ?? "–", Palette.secondary),
                     rate(s.rate.down, Palette.green), rate(s.rate.up, Palette.blue),

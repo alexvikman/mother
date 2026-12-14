@@ -4,9 +4,9 @@ import MotherCapture
 import MotherCore
 
 /// Renders without a window, for checking the picture and measuring GPU time. Uses simulated traffic, which can run
-/// faster than time, unless --live is given. With --settings, the settings with made-up contents.
+/// faster than time, unless --live is given. With --settings, Settings with made-up contents.
 ///
-///     Mother --snapshot out.png --size 1512x945 --seconds 6 --keys "/safari enter" --pointer 300,400
+///     Mother --snapshot out.png --size 1512x945 --scale 1 --seconds 6 --keys "/safari enter" --pointer 300,400
 @MainActor
 enum Headless {
     /// Any program can start Mother.app, which the helper gives names to, and tell it what to do. So the app cannot be steered from outside
@@ -25,13 +25,23 @@ enum Headless {
             return parts.count == 2 ? SIMD2(parts[0], parts[1]) : nil
         }
         guard let path = value("--snapshot") else { return }
-        if arguments.contains("--settings") { return try write(SettingsWindow(.sample).picture(), to: URL(fileURLWithPath: path)) }
         let size = pair(value("--size"), "x") ?? SIMD2(1512, 945)
         let seconds = Double(value("--seconds") ?? "") ?? 6
-        let scale: Float = 2
+        let scale = Float(value("--scale") ?? "") ?? 2
 
+        if let name = value("--theme") {
+            guard let theme = Theme(called: name) else { throw Updates.Problem("There is no theme called \(name).") }
+            Palette.theme = theme
+        }
         let renderer = try Renderer(scale: CGFloat(scale), outputFormat: .bgra8Unorm)
         let model = Monitor(size: size, fonts: renderer.fonts, simulated: !arguments.contains("--live"))
+        if arguments.contains("--settings") { model.hasEverySetting = true; model.show(.settings) }
+        model.onTheme = {
+            let old = Palette.colors
+            Palette.theme = $0
+            try? renderer.use($0)
+            model.themeChanged(from: old, fonts: renderer.fonts)
+        }
         func play(_ duration: Double) {
             guard model.isSimulated else {
                 for _ in 0..<Int((duration / model.step).rounded(.up)) {
@@ -103,7 +113,14 @@ enum Headless {
         }.sorted()
         print(String(format: "GPU median %.2f ms, p95 %.2f ms, %d quads. Layout median %.2f ms, p95 %.2f ms, %d in history",
                      times[60], times[114], model.canvas.quads.count, layouts[60], layouts[114], model.tracker.history.count))
-        try write(output, to: URL(fileURLWithPath: path))
+        let picture = picture(of: output)
+        if let pane = model.pane {
+            let form = SettingsPane(.sample).picture(pane, model.section, scale: CGFloat(scale))
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: picture)
+            form.draw(in: NSRect(x: CGFloat(pane.x * scale), y: CGFloat((size.y - pane.bottom) * scale), width: CGFloat(pane.w * scale), height: CGFloat(pane.h * scale)),
+                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+        }
+        try write(picture, to: URL(fileURLWithPath: path))
     }
 
     /// A word is either a named key or characters to type.
@@ -116,13 +133,13 @@ enum Headless {
         }
     }
 
-    private static func write(_ texture: MTLTexture, to url: URL) throws {
+    private static func picture(of texture: MTLTexture) -> NSBitmapImageRep {
         let w = texture.width, h = texture.height
         let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info)!
         texture.getBytes(context.data!, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-        try write(NSBitmapImageRep(cgImage: context.makeImage()!), to: url)
+        return NSBitmapImageRep(cgImage: context.makeImage()!)
     }
 
     private static func write(_ picture: NSBitmapImageRep, to url: URL) throws {

@@ -192,7 +192,10 @@ public struct Explanation: Sendable, Equatable {
         let level: Level = finding.severity == .good ? .calm : finding.severity == .warning ? .look : .serious
         var seen = "\(finding.summary) (\(finding.window))."
         if let item { seen += " Here: \([item.app, item.subject, item.detail].filter { !$0.isEmpty }.map { Alert.tidy($0, 100) }.joined(separator: ", "))." }
-        return Explanation(title: finding.title, subject: finding.verdict, level: level, parts: [Part("What was seen", seen), Part("What it means", what), Part("What to do", level == .calm ? "Nothing right now. If it gets worse: \(todo)" : todo)])
+        // The texts are about when something is wrong, and must not sound as if it were when nothing is.
+        return Explanation(title: finding.title, subject: finding.verdict, level: level, parts: [
+            Part("What was seen", seen), Part(level == .calm && finding.evidence.isEmpty ? "What to look for" : "What it means", what),
+            Part("What to do", level == .calm && !todo.hasPrefix("Nothing") ? "Nothing right now. If it gets worse: \(todo)" : todo)])
     }
 
     private static let health: [String: (String, String)] = [
@@ -211,6 +214,7 @@ public struct Explanation: Sendable, Equatable {
         "Unknown names": ("Names were looked up that do not exist. Browsers try some on purpose, and a mistyped address does the same. Some malware tries made-up names until one answers.", "Nothing, unless there are many that look random and keep coming. Then ask an assistant to look for signs of intrusion, or quit one app at a time to find out which it is."),
         "Local network": ("Two devices say that they have the same address. One may be set up wrong, or may answer for another that sleeps. Someone who wants to listen in does the same.", "Compare with the address of the router, which is printed on it or shown in its settings. On a network that is not yours, use a VPN."),
         "Interfaces": ("Packets are lost or damaged already between the Mac and the router or the cable.", "Try another cable or port, or move closer to the router."),
+        "What is new": ("Mother remembers which programs, ports, devices and settings it has seen, and tells when there is something else.", "Choose one of the lines to see what it means."),
         "Data in lookups": ("Data can be hidden in the names that are looked up, as those are let through nearly everywhere. Some security products do the same for good reasons.", "Find out which app it is by quitting one at a time. If you use a security product or an ad blocker, ask its maker first."),
     ]
 

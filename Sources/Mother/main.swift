@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var desk: InquiryDesk?
     private var archive: Archive?
     private var model: Monitor?
-    private var settings: SettingsWindow?
+    private var settings: SettingsPane?
     private var menuBar: MenuBar?
     private var updater: Updater?
     private var notifier: Notifier?
@@ -25,21 +25,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let proposals = Proposals()
     private var rule: RuleSheet?
     private let permits = Permits()
+    /// What macOS saves the size and place of the window under.
+    private static let place = "Mother"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Otherwise macOS slows the app down when it is hidden, and the graphs get holes.
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching network traffic")
         let screen = NSScreen.main
         let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let window = NSWindow(contentRect: area.insetBy(dx: area.width * 0.04, dy: area.height * 0.04),
+        // Enough for every column. On a wide display the rest would only make it harder to follow a line across.
+        let size = NSSize(width: min(area.width * 0.92, 1720), height: min(area.height * 0.92, 1000))
+        let window = NSWindow(contentRect: NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "Mother"
         window.titlebarAppearsTransparent = true
-        // The title bar takes the background colour, so window and content read as one surface.
-        let c = Palette.background
-        window.backgroundColor = NSColor(srgbRed: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
+        Palette.theme = Preferences.theme
+        paintTitleBar(window)
         window.minSize = NSSize(width: 1180, height: 720)
+        // As it was left last time, if it has been.
+        window.setFrameUsingName(Self.place)
         window.collectionBehavior = .fullScreenPrimary
         window.isReleasedWhenClosed = false
         // macOS would save pictures of it.
@@ -47,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.delegate = self
         do {
             let view = try ConsoleView(frame: NSRect(origin: .zero, size: window.contentLayoutRect.size),
-                                    scale: screen?.backingScaleFactor ?? 2)
+                                    scale: window.backingScaleFactor)
             if Headless.isAllowed, CommandLine.arguments.contains("--stats") {
                 let stats = stats
                 view.onFrame = { stats.frame($0) }
@@ -75,7 +80,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.activate()
         }
         self.window = window
+        (window.contentView as? ConsoleView)?.onPane = { [weak self] in self?.placeSettings() }
         let shown = (window.contentView as? ConsoleView)?.model
+        shown?.onTheme = { [weak self] in self?.wear($0) }
         shown?.onEditRule = { [weak self, weak shown, weak window] item in
             guard let shown, let window, window.attachedSheet == nil else { return }
             let sheet = RuleSheet(item, shown, over: window)
@@ -96,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.archive = archive
             self.model = model
             model.keep(in: archive)
-            model.onSavedHistory = { [weak self] in self?.showSettings(nil) }
+            model.onSavedHistory = { [weak model] in model?.show(.history) }
             updateMenuBar()
             desk = InquiryDesk(archive: archive, permits: permits, proposals: proposals) { [weak self] asker in Task { @MainActor in self?.ask(about: asker) } }
                 suggests: { [weak self] proposal in Task { @MainActor in self?.ask(about: proposal) } } watch: { await MainActor.run { model.watch } }
@@ -124,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let window, !window.styleMask.contains(.fullScreen) { window.saveFrame(usingName: Self.place) }
         model?.saveEverything()
         // Ends by itself when Mother does.
         if model?.recorder.isActive == true { model?.recorder.discard() }
@@ -233,12 +241,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             item.title = updater?.waiting.map { "Update to Mother \($0)…" } ?? "Check for Updates…"
             switch updater?.state { case nil, .looking, .installing: return false; default: return Updater.canLook && isFree }
         case #selector(showAbsence): return model?.awayReport != nil
+        case #selector(chooseTheme):
+            item.state = item.representedObject as? String == Palette.theme.rawValue ? .on : .off
+            return console != nil
         case #selector(toggleNames):
             item.state = console?.hidesNames == true ? .on : .off
             // What is open on top of the window would go on showing names.
             return console != nil && window?.attachedSheet == nil
         default: return true
         }
+    }
+
+    /// It takes the background colour, so window and content read as one surface. Bent glass has black around it.
+    private func paintTitleBar(_ window: NSWindow) {
+        let c = Palette.theme.bend > 0 ? .zero : Palette.background
+        window.backgroundColor = NSColor(srgbRed: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
+    }
+
+    private func wear(_ theme: Theme) {
+        guard let window, let view = window.contentView as? ConsoleView else { return }
+        view.wear(theme)
+        // As it was, if it could not be used.
+        Preferences.theme = Palette.theme
+        paintTitleBar(window)
+        settings?.model.refresh()
+    }
+
+    @objc func chooseTheme(_ sender: NSMenuItem) {
+        if let theme = (sender.representedObject as? String).flatMap(Theme.init(rawValue:)) { wear(theme) }
     }
 
     @objc func toggleNames(_ sender: Any?) {
@@ -311,13 +341,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     // MARK: - Settings and About
 
     @objc func showSettings(_ sender: Any?) {
+        showMother(nil)
+        console?.mode = .normal
+        console?.show(.settings)
+    }
+
+    private func placeSettings() {
+        guard let view = window?.contentView as? ConsoleView, view.model.pane != nil || settings != nil else { return }
         if settings == nil {
             let contents = SettingsModel(model, archive, updater, permits, notifier, lists)
+            contents.onTheme = { [weak self] in self?.wear($0) }
             contents.onMenuBar = { [weak self] in self?.updateMenuBar() }
-            contents.onRules = { [weak self] in self?.showMother(nil); self?.model?.show(.rules) }
-            settings = SettingsWindow(contents)
+            contents.onRules = { [weak self] in self?.model?.show(.rules) }
+            settings = SettingsPane(contents)
         }
-        settings?.show()
+        settings?.place(view.model.pane, view.model.section, in: view)
     }
 
     @objc func showAbout(_ sender: Any?) {
@@ -350,11 +388,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return false
     }
 
+    /// The size to come back to. The whole screen is not a size that anyone has chosen.
+    func windowWillEnterFullScreen(_ notification: Notification) { window?.saveFrame(usingName: Self.place) }
+
     func windowDidExitFullScreen(_ notification: Notification) {
         if hidesAfterFullScreen { hidesAfterFullScreen = false; window?.orderOut(nil) }
     }
 
-    /// Settings left open should not keep Mother running.
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -372,6 +412,13 @@ func makeMenu() -> NSMenu {
     fullScreen.keyEquivalentModifierMask = [.command, .control]
     let hideNames = NSMenuItem(title: "Privacy Mode", action: #selector(AppDelegate.toggleNames), keyEquivalent: "h")
     hideNames.keyEquivalentModifierMask = [.command, .shift]
+    let themes = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
+    themes.submenu = NSMenu(title: "Theme")
+    for theme in Theme.allCases {
+        let item = NSMenuItem(title: theme.title, action: #selector(AppDelegate.chooseTheme), keyEquivalent: "")
+        item.representedObject = theme.rawValue
+        themes.submenu?.addItem(item)
+    }
     let main = NSMenu()
     let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications), keyEquivalent: "h")
     hideOthers.keyEquivalentModifierMask = [.command, .option]
@@ -379,7 +426,7 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "About Mother", action: #selector(AppDelegate.showAbout), keyEquivalent: ""),
         NSMenuItem(title: "Check for Updates…", action: #selector(AppDelegate.lookForUpdates), keyEquivalent: ""),
         .separator(),
-        NSMenuItem(title: "Settings…", action: #selector(AppDelegate.showSettings), keyEquivalent: ","),
+        NSMenuItem(title: "Settings", action: #selector(AppDelegate.showSettings), keyEquivalent: ","),
         .separator(),
         NSMenuItem(title: "Hide Mother", action: #selector(NSApplication.hide), keyEquivalent: "h"),
         hideOthers,
@@ -401,6 +448,7 @@ func makeMenu() -> NSMenu {
         NSMenuItem(title: "Minimise", action: #selector(NSWindow.performMiniaturize), keyEquivalent: "m"),
         fullScreen,
         .separator(),
+        themes,
         hideNames,
         NSMenuItem(title: "While You Were Away", action: #selector(AppDelegate.showAbsence), keyEquivalent: ""),
         NSMenuItem(title: "Show Mother", action: #selector(AppDelegate.showMother), keyEquivalent: "0"),

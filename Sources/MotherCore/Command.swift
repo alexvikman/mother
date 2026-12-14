@@ -1,6 +1,7 @@
 public enum Command: Equatable, Sendable {
     case rule(RuleAction, String)
     case filter(String)
+    case theme(String)
     case ask
     case help
 
@@ -14,6 +15,7 @@ public enum Command: Equatable, Sendable {
         case "block": return argument.isEmpty ? nil : .rule(.block, argument)
         case "allow": return argument.isEmpty ? nil : .rule(.allow, argument)
         case "filter": return .filter(argument)
+        case "theme": return argument.isEmpty ? nil : .theme(argument)
         case "ask": return .ask
         case "help", "?": return .help
         default: return nil

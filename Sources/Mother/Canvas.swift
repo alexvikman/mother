@@ -1,24 +1,6 @@
 import MotherCore
 import simd
 
-/// Neutral greys carry the information. Colour is only used where it means something.
-enum Palette {
-    static let background = SIMD3<Float>(0.078, 0.082, 0.090)
-    static let raised = SIMD3<Float>(0.125, 0.130, 0.140)
-    static let line = SIMD3<Float>(0.175, 0.182, 0.195)
-    static let primary = SIMD3<Float>(0.90, 0.91, 0.92)
-    static let secondary = SIMD3<Float>(0.62, 0.64, 0.67)
-    static let tertiary = SIMD3<Float>(0.45, 0.47, 0.50)
-    /// Download, allowed and healthy.
-    static let green = SIMD3<Float>(0.36, 0.78, 0.53)
-    /// Upload.
-    static let blue = SIMD3<Float>(0.43, 0.66, 0.96)
-    /// Needs a look.
-    static let amber = SIMD3<Float>(0.93, 0.70, 0.33)
-    /// Blocked.
-    static let red = SIMD3<Float>(0.94, 0.43, 0.40)
-}
-
 struct Rect: Equatable {
     var x, y, w, h: Float
     var right: Float { x + w }
@@ -32,17 +14,23 @@ struct FontMetrics {
     /// Size of one glyph quad in points, including `padding` on both sides.
     var cell = SIMD2<Float>(16, 16)
     var padding: Float = 1
+    /// How much there is above the letters for their glow.
+    var lift: Float = 0
+    /// Pixels per point.
+    var scale: Float = 2
     var advances: [Float] = []
 }
 
 /// Collects text, surfaces and graphs in points. The renderer draws them in order.
+@MainActor
 struct Canvas {
     enum Align { case left, right, center }
 
-    let fonts: [FontMetrics]
+    var fonts: [FontMetrics]
+    private let hasCorners: Bool
     private(set) var quads: [Quad] = []
 
-    init(fonts: [FontMetrics]) { self.fonts = fonts }
+    init(fonts: [FontMetrics]) { self.fonts = fonts; hasCorners = Palette.theme.hasCorners }
 
     mutating func clear() { quads.removeAll(keepingCapacity: true) }
 
@@ -54,11 +42,11 @@ struct Canvas {
 
     mutating func fill(_ r: Rect, _ color: SIMD3<Float>, alpha: Float = 1, radius: Float = 0) {
         guard r.w > 0, r.h > 0 else { return }
-        quad(r, color, alpha, Glyphs.surface, 0, min(radius, r.w / 2, r.h / 2))
+        quad(r, color, alpha, Glyphs.surface, 0, hasCorners ? 0 : min(radius, r.w / 2, r.h / 2))
     }
 
     mutating func stroke(_ r: Rect, _ color: SIMD3<Float>, alpha: Float = 1, radius: Float = 0, width: Float = 1) {
-        quad(r, color, alpha, Glyphs.surface, 0, radius, width)
+        quad(r, color, alpha, Glyphs.surface, 0, hasCorners ? 0 : radius, width)
     }
 
     // MARK: Text
@@ -77,12 +65,15 @@ struct Canvas {
         case .right: x - width(string, face)
         case .center: x - width(string, face) / 2
         }
+        // The picture of a letter always starts on a whole pixel, or it gets blurred. The rest of the way is in which picture is chosen.
+        let shifts = Float(GlyphAtlas.shifts), top = ((y - font.lift) * font.scale).rounded() / font.scale
         for character in string {
             let glyph = Glyphs.number(character)
             if character != " " {
-                // On whole pixels, so letters stay sharp on both Retina and ordinary displays.
-                let left = ((pen - font.padding) * 2).rounded() / 2
-                quad(Rect(x: left, y: y, w: font.cell.x, h: font.cell.y), color, 1, UInt32(glyph), UInt32(face.rawValue))
+                let parts = ((pen - font.padding) * font.scale * shifts).rounded(), left = (parts / shifts).rounded(.down)
+                let shift = Int(parts - left * shifts)
+                quad(Rect(x: left / font.scale, y: top, w: font.cell.x, h: font.cell.y), color, 1,
+                     UInt32(glyph + shift * Glyphs.all.count), UInt32(face.rawValue))
             }
             pen += font.advances[glyph]
         }

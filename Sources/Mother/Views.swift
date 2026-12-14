@@ -16,6 +16,7 @@ extension Monitor {
         canvas.clear()
         hits.removeAll(keepingCapacity: true)
         rows.removeAll(keepingCapacity: true)
+        pane = nil
         let away = tellsOfAbsence && held == nil ? awayReport : nil
         let top = Self.headerHeight + (held == nil && away == nil ? 0 : Self.holdHeight)
         let area = Rect(x: Self.margin, y: top + 8, w: size.x - 2 * Self.margin, h: size.y - Self.footerHeight - top - 16)
@@ -30,6 +31,7 @@ extension Monitor {
         case .dns: drawDNS(area)
         case .rules: drawRules(area)
         case .privacy: drawPrivacy(area)
+        case .settings: drawSettings(area)
         }
         drawHeader()
         if let held { drawHold(held) } else if let away { drawAway(away) }
@@ -41,6 +43,23 @@ extension Monitor {
         case .away: if let awayReport { drawAbsence(awayReport) }
         case .explain: if let explained { drawExplanation(explained.name, explained.explanation) }
         case .filter: drawSuggestions()
+        default: break
+        }
+    }
+
+    /// The sections. The form beside them is a SettingsPane, which would cover a panel and so is away while one is open.
+    private func drawSettings(_ area: Rect) {
+        let list = Rect(x: area.x - 10, y: area.y, w: 160, h: area.h)
+        for (i, item) in sections.enumerated() {
+            let r = Rect(x: list.x, y: list.y + Float(i) * 30, w: list.w, h: 28)
+            if item == section { canvas.fill(r, Palette.primary, alpha: 0.10, radius: 6) }
+            canvas.text(item.title, r.x + 10, r.y + 6, item == section || isPointed(r) ? Palette.primary : Palette.secondary)
+            hits.append((r, .section(item)))
+        }
+        canvas.fill(Rect(x: list.right + 10, y: area.y, w: 1, h: area.h), Palette.line)
+        // No wider than leaves room for the suggestions below the filter.
+        switch mode {
+        case .normal, .filter, .command: pane = Rect(x: list.right + 11, y: area.y - 8, w: min(600, area.right - list.right - 11), h: area.h + 16)
         default: break
         }
     }
@@ -138,7 +157,18 @@ extension Monitor {
         }
         divider(0, Self.headerHeight - 4, size.x)
 
-        let field = Rect(x: size.x - Self.margin - 260, y: 8, w: 260, h: 28)
+        let label = isPaused ? "Resume" : "Pause"
+        var status = isPaused ? "Paused" : isSimulated ? "Simulated traffic" : "Live"
+        let recorded: String? = if case .recording(let since) = recorder.state { Format.duration(Date().timeIntervalSince(since)) } else { nil }
+        var recording = recorded.map { "Stop recording, \($0)" }
+        // When there is much to say in a narrow window the filter gives way first, and then words that can be spared.
+        func space() -> Float {
+            size.x - Self.margin - x - (12 + buttonWidth(label) + 28 + canvas.width(status) + (hidesNames ? buttonWidth("Privacy mode") + 12 : 0) + (recording.map { buttonWidth($0) + 12 } ?? 0))
+        }
+        if space() < 130 { status = isSimulated ? "Simulated" : "" }
+        if space() < 130 { recording = recorded.map { "Stop, \($0)" } }
+        let room = min(max(space(), 110), 260)
+        let field = Rect(x: size.x - Self.margin - room, y: 8, w: room, h: 28)
         let editing = if case .filter = mode { true } else { false }
         canvas.fill(field, Palette.raised, radius: 6)
         if editing { canvas.stroke(field, filter.issue == nil ? Palette.green : Palette.amber, alpha: 0.7, radius: 6) }
@@ -154,10 +184,8 @@ extension Monitor {
             hits.append((clear, .clearFilter))
         }
 
-        let label = isPaused ? "Resume" : "Pause"
         let pauseX = field.x - 12 - buttonWidth(label)
         _ = button(label, pauseX, 9, .pause)
-        let status = isPaused ? "Paused" : isSimulated ? "Simulated traffic" : "Live"
         canvas.text(status, pauseX - 16, 14, isPaused || isSimulated ? Palette.amber : Palette.green, align: .right)
         var right = pauseX - 28 - canvas.width(status)
         if hidesNames {
@@ -165,9 +193,8 @@ extension Monitor {
             _ = button(label, right - buttonWidth(label), 9, .hideNames, Palette.amber)
             right -= buttonWidth(label) + 12
         }
-        if case .recording(let since) = recorder.state {
-            let label = "Stop recording, \(Format.duration(Date().timeIntervalSince(since)))"
-            _ = button(label, right - buttonWidth(label), 9, .stopRecording, Palette.red)
+        if let recording {
+            _ = button(recording, right - buttonWidth(recording), 9, .stopRecording, Palette.red)
         } else if recorder.state == .stopping {
             canvas.text("Still recording, stopping…", right, 14, Palette.red, align: .right)
         }
@@ -202,7 +229,7 @@ extension Monitor {
             x = canvas.text("Command  ", x, y, Palette.secondary)
             x = canvas.text(input, x, y, Palette.primary)
             canvas.fill(Rect(x: x.rounded() + 1, y: y + 1, w: 1, h: 14), Palette.primary)
-            canvas.text(isSimulated ? "block, allow, filter or ask" : "filter", size.x - Self.margin, y, Palette.tertiary, align: .right)
+            canvas.text(isSimulated ? "block, allow, filter, theme or ask" : "filter or theme", size.x - Self.margin, y, Palette.tertiary, align: .right)
             return
         }
         if case .filter = mode {
@@ -212,7 +239,7 @@ extension Monitor {
                     x = canvas.text(label, x, y, Palette.tertiary) + 18
                 }
             } else if let issue = filter.issue { canvas.text(issue, x, y, Palette.amber) } else {
-                canvas.text("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  list:  to:  encrypted:  sent:>10MB     or  ( )  ! leaves out     in (a, b)", x, y, Palette.secondary)
+                canvas.text(canvas.fit("Search freely, or by process:  host:  port:  sport:  dport:  proto:  state:\(knowsCountries ? "  country:" : "")\(knowsOwners ? "  owner:" : "")  kind:  list:  to:  encrypted:  sent:>10MB     or  ( )  ! leaves out     in (a, b)", size.x - Self.margin - x), x, y, Palette.secondary)
             }
             return
         }
@@ -221,9 +248,10 @@ extension Monitor {
         case .privacy: [("enter", "Show connections"), ("e", "Explain"), ("w", "Longer or shorter time"), ("n", "Make a rule")]
         case .activity: [("enter", "Show connections"), ("e", "Explain"), ("b", "Block"), ("d", direction == .down ? "Show up" : "Show down"), ("s", "Sort")]
         case .graphs: [("← →", "Choose a time, or drag over several"), ("↑ ↓", "Choose an app"), ("enter", "Show connections"), ("w", "Longer or shorter time"), ("esc", "Show all")]
-        case .health: [("enter", "Show connections"), ("e", "Explain"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
+        case .health: [("enter", evidence == nil ? "Explain" : "Show connections"), ("e", "Explain"), ("space", "Show all or fewer"), ("w", "Longer or shorter time")]
         case .sockets, .interfaces: [("c", "Copy")]
         case .dns: []
+        case .settings: [("↑ ↓", "Choose"), ("esc", "Back")]
         case .overview where group != nil: [("space", "Open or close"), ("b", "Block"), ("a", "Ungroup"), ("A", "Group by something else"), ("t", "History"), ("s", "Sort")]
         case .overview: [("enter", "Details"), ("b", "Block"), ("c", "Copy"), ("a", "Group"), ("t", "History"), ("e", "Explain"), ("f", "Tell me"), ("i", "Names or addresses"), ("s", "Sort")]
         case .details: [("b", "Block"), ("c", "Copy"), ("e", "Explain"), ("f", "Tell me"), ("v", "Trace the route"), ("esc", "Back")]
@@ -804,6 +832,7 @@ extension Monitor {
         var lines: [Line] = []
         for finding in list {
             lines.append(.title(finding))
+            rows.append(.finding(finding.title))
             let all = unfolded.contains(finding.title)
             for item in all ? finding.evidence[...] : finding.evidence.prefix(5) {
                 lines.append(.evidence(finding, item))
@@ -813,14 +842,20 @@ extension Monitor {
             lines.append(.space)
         }
         let height: Float = 22, top = area.y + 34
-        let selected = evidence.flatMap { wanted in
-            lines.firstIndex { if case .evidence(_, let item) = $0 { item == wanted } else { false } }
+        let selected = lines.firstIndex {
+            switch $0 {
+            case .title(let found): evidence == nil && found.title == finding
+            case .evidence(_, let item): item == evidence
+            default: false
+            }
         }
         let range = visibleRange(Int((area.bottom - top) / height), selected: selected, count: lines.count)
         for index in range {
             let row = Rect(x: area.x, y: top + Float(index - range.lowerBound) * height, w: area.w - 10, h: height), y = row.y + 3
             switch lines[index] {
             case .title(let finding):
+                drawRowBackground(Rect(x: row.x - 6, y: row.y, w: row.w + 6, h: row.h), selected: index == selected)
+                hits.append((row, .finding(finding.title)))
                 canvas.text(finding.title, area.x, y, Palette.primary, .strong)
                 canvas.text(finding.verdict, area.x + 150, y, color(finding.severity))
                 canvas.text(finding.summary, area.x + 250, y, Palette.secondary)
@@ -835,7 +870,7 @@ extension Monitor {
                 let text = unfolded.contains(finding.title) ? "Show fewer" : "Show \(finding.evidence.count - 5) more"
                 let r = Rect(x: area.x + 144, y: row.y, w: canvas.width(text) + 12, h: height)
                 canvas.text(text, area.x + 150, y, isPointed(r) ? Palette.primary : Palette.tertiary)
-                hits.append((r, .finding(finding.title)))
+                hits.append((r, .unfold(finding.title)))
             case .space: divider(area.x, row.y + 10, row.w)
             }
         }
@@ -911,15 +946,15 @@ extension Monitor {
     private func drawHelp() {
         let keys: [(String, String)] = [
             ("1–0, tab", "Switch view"), ("↑ ↓", "Select"), ("enter", "Open what is selected"), ("esc", "Go back, clear the filter"),
-            ("b", "Block, or change the rule"), ("y / Y", "Allow a waiting connection once / always"), ("n / N", "Block a waiting connection once / always"),
-            ("e", "Explain what is selected in plain words"), ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a / A", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
+            ("b", "Block, or change the rule"), ("y, shift y", "Allow a waiting connection once / always"), ("n, shift n", "Block a waiting connection once / always"),
+            ("e", "Explain what is selected in plain words"), ("f", "Tell me when an app or a site is used, or uses a lot"), ("c", "Copy what is selected"), ("a, shift a", "Group, or group by kind, domain, owner or country;  space or ← → opens"), ("t", "Show ended connections too"),
             ("d", "In Activity, switch between down and up"),
-            ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s / r", "Next sort column / reverse"), ("p", "Pause the display"), ("z", "Privacy mode, with made-up names"),
+            ("/", "Filter, for example  process:safari port:443 !country:us  host:/^api/"), ("s, r", "Next sort column / reverse"), ("p", "Pause the display"), ("z", "Privacy mode, with made-up names"),
             ("i", "Names or addresses"), ("w", "In Graphs, Health and Privacy, how far back to look"), ("x", "Clear the statistics"),
             ("v", "Trace the route to the server"),
-            (":", "Type a command, such as  block facebook.com"),
+            (":", "Type a command, such as  block facebook.com  or  theme matrix"),
         ]
-        let r = panel(520, 76 + Float(keys.count) * 22)
+        let r = panel(max(keys.map { canvas.width($0.1) }.max() ?? 0, 380) + 130, 76 + Float(keys.count) * 22)
         canvas.text("Shortcuts", r.x + 20, r.y + 18, Palette.primary, .title)
         for (i, key) in keys.enumerated() {
             let y = r.y + 58 + Float(i) * 22

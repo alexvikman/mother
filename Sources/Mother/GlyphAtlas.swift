@@ -19,30 +19,41 @@ enum Glyphs {
 }
 
 /// One texture holding every glyph of a font, drawn at the size it is shown.
+@MainActor
 struct GlyphAtlas {
     static let columns = 16
-    static var rows: Int { (Glyphs.all.count + columns - 1) / columns }
+    /// Every letter is drawn this many times, each a part of a pixel further to the right, as macOS does itself.
+    /// With only whole pixels letters stand unevenly, and one that is moved between them afterwards gets blurred.
+    static let shifts = 4
+    static func rows(_ count: Int) -> Int { (count + columns - 1) / columns }
 
     let texture: MTLTexture
     let metrics: FontMetrics
 
-    init(device: MTLDevice, font: NSFont, scale: CGFloat) {
-        let lines = Glyphs.all.map {
-            CTLineCreateWithAttributedString(NSAttributedString(
-                string: String($0), attributes: [.font: font, .foregroundColor: NSColor.white]))
+    init(device: MTLDevice, font: NSFont, scale: CGFloat, characters: [Character] = Glyphs.all, shifts: Int = shifts, theme: Theme = .standard) {
+        let lines = characters.map {
+            let capital = String($0).uppercased()
+            return CTLineCreateWithAttributedString(NSAttributedString(
+                string: theme.isCapitals && capital.count == 1 ? capital : String($0), attributes: [.font: font, .foregroundColor: NSColor.white]))
         }
         let advances = lines.map { CTLineGetTypographicBounds($0, nil, nil, nil) }
-        let padding = scale.rounded(.up)
-        let width = Int((advances.max() ?? 0).rounded(.up) + 2 * padding)
-        let height = Int((font.ascender - font.descender).rounded(.up) + 2)
-        let w = width * Self.columns, h = height * Self.rows
+        // The glow must not reach the next letter.
+        let lift = (theme.glow * scale).rounded(.up), padding = scale.rounded(.up) + lift
+        let width = Int((advances.max() ?? 0).rounded(.up) + 2 * padding) + (shifts > 1 ? 1 : 0)
+        let height = Int((font.ascender - font.descender).rounded(.up) + 2 + 2 * lift)
+        let w = width * Self.columns, h = height * Self.rows(characters.count * shifts)
         let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
         context.setFillColor(gray: 0, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        for (i, line) in lines.enumerated() {
-            context.textPosition = CGPoint(x: CGFloat(i % Self.columns * width) + padding,
-                                           y: CGFloat(h - (i / Self.columns + 1) * height) + 1 + (-font.descender).rounded())
+        if theme.glow > 0 { context.setShadow(offset: .zero, blur: lift, color: CGColor(gray: 1, alpha: 0.55)) }
+        // Otherwise macOS may round the places itself.
+        context.setShouldSubpixelPositionFonts(true)
+        context.setShouldSubpixelQuantizeFonts(false)
+        for i in 0..<lines.count * shifts {
+            let line = lines[i % lines.count], shift = CGFloat(i / lines.count) / CGFloat(shifts)
+            context.textPosition = CGPoint(x: CGFloat(i % Self.columns * width) + padding + shift,
+                                           y: CGFloat(h - (i / Self.columns + 1) * height) + 1 + lift + (-font.descender).rounded())
             CTLineDraw(line, context)
         }
 
@@ -50,7 +61,7 @@ struct GlyphAtlas {
         descriptor.usage = .shaderRead
         texture = device.makeTexture(descriptor: descriptor)!
         texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: context.data!, bytesPerRow: w)
-        metrics = FontMetrics(cell: SIMD2(Float(width), Float(height)) / Float(scale), padding: Float(padding / scale),
+        metrics = FontMetrics(cell: SIMD2(Float(width), Float(height)) / Float(scale), padding: Float(padding / scale), lift: Float(lift / scale), scale: Float(scale),
                               advances: advances.map { Float($0 / scale) })
     }
 }

@@ -48,6 +48,11 @@ import Testing
     @Test func everythingInHealthAndAllAlertsAreExplained() {
         let t = ConnectionTracker(step: 1, seesPackets: true)
         for finding in t.findings() { #expect(Explanation.of(finding, nil) != nil, "\(finding.title)") }
+        // Nothing is wrong, so it must not sound as if it were.
+        let good = Explanation.of(Finding(title: "VPN", severity: .good, verdict: "Answers", summary: "", window: "", evidence: []), nil)!
+        #expect(good.level == .calm && good.parts[1].title == "What to look for")
+        let names = Explanation.of(Finding(title: "Unknown names", severity: .good, verdict: "Normal", summary: "", window: "", evidence: []), nil)!
+        #expect(names.parts[2].text.components(separatedBy: "Nothing").count == 2)
         for title in ["VPN", "Known names", "Data in lookups", "Interfaces"] {
             #expect(Explanation.of(Finding(title: title, severity: .warning, verdict: "", summary: "", window: "", evidence: []), nil) != nil, "\(title)")
         }
