@@ -302,7 +302,8 @@ m.keyStatus = "For URLhaus and ThreatFox."
     enum Assistant: CaseIterable {
         case claude, codex
         var name: String { self == .claude ? "Claude Code" : "Codex" }
-        var start: String { self == .claude ? "claude mcp add --scope user mother" : "codex mcp add mother" }
+        /// Claude Code does not replace one that is there already, such as a copy of Mother that has been moved.
+        var start: String { self == .claude ? "claude mcp remove --scope user mother >/dev/null 2>&1; claude mcp add --scope user mother" : "codex mcp add mother" }
     }
     static func command(_ assistant: Assistant) -> String {
         let path = Bundle.main.executablePath ?? "/Applications/Mother.app/Contents/MacOS/Mother"

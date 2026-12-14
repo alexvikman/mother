@@ -257,8 +257,10 @@ Mother has an MCP server, so that Claude, Codex and other AI assistants can look
 For Claude Code:
 
 ```bash
-claude mcp add --scope user mother -- "$PWD/build/Mother.app/Contents/MacOS/Mother" --mcp
+claude mcp add --scope user mother -- /Applications/Mother.app/Contents/MacOS/Mother --mcp
 ```
+
+If it says that mother already exists, run `claude mcp remove --scope user mother` first. The command in Settings does that for you.
 
 For Claude Desktop, add this under `mcpServers` in its configuration file, with the full path:
 
@@ -269,7 +271,7 @@ For Claude Desktop, add this under `mcpServers` in its configuration file, with 
 ### Codex
 
 ```bash
-codex mcp add mother -- "$PWD/build/Mother.app/Contents/MacOS/Mother" --mcp
+codex mcp add mother -- /Applications/Mother.app/Contents/MacOS/Mother --mcp
 ```
 
 Codex in the terminal, the ChatGPT app and the extension for editors share the same settings. Without the `codex` command, add this to `~/.codex/config.toml`, with the full path, and restart the app:
