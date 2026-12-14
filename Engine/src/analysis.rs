@@ -78,6 +78,8 @@ pub struct Analysis {
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
+    /// The same for those that have only been heard saying what they are called, and when that was told.
+    introduced: HashMap<[u8; 4], ([u8; 6], f64)>,
     /// What devices on the local network have said that they are called.
     called: HashMap<IpAddr, String>,
     /// Addresses of this computer.
@@ -108,11 +110,15 @@ impl Analysis {
         if !self.cards.is_empty() && !self.cards.contains(&card) && sender(bytes).is_some_and(|ip| self.own.contains(&ip)) {
             return;
         }
-        self.take(bytes, time);
+        self.look(Some(card), bytes, time);
     }
 
     /// `time` is in seconds and only compared with itself.
     pub fn take(&mut self, bytes: &[u8], time: f64) {
+        self.look(None, bytes, time);
+    }
+
+    fn look(&mut self, card: Option<[u8; 6]>, bytes: &[u8], time: f64) {
         if let Some(u) = protocols::undelivered(bytes) {
             return self.undelivered(&u);
         }
@@ -123,7 +129,7 @@ impl Analysis {
                 if p.from.port() == 53 || p.to.port() == 53 {
                     self.dns(&p, time);
                 } else if p.from.port() == 5353 {
-                    self.announcement(&p);
+                    self.announcement(&p, card, time);
                 } else if !self.tunnel(&p, time) {
                     self.quic(&p, time);
                 }
@@ -172,6 +178,7 @@ impl Analysis {
     pub fn set_own(&mut self, own: HashSet<IpAddr>) {
         if own != self.own {
             self.devices.clear();
+            self.introduced.clear();
             self.called.clear();
             self.own = own;
         }
@@ -187,8 +194,7 @@ impl Analysis {
     pub fn arp(&mut self, bytes: &[u8], time: f64) {
         let Some((address, device)) = protocols::arp(bytes) else { return };
         // Made-up addresses could otherwise push out the one that is being taken.
-        let number = u32::from_be_bytes(address);
-        if !self.networks.is_empty() && !self.networks.iter().any(|(own, mask)| own & mask == number & mask) {
+        if !self.is_here(address) {
             return;
         }
         if self.devices.len() >= MOST_WAITING && !self.devices.contains_key(&address) {
@@ -218,6 +224,30 @@ impl Analysis {
         }
     }
 
+    /// Whether the address is on a network that this computer is on, as far as that is known.
+    fn is_here(&self, address: [u8; 4]) -> bool {
+        let number = u32::from_be_bytes(address);
+        self.networks.is_empty() || self.networks.iter().any(|(own, mask)| own & mask == number & mask)
+    }
+
+    /// Phones can go for hours without an ARP packet that gets here, but say what they are called all the time. ARP is what
+    /// counts where there is any, as one device can speak for another that is asleep.
+    fn introduce(&mut self, address: IpAddr, card: Option<[u8; 6]>, time: f64) {
+        let (IpAddr::V4(ip), Some(card)) = (address, card) else { return };
+        let ip = ip.octets();
+        if self.own.contains(&address) || self.cards.contains(&card) || self.devices.contains_key(&ip) || !self.is_here(ip) {
+            return;
+        }
+        if self.introduced.get(&ip).is_some_and(|(known, when)| *known == card || time - when < CONFLICT) {
+            return;
+        }
+        if self.introduced.len() >= MOST_WAITING {
+            self.introduced.clear();
+        }
+        self.introduced.insert(ip, (card, time));
+        self.lines.push(format!("card\t{address}\t{}", card_name(card)));
+    }
+
     /// Whether the address belongs on a local network.
     fn is_local(address: IpAddr) -> bool {
         match address {
@@ -228,13 +258,18 @@ impl Analysis {
 
     /// Only devices on the local network are listened to, and only about addresses there. One cannot name the address of
     /// another, except that nothing tells which IPv4 address and which IPv6 address belong to the same device.
-    fn announcement(&mut self, p: &Packet) {
+    fn announcement(&mut self, p: &Packet, card: Option<[u8; 6]>, time: f64) {
         if !Self::is_local(p.from.ip()) {
             return;
         }
+        self.introduce(p.from.ip(), card, time);
         for (name, address) in dns::announced(p.content) {
             let is_other = address.is_ipv4() == p.from.is_ipv4() && address != p.from.ip();
-            if !Self::is_local(address) || is_other || self.own.contains(&address) || self.called.get(&address) == Some(&name) {
+            if !Self::is_local(address) || is_other || self.own.contains(&address) {
+                continue;
+            }
+            self.introduce(address, card, time);
+            if self.called.get(&address) == Some(&name) {
                 continue;
             }
             if self.called.len() >= MOST_WAITING {
@@ -829,6 +864,47 @@ mod tests {
         }
         a.lines.retain(|l| l.starts_with("card"));
         assert_eq!(a.lines, ["card\t10.0.0.7\t02:00:00:00:00:07", "card\t10.0.0.7\t02:00:00:00:00:08"]);
+    }
+
+    #[test]
+    fn tells_the_card_of_those_that_say_their_name() {
+        let says = |from: [u8; 4], about: [u8; 4]| {
+            let mut p = udp(false, 5353, 5353, &dns_answer(0, "phone.local", 0, &[IpAddr::from(about)]));
+            p[12..16].copy_from_slice(&from);
+            p
+        };
+        let (phone, other, own) = ([2, 0, 0, 0, 0, 7], [2, 0, 0, 0, 0, 8], [2, 0, 0, 0, 0, 2]);
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.set_network([own].into(), vec![(u32::from_be_bytes([10, 0, 0, 2]), 0xffff_ff00)]);
+        a.take_from(phone, &says([10, 0, 0, 7], [10, 0, 0, 7]), 0.0);
+        a.take_from(phone, &says([10, 0, 0, 7], [10, 0, 0, 7]), 100.0);
+        // This computer, one that names another, one from another network, and one where the card is not known.
+        a.take_from(own, &says([10, 0, 0, 2], [10, 0, 0, 2]), 100.0);
+        a.take_from(other, &says([10, 0, 0, 8], [10, 0, 0, 9]), 100.0);
+        a.take_from(other, &says([10, 0, 1, 8], [10, 0, 1, 8]), 100.0);
+        a.take(&says([10, 0, 0, 6], [10, 0, 0, 6]), 100.0);
+        a.lines.retain(|l| l.starts_with("card"));
+        assert_eq!(a.lines, ["card\t10.0.0.7\t02:00:00:00:00:07", "card\t10.0.0.8\t02:00:00:00:00:08"]);
+        // ARP knows better, and is not contradicted afterwards.
+        a.lines.clear();
+        a.arp(&[&[0, 1, 8, 0, 6, 4, 0, 1][..], &other, &[10, 0, 0, 7], &[0; 10]].concat(), 101.0);
+        a.take_from(phone, &says([10, 0, 0, 7], [10, 0, 0, 7]), 300.0);
+        assert_eq!(a.lines, ["card\t10.0.0.7\t02:00:00:00:00:08"]);
+        // Over IPv6, which says nothing about IPv4 but by what is in it.
+        let b = dns_answer(0, "pad.local", 0, &["10.0.0.5".parse().unwrap()]);
+        let mut p = udp(true, 5353, 5353, &b);
+        p[8..24].copy_from_slice(&[&[0xfe, 0x80][..], &[0; 13], &[5]].concat());
+        a.lines.clear();
+        a.take_from([2, 0, 0, 0, 0, 5], &p, 301.0);
+        assert_eq!(a.lines, ["card\t10.0.0.5\t02:00:00:00:00:05", "device\t10.0.0.5\tpad.local"]);
+        // Many made-up ones do not fill the memory.
+        a.set_network([own].into(), vec![]);
+        for i in 0..5000u16 {
+            let [x, y] = i.to_be_bytes();
+            a.take_from(other, &says([10, 9, x, y], [10, 9, x, y]), 400.0);
+        }
+        assert!(a.introduced.len() <= MOST_WAITING);
     }
 
     #[test]
