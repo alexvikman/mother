@@ -132,7 +132,7 @@ public final class InquiryDesk: @unchecked Sendable {
             question += part[..<length]
         }
         guard let length = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<length]) as? [String: Any],
-              let reply = reply(to: asked, watch) else { return }
+              let reply = reply(to: asked, watch, from: client) else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: reply) else { return }
         let last = ContinuousClock.now + .seconds(10)
         var sent = 0
@@ -144,9 +144,14 @@ public final class InquiryDesk: @unchecked Sendable {
     }
 
     /// Only questions sealed with Mother's key are answered, and the answer is sealed too. Who is at the other end of the socket is then of
-    /// no importance: those without the key cannot ask, and learn nothing from listening in or passing it on.
-    private func reply(to asked: [String: Any], _ watch: Watch) -> [String: Any]? {
-        guard let sealed = asked["sealed"] as? String else { return ["mistake": Self.noKey] }
+    /// no importance: those without the key cannot ask, and learn nothing from listening in or passing it on. Only the last versions before
+    /// `Renewal` are told by who they are instead, as they had the key until Mother was updated.
+    private func reply(to asked: [String: Any], _ watch: Watch, from client: FileHandle) -> [String: Any]? {
+        guard let sealed = asked["sealed"] as? String else {
+            guard let tool = asked["tool"] as? String, let arguments = asked["arguments"] as? [String: Any], let asker = Earlier.asker(at: client) else { return ["mistake": Self.noKey] }
+            let (kind, text) = answer(tool, arguments, watch, asker)
+            return [kind == "answer" ? kind : "mistake": text]
+        }
         guard let sealer = key(), let data = Data(base64Encoded: sealed), let f = sealer.open(data, "question"), f.count == 8, let pid = pid_t(f[6]), let session = UInt64(f[7]),
               let arguments = try? JSONSerialization.jsonObject(with: Data(f[2].utf8)) as? [String: Any] else { return ["unsealed": true] }
         let (kind, text) = answer(f[1], arguments, watch, f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5], pid: pid, session: session))
@@ -155,7 +160,7 @@ public final class InquiryDesk: @unchecked Sendable {
         return ["sealed": closed.base64EncodedString()]
     }
 
-    static let noKey = "This copy of Mother has no key, so the Mother that is open cannot tell who is asking. Ask the user to open Mother and look under History in its settings, and then to start a new session with the assistant"
+    static let noKey = "This connection to Mother has no key, so the Mother that is open cannot tell who is asking. It may be from before Mother was updated. Ask the user to reconnect mother, in Claude Code with /mcp, or to start a new session with the assistant. If that does not help, ask them to open Mother and look under History in its settings"
 
     private func answer(_ tool: String, _ arguments: [String: Any], _ watch: Watch, _ asker: Asker?) -> (String, String) {
         guard let asker else {

@@ -54,6 +54,52 @@ import Testing
         #expect(try code("{oops") == -32700)
     }
 
+    /// Nothing may be lost between an old version and the one that takes over, so it has to be asked before anything is read.
+    @Test func readsMessagesWhole() throws {
+        let pipe = Pipe(), server = MCPServer { _, _ in "" }, file = pipe.fileHandleForReading.fileDescriptor
+        var seen: [String] = [], pauses = 0
+        pipe.fileHandleForWriting.write(Data("one\ntwö\nth".utf8))
+        server.read(from: file, beforeNext: {
+            pauses += 1
+            var left: Int32 = 0
+            #expect(ioctl(file, 0x4004_667f, &left) == 0 && left == 11, "FIONREAD: all of it is still there")
+        }) { line in
+            seen.append(line)
+            if line == "twö" { pipe.fileHandleForWriting.write(Data("ree\n\nlast".utf8)); try? pipe.fileHandleForWriting.close() }
+        }
+        #expect(seen == ["one", "twö", "three", "", "last"] && pauses == 1, "Not in the middle of a message")
+    }
+
+    @Test func noticesANewVersionOnceItIsWhole() throws {
+        let files = FileManager.default, folder = files.temporaryDirectory.appending(path: UUID().uuidString), app = folder.appending(path: "Mother.app")
+        defer { try? files.removeItem(at: folder) }
+        let program = app.appending(path: "Contents/MacOS/Mother")
+        func put(_ version: String, identifier: String = "local.mother.test", isSigned: Bool = true) throws {
+            try? files.removeItem(at: app)
+            try files.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.copyItem(atPath: "/usr/bin/true", toPath: program.path)
+            let facts = ["CFBundleIdentifier": identifier, "CFBundleExecutable": "Mother", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version]
+            try PropertyListSerialization.data(fromPropertyList: facts, format: .xml, options: 0).write(to: app.appending(path: "Contents/Info.plist"))
+            guard isSigned else { return }
+            let sign = Process()
+            sign.executableURL = URL(filePath: "/usr/bin/codesign"); sign.arguments = ["--force", "--sign", "-", app.path]; sign.standardError = FileHandle.nullDevice
+            try sign.run(); sign.waitUntilExit()
+            try #require(sign.terminationStatus == 0)
+        }
+        try put("1.0")
+        let renewal = try #require(Renewal(app: app, program: program.path, identifier: "local.mother.test"))
+        #expect(!renewal.isDue)
+        try files.removeItem(at: app)
+        #expect(!renewal.isDue, "There is nothing to turn into")
+        try put("1.1", isSigned: false)
+        #expect(!renewal.isDue, "Not all of it is there yet")
+        try put("1.1", identifier: "local.other.test")
+        #expect(!renewal.isDue, "Another app")
+        try put("1.1")
+        #expect(renewal.isDue)
+        #expect(Renewal(app: app, program: "/nowhere", identifier: "x") == nil)
+    }
+
     @Test func answersQuestions() throws {
         for tool in Inquiry.tools where !["inspect_program", "history", "list_rules", "try_rule", "propose_rule"].contains(tool.name) { #expect(try ask(tool.name)["watching"] != nil, "\(tool.name)") }
         func apps(_ arguments: [String: Any]) throws -> [String] { try #require(try ask("list_connections", arguments)["connections"] as? [[String: Any]]).compactMap { $0["app"] as? String } }

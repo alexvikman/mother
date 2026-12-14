@@ -25,11 +25,38 @@ public final class MCPServer {
     init(ask: @escaping (String, [String: Any]) throws -> String) { self.ask = ask }
 
     /// Until the assistant hangs up.
-    public func run() {
-        while let line = readLine() {
-            guard let reply = reply(to: line) else { continue }
-            FileHandle.standardOutput.write(Data((reply + "\n").utf8))
+    public func run(renewal: Renewal? = Renewal()) {
+        if CommandLine.arguments.contains(Renewal.mark) {
+            // The new version may be able to do more than the one before.
+            for list in ["tools", "prompts"] { say(write(["method": "notifications/\(list)/list_changed"])) }
         }
+        read(from: STDIN_FILENO, beforeNext: { renewal?.turnIfDue() }) { line in
+            if let reply = reply(to: line) { say(reply) }
+        }
+    }
+
+    private func say(_ message: String) { FileHandle.standardOutput.write(Data((message + "\n").utf8)) }
+
+    /// Calls `beforeNext` when a new message has come but nothing of it has been read, so that a new version can read it instead.
+    func read(from file: Int32, beforeNext: () -> Void, take: (String) -> Void) {
+        var waiting = Data(), part = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            var ready = pollfd(fd: file, events: Int16(POLLIN), revents: 0)
+            guard poll(&ready, 1, -1) > 0 else {
+                if errno == EINTR { continue }
+                return
+            }
+            if waiting.isEmpty { beforeNext() }
+            let length = Darwin.read(file, &part, part.count)
+            if length < 0, errno == EINTR || errno == EAGAIN { continue }
+            guard length > 0 else { break }
+            waiting += part[..<length]
+            while let end = waiting.firstIndex(of: 10) {
+                take(String(decoding: waiting[..<end], as: UTF8.self))
+                waiting = Data(waiting[(end + 1)...])
+            }
+        }
+        if !waiting.isEmpty { take(String(decoding: waiting, as: UTF8.self)) }
     }
 
     /// Nil when no reply is expected.
@@ -50,7 +77,7 @@ public final class MCPServer {
             let asked = parameters["protocolVersion"] as? String ?? ""
             return write(["id": id, "result": [
                 "protocolVersion": Self.versions.contains(asked) ? asked : Self.versions[0],
-                "capabilities": ["tools": [String: Any](), "prompts": [String: Any]()],
+                "capabilities": ["tools": ["listChanged": true], "prompts": ["listChanged": true]],
                 "serverInfo": ["name": "mother", "title": "Mother", "version": Updates.current ?? "0"],
                 "instructions": Inquiry.instructions,
             ]])

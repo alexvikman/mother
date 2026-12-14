@@ -406,6 +406,10 @@ import Testing
         // Those without the key get nothing, whoever they say they are.
         let plain = refusal { try #require(InquiryDesk.ask(socket, "list_connections", earlier, asker: claude)).get() }
         #expect(plain?.description == InquiryDesk.noKey)
+        // An earlier version is told by what the kernel says it is, which others cannot choose.
+        let pair = try #require(LocalSocket.connect(socket)), other = try #require(Earlier.Peer(pair))
+        #expect(other.pid == getpid() && other.fingerprint.count == 40 && !Earlier.versions.contains(other.fingerprint) && Earlier.asker(at: pair) == nil)
+        #expect(!other.isClosed && Earlier.asker(at: pair, versions: [other.fingerprint]) == nil, "The tests are open to other programs")
         let wrong = Sealer(SymmetricKey(size: .bits256))
         #expect(throws: Inquiry.Mistake.self) { try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: wrong, asker: claude)).get() }
         #expect(try #require(InquiryDesk.ask(socket, "list_connections", earlier, sealer: wrong, asker: claude) { sealer }).get().contains("yesterday.example"), "Reads the key again")

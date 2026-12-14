@@ -318,6 +318,8 @@ Any assistant that can start a local MCP server over stdio can use Mother, if it
 
 The server asks the Mother that is open. If none is open, it watches by itself from the first question, but then without names and without anything that has been saved. So leave Mother open.
 
+When Mother is updated, the connection moves over to the new version by itself with the next question, so there is nothing to reconnect. Mother asks once more whether the assistant may see the traffic.
+
 There are also questions ready to ask, which Claude Code shows as commands such as `/mcp__mother__week`. In an assistant that does not show them, ask in your own words.
 
 | Question | |
