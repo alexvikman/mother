@@ -30,7 +30,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         NSStatusBar.system.removeStatusItem(item)
     }
 
-    /// The M of the app's icon. As a template, macOS draws it light on a dark menu bar and dark on a light one.
+    /// An M made of bars, as of traffic. As a template, macOS draws it light on a dark menu bar and dark on a light one.
     static let icon = draw(hasDot: false)
     static let iconWithDot = draw(hasDot: true)
 
