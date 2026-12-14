@@ -120,6 +120,33 @@ private final class Trial {
         #expect(s.take(state(), at: 100_010).count == Surroundings.mostTold - 1)
     }
 
+    @Test func tellsWhoMadeADevice() {
+        let file = Data("0055DA\tShared\n0055DA1\tSmall One\n0055DA123\tTiny One\n5CE91E\tApple\nA89C78\tEspressif\n".utf8)
+        for makers in [Makers(file), Makers(Data([1]) + file).name(of: "5c:e9:1e:0:0:0") == nil ? Makers((Data([1]) + file).dropFirst()) : Makers(Data())] {
+            #expect(makers.name(of: "5c:e9:1e:00:11:22") == "Apple" && makers.name(of: "A8:9C:78:00:11:22") == "Espressif")
+            #expect(makers.name(of: "00:55:da:12:3f:ff") == "Tiny One" && makers.name(of: "00:55:da:1f:ff:ff") == "Small One" && makers.name(of: "00:55:da:ff:ff:ff") == "Shared")
+            for unknown in ["5c:e9:1f:00:11:22", "00:00:00:00:00:00", "fc:ff:ff:ff:ff:ff", "5e:e9:1e:00:11:22", "", "5c:e9:1e", "hello"] { #expect(makers.name(of: unknown) == nil, "\(unknown)") }
+        }
+        #expect(Makers(Data()).name(of: "5c:e9:1e:00:11:22") == nil && Makers(Data("no tabs".utf8)).name(of: "5c:e9:1e:00:11:22") == nil)
+        #expect(Makers.standard.name(of: "5c:e9:1e:00:11:22") == "Apple" && Makers.standard.name(of: "24:5e:be:00:11:22") == "QNAP Systems")
+
+        let s = Trial(), router = state().places[0].router
+        s.surroundings.makers = { Makers(file).name(of: $0) }
+        #expect(PacketNews(line: "card\t192.168.1.5\t5c:e9:1e:00:11:22") == .card(ip: "192.168.1.5", card: "5c:e9:1e:00:11:22"))
+        s.surroundings.hear("TV.local", for: "192.168.1.5")
+        for (ip, card) in [("192.168.1.5", "5c:e9:1e:00:11:22"), ("192.168.1.30", "a8:9c:78:00:11:22"), ("192.168.1.9", "fa:9c:78:00:11:22"), (router, "a8:9c:78:99:99:99")] { s.surroundings.see(card, at: ip) }
+        for t in [0.0, 5] { _ = s.take(state(), at: t) }
+        let all = s.surroundings.devices
+        #expect(all.first?.name == "TV" && all.first?.about == "Made by Apple" && all.count == 4)
+        #expect(s.surroundings.device(at: "192.168.1.30")?.about == "Made by Espressif" && s.surroundings.device(at: router)?.about == "Router, made by Espressif")
+        #expect(s.surroundings.device(at: "192.168.1.9")?.isHiding == true && s.surroundings.device(at: "192.168.1.9")?.about == "")
+        // It is given to someone else, who then says a name. Only those that do are told about.
+        s.surroundings.see("5c:e9:1e:33:33:33", at: "192.168.1.30"); s.surroundings.see("a8:9c:78:55:55:55", at: "192.168.1.31")
+        s.surroundings.hear("Lamp.local", for: "192.168.1.30")
+        let alerts = s.take(state(), at: 100_000)
+        #expect(alerts.count == 1 && alerts[0].text.contains("made by Apple") && s.surroundings.devices.count == 5)
+    }
+
     @Test func countsEachNetworkAndWarns() {
         let u = Trial()
         #expect(u.take(5_000_000_000, home, day: "2026-12-13", at: 1).isEmpty)

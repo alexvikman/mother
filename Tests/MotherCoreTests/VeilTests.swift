@@ -100,6 +100,9 @@ import Testing
         interfaces.take([reading], 1)
         #expect(leaks(veil.cover(interfaces)) == [])
         #expect(leaks(veil.cover(Device(name: "Alexanders-iPhone", network: "acme", addresses: ["192.168.1.7"], first: 1))) == [])
+        var bulb = Device(name: "", network: "acme", addresses: ["192.168.1.7"], first: 1)
+        bulb.maker = "Acme Bulbs"
+        #expect(leaks(veil.cover(bulb)) == [] && veil.cover(bulb).name == "" && !veil.cover(bulb).maker.isEmpty)
         var socket = SocketReading(id: 1)
         socket.app = "Dropbox"; socket.process = "Dropbox Helper"; socket.path = "/Users/alexander/Dropbox"; socket.localPort = 80; socket.state = .listen; socket.localIP = "192.168.1.7"
         let listener = Listener(socket)!

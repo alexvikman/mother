@@ -167,6 +167,8 @@ public enum PacketNews: Sendable, Equatable {
     case conflict(Conflict)
     /// What a device on the local network says that it is called.
     case device(ip: String, name: String)
+    /// Which network card has an address on the local network.
+    case card(ip: String, card: String)
     /// Of the helper. Comes first.
     case version(Int)
     case reading([String])
@@ -201,6 +203,9 @@ public enum PacketNews: Sendable, Equatable {
         case "device":
             guard parts.count == 3 else { return nil }
             self = .device(ip: parts[1], name: parts[2])
+        case "card":
+            guard parts.count == 3 else { return nil }
+            self = .card(ip: parts[1], card: parts[2])
         default:
             guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, parts[2], local, parts[4], remote)
@@ -336,6 +341,8 @@ public struct Annotator: Sendable {
                 flows[key]?.hasName = true
                 result.append(.identified(known.id, Identity(host: name)))
             }
+        // Nothing that changes a connection.
+        case .card: break
         case .conflict(let conflict): result.append(.conflict(conflict))
         case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
         case .secure(let key, let security): identify(key) { Security.learn(security, &$0.security) }

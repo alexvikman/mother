@@ -85,6 +85,7 @@ Protocols are recognised by what is said, on any port: TLS, QUIC, HTTP, SSH, MyS
 - Apps can hide the name with Encrypted Client Hello. Mother can tell when it goes through Cloudflare, and then says in Details that the name is hidden. Elsewhere it shows the name of the outer server, as hiding a name is made to look like not hiding one.
 - Some apps, such as a VPN, send from a UDP port that is open to anyone, and the kernel does not know to whom. With names on, about one in 64 of those packets is read to find out.
 - Devices on the local network, such as printers, are called what they call themselves over Bonjour. Mother only listens and never asks, so it can take a while before a name is known.
+- Who made a device is told by the address of its network card, see below.
 - Encrypted DNS is not seen in the DNS view. macOS looks up names on behalf of apps, so lookups are not tied to an app.
 
 ### How keys are agreed on
@@ -140,7 +141,7 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **A program uses the network for the first time**, or has not used it for as long as history is kept. An app that has been updated or moved is not new if its maker is the same. Parts of macOS are left out, except shells and the like.
 - **A program is signed by someone else than before**, or is no longer signed. An update from the same maker says nothing, and neither does a program that was never signed by a known maker. Mother looks twice, half a minute apart, so that an update under way is not mistaken for this.
 - **A program opens a port** for TCP that others on the network can reach.
-- **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only knows those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
+- **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only tells about those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
 - **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
 - **Something contacts a harmful site**, if the lists are on.
 - **A network is close to its limit**, or has reached it.
@@ -185,6 +186,12 @@ Mother tells you when an app has sent or received far more in a day than it tend
 What does not fit through a connection waits in line, most often in the router, and everything that is sent after it waits just as long. A large upload can make a call stutter that way, even though the call needs very little. Mother sees it as answers to all other apps taking longer, and tells which app it is, such as *Dropbox sends 4.1 MB/s*, *22 → 340 ms*. It shows under **Under load** in Health after ten seconds, and as a notification after half a minute, at most once a day for each app.
 
 It goes by how long the kernel says that answers take, so nothing is sent to find out. At least three places that other apps talk to have to answer at least 100 ms later than before, and some app has to send 100 KB or receive 500 KB a second. What is slow anyway, as with a weak Wi-Fi, is left out, and so is what another device at home does. With few other connections open there is nothing to go by.
+
+### Devices nearby
+
+**Interfaces** lists the devices that Mother has heard on the local network, with what they say that they are called and who made their network card. An address that tells nothing by itself can then turn out to be the printer. The maker is often the one that made the device, but small things such as lamps tend to show who made the chip, such as Espressif.
+
+It needs the helper, which only listens and never asks, so it can take a while before all are there. Phones and computers often make up an address for each network, and are then shown as *Hidden*. The same goes for many routers. Only IPv4 tells which card has an address. The makers are from [IEEE](https://standards-oui.ieee.org) and come with Mother in `Resources/makers.txt`, which `scripts/update-makers.sh` makes anew.
 
 ### Privacy
 

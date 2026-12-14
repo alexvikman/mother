@@ -13,7 +13,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Mother"
 cp Engine/target/release/mother-engine "$APP/Contents/MacOS/mother-engine"
 codesign --force --sign - --options runtime --identifier local.mother.engine "$APP/Contents/MacOS/mother-engine"
-cp Resources/AppIcon.icns Resources/services.txt Resources/kinds.txt "$APP/Contents/Resources/"
+cp Resources/AppIcon.icns Resources/services.txt Resources/kinds.txt Resources/makers.txt "$APP/Contents/Resources/"
 for NAME in server-country origin-asn; do
   if [ -f "Data/$NAME.mmdb" ]; then
     cp "Data/$NAME.mmdb" "$APP/Contents/Resources/"

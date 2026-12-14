@@ -198,7 +198,7 @@ final class Monitor {
     var awayReport: Absence.Report? { hidesNames ? report.map { veil.cover($0) } : report }
     /// Whether it is shown above everything else.
     private(set) var tellsOfAbsence = false
-    private var surroundings = Surroundings(), usage = NetworkUsage()
+    private var surroundings = { var s = Surroundings(); s.makers = { Makers.standard.name(of: $0) }; return s }(), usage = NetworkUsage()
     var devices: [Device] { hidesNames ? surroundings.devices.map { veil.cover($0) } : surroundings.devices }
     private let reader: NetworkReader?
     private var sinceReading = 0.0, harmfulUntil = -Double.infinity
@@ -617,6 +617,7 @@ final class Monitor {
         }
         harmfulUntil = max(harmfulUntil, live.harmful.last?.time ?? harmfulUntil)
         for (ip, name) in capture?.takeNames() ?? [:] { surroundings.hear(name, for: ip) }
+        for (ip, card) in capture?.takeCards() ?? [:] { surroundings.see(card, at: ip) }
         sinceReading += 1
         if sinceReading >= 5 || !surroundings.isSettled {
             sinceReading = 0
@@ -774,9 +775,9 @@ final class Monitor {
         explaining?.cancel()
         explained = (app, nil, "")
         mode = .explain
-        let hasNames = seesPackets, tracker = tracker, listeners = listeners
+        let hasNames = seesPackets, tracker = tracker, listeners = listeners, other = one.flatMap { device(of: $0.flow) }
         func finish(_ facts: ProgramFacts?, _ signs: [Sign]) {
-            explained = (app, one.map { .of($0, facts: facts, signs: signs, hasNames: hasNames) } ?? .of(app, known, facts: facts, signs: signs), "")
+            explained = (app, one.map { .of($0, facts: facts, signs: signs, hasNames: hasNames, device: other) } ?? .of(app, known, facts: facts, signs: signs), "")
             isDirty = true
         }
         if isSimulated { return finish(nil, []) }
@@ -909,6 +910,9 @@ final class Monitor {
 
     /// What the list shows, for saving to a file.
     var shown: [Connection] { listed(where: filter) }
+
+    /// Who is at the other end, on the local network.
+    func device(of flow: Flow) -> Device? { flow.isNearby && !hidesNames && !isSimulated ? surroundings.device(at: flow.ip) : nil }
 
     /// What is known about the program behind a connection. Nil while it is being looked up, which takes a moment as its
     /// signature is checked.

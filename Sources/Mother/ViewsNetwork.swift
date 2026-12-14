@@ -153,12 +153,14 @@ extension Monitor {
         }
         if networks.isEmpty { canvas.text("Nothing yet", left.x + 8, left.y + 30, Palette.tertiary) }
         let x = area.x + half + 40
-        heading("Devices nearby", x, area.y, note: devices.isEmpty ? "" : "\(devices.count) that have said what they are called")
+        heading("Devices nearby", x, area.y, note: devices.isEmpty ? "" : "\(devices.count) that Mother has heard")
         let right = Rect(x: x, y: area.y + 26, w: half, h: area.h - 26)
-        drawList(right, [Column(title: "Name"), Column(title: "Address", width: 250)], count: devices.count, isMain: false, hit: { .copy(devices[$0].address) }) { i in
-            [(devices[i].name, Palette.primary), (devices[i].address, Palette.secondary)]
+        drawList(right, [Column(title: "Name"), Column(title: "Made by", width: 190), Column(title: "Address", width: 250)], count: devices.count, isMain: false, hit: { .copy(devices[$0].address) }) { i in
+            let d = devices[i]
+            return [d.name.isEmpty ? (d.isRouter ? "Router" : "Has not said", d.isRouter ? Palette.primary : Palette.tertiary) : (d.name + (d.isRouter ? ", router" : ""), Palette.primary),
+                    d.maker.isEmpty ? (d.isHiding ? "Hidden" : "Not known", Palette.tertiary) : (d.maker, Palette.secondary), (d.address, Palette.secondary)]
         }
-        if devices.isEmpty { canvas.text(seesPackets ? "None has said what it is called yet" : "Needs the helper, which also gives names to connections", right.x + 8, right.y + 30, Palette.tertiary) }
+        if devices.isEmpty { canvas.text(seesPackets ? "None has been heard yet" : "Needs the helper, which also gives names to connections", right.x + 8, right.y + 30, Palette.tertiary) }
     }
 
     // MARK: - DNS

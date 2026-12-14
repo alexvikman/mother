@@ -27,10 +27,10 @@ public struct Explanation: Sendable, Equatable {
     // MARK: - Connections and apps
 
     /// `signs` are those of the program, and `facts` are missing for traffic that is made up. `hasNames` is whether Mother's helper is running.
-    public static func of(_ c: Connection, facts: ProgramFacts?, signs: [Sign], hasNames: Bool) -> Explanation {
+    public static func of(_ c: Connection, facts: ProgramFacts?, signs: [Sign], hasNames: Bool, device: Device? = nil) -> Explanation {
         let f = c.flow, signs = worthSaying(signs)
         var level = level(of: signs), advice: [String] = []
-        var parts = [Part("The app", describe(f.app, facts)), Part("The other end", otherEnd(f, hasNames))]
+        var parts = [Part("The app", describe(f.app, facts)), Part("The other end", otherEnd(f, hasNames, device))]
         if f.listed?.isHarmful == true {
             level = .serious
             advice.append("Close the page or the app. If you typed in a password there, change it. If you downloaded something, delete it without opening it.")
@@ -124,10 +124,15 @@ public struct Explanation: Sendable, Equatable {
         return text
     }
 
-    private static func otherEnd(_ f: Flow, _ hasNames: Bool) -> String {
+    private static func otherEnd(_ f: Flow, _ hasNames: Bool, _ device: Device?) -> String {
         var text: [String] = []
         if f.ip.isEmpty { text.append("macOS does not say who this is, as the app has a port open that can send to anyone.") }
-        else if f.isNearby { text.append("Another device on your local network, or the router. It does not go out on the internet.") }
+        else if f.isNearby {
+            text.append(device?.isRouter == true ? "The router of your local network." : device != nil ? "Another device on your local network." : "Another device on your local network, or the router.")
+            if let maker = device?.maker, !maker.isEmpty { text.append("Its network card is made by \(maker), which is often also who made the device.") }
+            else if device?.isHiding == true { text.append("It hides who made it, as phones and computers do for your privacy.") }
+            text.append("It does not go out on the internet.")
+        }
         else if let service = f.service {
             text.append((service.name.isEmpty ? "" : "\(service.name). ") + service.kind.meaning)
             if f.host == nil { text.append("That goes by the address, as the name is not known.") }

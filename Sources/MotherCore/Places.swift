@@ -26,15 +26,23 @@ public struct NetworkState: Sendable, Equatable {
     public init(places: [NetworkPlace] = [], servers: [String] = [], proxy: String = "") { self.places = places; self.servers = servers; self.proxy = proxy }
 }
 
-/// Something on the same network as this Mac that has said what it is called, as phones, printers, TVs and computers do for AirDrop, AirPlay
-/// and the like. macOS does not let apps see the rest.
+/// Something on the same network as this Mac. Phones, printers, TVs and computers say what they are called, for AirDrop, AirPlay and the
+/// like. The rest are known by who made their network card.
 public struct Device: Sendable, Identifiable, Equatable {
+    /// Empty when it has not said any.
     public let name: String
     public let network: String
     public internal(set) var addresses: [String] = []
     /// When it was first heard since Mother started, in seconds since 1970.
     public let first: Double
+    /// Who made its network card. Empty when that is not known.
+    public internal(set) var maker = ""
+    /// It has made up the address of its card, as phones do, so nothing tells who made it.
+    public internal(set) var isHiding = false
+    public var isRouter = false
     public var id: String { "\(network)\t\(name)" }
+    /// What is known about it besides its name. Empty when that is nothing.
+    public var about: String { [isRouter ? "Router" : "", maker.isEmpty ? "" : isRouter ? "made by \(maker)" : "Made by \(maker)"].filter { !$0.isEmpty }.joined(separator: ", ") }
     /// The short kind of address says the most.
     public var address: String { addresses.first { !$0.contains(":") } ?? addresses.first ?? "" }
 
@@ -60,6 +68,12 @@ public struct Surroundings: Sendable {
     private var all: [String: Device] = [:]
     /// Said since it was last looked at.
     private var heard: [(name: String, ip: String)] = []
+    /// The network cards on each network, by address, and those that have been seen since it was last looked at.
+    private struct Card: Sendable { let address: String, maker: String, first: Double }
+    private var cards: [String: [String: Card]] = [:]
+    private var seen: [String: String] = [:]
+    /// Who made a network card.
+    public var makers: @Sendable (String) -> String? = { _ in nil }
     private static let mostDevices = 1000
     /// How many have been told about on each network, and since when. A café has new faces all the time.
     private var told: [String: (since: Double, count: Int)] = [:]
@@ -69,10 +83,30 @@ public struct Surroundings: Sendable {
     /// Whether the same has been read twice.
     public var isSettled: Bool { candidate == state }
 
-    /// Those on the network the Mac is on now, in order of name.
-    public var devices: [Device] {
-        let here = state.places.first?.id
-        return all.values.filter { $0.network == here }.sorted { ($0.name.lowercased(), $0.name) < ($1.name.lowercased(), $1.name) }
+    /// Those on the network the Mac is on now, in order of name. Last come those that have none.
+    public private(set) var devices: [Device] = []
+    public func device(at ip: String) -> Device? { devices.first { $0.addresses.contains(ip) } }
+
+    private func listed() -> [Device] {
+        guard let place = state.places.first else { return [] }
+        let cards = cards[place.id] ?? [:]
+        func about(_ device: Device) -> Device {
+            var device = device
+            device.isRouter = device.addresses.contains(place.router)
+            guard let card = device.addresses.lazy.compactMap({ cards[$0] }).first else { return device }
+            device.maker = card.maker
+            device.isHiding = Makers.isMadeUp(card.address)
+            return device
+        }
+        let named = all.values.filter { $0.network == place.id }.sorted { ($0.name.lowercased(), $0.name) < ($1.name.lowercased(), $1.name) }
+        let known = Set(named.flatMap(\.addresses)), rest = Dictionary(grouping: cards.filter { !known.contains($0.key) }, by: \.value.address)
+        func order(_ ip: String) -> UInt32 { ip.split(separator: ".").reduce(0) { $0 << 8 | (UInt32($1) ?? 0) } }
+        let nameless = rest.values.map { items in
+            var device = Device(name: "", network: place.id, first: items.map(\.value.first).min()!)
+            device.addresses = items.map(\.key).sorted { order($0) < order($1) }
+            return device
+        }
+        return (named + nameless.sorted { order($0.address) < order($1.address) }).map(about)
     }
 
     /// What a device says that it is called.
@@ -81,10 +115,16 @@ public struct Surroundings: Sendable {
         heard.append((name, ip))
     }
 
+    /// Which network card has an address.
+    public mutating func see(_ card: String, at ip: String) { if seen.count < Self.mostDevices || seen[ip] != nil { seen[ip] = card } }
+
     /// While the Mac moves between networks, what is read is a little of both. So it has to be the same twice.
     public mutating func take(_ new: NetworkState, at date: Double, _ novelty: inout Novelty) -> [Alert] {
         var alerts: [Alert] = []
-        defer { candidate = new }
+        defer {
+            candidate = new
+            devices = listed()
+        }
         if new == candidate {
             state = new
             alerts += judge(new, date, &novelty)
@@ -100,15 +140,21 @@ public struct Surroundings: Sendable {
             if !all[id]!.addresses.contains(ip), all[id]!.addresses.count < 20 { all[id]!.addresses.append(ip) }
         }
         heard.removeAll()
+        for (ip, card) in seen where cards[place.id]?[ip]?.address != card {
+            guard cards[place.id, default: [:]].count < Self.mostDevices || cards[place.id]![ip] != nil else { continue }
+            cards[place.id, default: [:]][ip] = Card(address: card, maker: makers(card) ?? "", first: date)
+        }
+        seen.removeAll()
+        if cards.count > 50 { cards = cards.filter { $0.key == place.id } }
         // Also those that were here before, as that shows that they still are.
-        for device in devices where novelty.isNew(Seen(.device, place.id, Device.lasting(device.name)), at: date) {
+        for device in listed() where !device.name.isEmpty && novelty.isNew(Seen(.device, place.id, Device.lasting(device.name)), at: date) {
             var count = told[place.id] ?? (date, 0)
             if date - count.since > 86400 { count = (date, 0) }
             count.count += 1
             told[place.id] = count
             guard count.count <= Self.mostTold else { continue }
             alerts.append(Alert(.device, title: "New device on the network: \(device.name)",
-                                text: "It has not been seen on \(place.title) before. Address \(device.address). If you do not know what it is, check who can use your network.\(count.count == Self.mostTold ? " There are many new ones here today, so Mother tells about no more of them until tomorrow." : "")",
+                                text: "It has not been seen on \(place.title) before. \(device.maker.isEmpty ? "" : "Its network card is made by \(device.maker). ")Address \(device.address). If you do not know what it is, check who can use your network.\(count.count == Self.mostTold ? " There are many new ones here today, so Mother tells about no more of them until tomorrow." : "")",
                                 subject: "\(device.name), \(device.address)", filter: device.address.isEmpty ? "" : "host:\(device.address)", date: date))
         }
         return alerts

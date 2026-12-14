@@ -52,6 +52,13 @@ struct Holder {
     /// The one that had it before, and when that changed.
     before: Option<([u8; 6], f64)>,
     said: f64,
+    /// What Mother has been told, and when.
+    told: Option<([u8; 6], f64)>,
+}
+
+/// The address of a network card, as it is usually written.
+fn card_name(card: [u8; 6]) -> String {
+    card.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
 #[derive(Default)]
@@ -190,7 +197,13 @@ impl Analysis {
                 self.devices.clear();
             }
         }
-        let holder = self.devices.entry(address).or_insert(Holder { device, before: None, said: f64::NEG_INFINITY });
+        let holder = self.devices.entry(address).or_insert(Holder { device, before: None, said: f64::NEG_INFINITY, told: None });
+        // Two that fight over an address could otherwise say a lot.
+        let is_own = self.own.contains(&IpAddr::from(address)) || self.cards.contains(&device);
+        if !is_own && holder.told.is_none_or(|(known, when)| known != device && time - when >= CONFLICT) {
+            holder.told = Some((device, time));
+            self.lines.push(format!("card\t{}\t{}", IpAddr::from(address), card_name(device)));
+        }
         if holder.device == device {
             return;
         }
@@ -199,8 +212,7 @@ impl Analysis {
         holder.before = Some((other, time));
         if is_back && time - holder.said >= CONFLICT {
             holder.said = time;
-            let name = |d: [u8; 6]| d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
-            let mut both = [name(device), name(other)];
+            let mut both = [card_name(device), card_name(other)];
             both.sort();
             self.lines.push(format!("conflict\t{}\t{}", IpAddr::from(address), both.join(",")));
         }
@@ -780,6 +792,7 @@ mod tests {
         let talk = |times: &[(u8, f64)]| {
             let mut a = Analysis::default();
             times.iter().for_each(|(device, time)| a.arp(&packet(*device), *time));
+            a.lines.retain(|l| !l.starts_with("card"));
             a.lines
         };
         // Handed over to another device
@@ -800,8 +813,22 @@ mod tests {
                 a.arp(&packet(9, [172, 16, (i >> 8) as u8, i as u8]), time + 1.0);
             }
         }
-        assert_eq!(a.lines.len(), 1);
+        assert_eq!(a.lines.iter().filter(|l| l.starts_with("conflict")).count(), 1);
         assert_eq!(a.devices.len(), 1);
+    }
+
+    #[test]
+    fn tells_which_card_has_an_address() {
+        let packet = |device: u8, last: u8| [&[0, 1, 8, 0, 6, 4, 0, 1][..], &[2, 0, 0, 0, 0, device], &[10, 0, 0, last], &[0; 10]].concat();
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.set_network([[2, 0, 0, 0, 0, 2]].into(), vec![(u32::from_be_bytes([10, 0, 0, 2]), 0xffff_ff00)]);
+        // This computer, another one twice, and the one that takes over its address.
+        for (device, last, time) in [(2, 2, 0.0), (7, 7, 0.0), (7, 7, 100.0), (8, 7, 200.0), (7, 7, 201.0), (8, 7, 202.0)] {
+            a.arp(&packet(device, last), time);
+        }
+        a.lines.retain(|l| l.starts_with("card"));
+        assert_eq!(a.lines, ["card\t10.0.0.7\t02:00:00:00:00:07", "card\t10.0.0.7\t02:00:00:00:00:08"]);
     }
 
     #[test]

@@ -19,6 +19,8 @@ public struct KernelCapture {
     private var askedForResolvers = -Double.infinity
     /// What devices on the local network have said that they are called since it was last taken.
     private var called: [String: String] = [:]
+    /// The same for which network card has which address.
+    private var cards: [String: String] = [:]
 
     /// Without `hasNames` it only tells what any program can ask the kernel about.
     public init(hasNames: Bool = true) throws {
@@ -41,12 +43,18 @@ public struct KernelCapture {
         }
         let news = engine.drain() + news
         for case .device(let ip, let name) in news where called.count < 1000 { called[ip] = name }
+        for case .card(let ip, let card) in news where cards.count < 1000 { cards[ip] = card }
         return annotator.take(assembler.take(sockets.readings, removed: sockets.removed), news, time: now)
     }
 
     public mutating func takeNames() -> [String: String] {
         defer { called.removeAll() }
         return called
+    }
+
+    public mutating func takeCards() -> [String: String] {
+        defer { cards.removeAll() }
+        return cards
     }
 
     /// The servers that macOS asks about names, from all networks and VPNs. Empty when they cannot be told, or when one is a program on

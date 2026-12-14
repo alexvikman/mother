@@ -407,6 +407,8 @@ extension Monitor {
                         // Some addresses are known by themselves, such as those of GitHub in Microsoft's cloud.
                         let known = c.flow.host == nil ? c.flow.service?.name ?? "" : ""
                         canvas.text(canvas.fit(known.isEmpty || c.flow.owner.hasPrefix(known) ? c.flow.owner : known, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
+                    } else if c.flow.host == nil || showsAddresses, let about = device(of: c.flow)?.about, !about.isEmpty, x + field.width - end > 40 {
+                        canvas.text(canvas.fit(about, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
                     } else if let service = c.flow.service, !hasKinds, x + field.width - end > 60 {
                         canvas.text(canvas.fit(service.kind.title, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
                     }
@@ -589,7 +591,7 @@ extension Monitor {
             ("Protocol", f.protocolName, f.isCleartext ? Palette.amber : Palette.primary),
             ("Encryption", f.refusal?.description ?? f.encryptionNote ?? "Not known", f.weakness != nil || f.refusal != nil ? Palette.amber : f.encryption == nil ? Palette.secondary : Palette.primary),
             ("Interface", interfaces.title(of: c.stats.interface) ?? "Not known", Palette.primary),
-            ("Owner", f.owner.isEmpty ? f.isNearby ? "On the local network" : "Not known" : f.owner, f.owner.isEmpty ? Palette.secondary : Palette.primary),
+            ("Owner", f.owner.isEmpty ? f.isNearby ? (["On the local network"] + [device(of: f)?.about ?? ""]).filter { !$0.isEmpty }.joined(separator: ". ") : "Not known" : f.owner, f.owner.isEmpty ? Palette.secondary : Palette.primary),
             ("Country", place, f.country.isEmpty ? Palette.secondary : Palette.primary),
             ("Open for", c.endedAt.map { "\(lasted), ended \(Format.ago(tracker.clock - $0))" } ?? lasted, Palette.primary),
             ("Rule", ruleText, match?.action == .block ? Palette.red : Palette.primary),

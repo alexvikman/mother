@@ -169,7 +169,11 @@ public struct Veil: Sendable {
         return new
     }
 
-    public mutating func cover(_ d: Device) -> Device { Device(name: "device-\(number(.device, Self.short(d.name)))", network: network(d.network), addresses: d.addresses.map { ip($0) }, first: d.first) }
+    public mutating func cover(_ d: Device) -> Device {
+        var new = Device(name: d.name.isEmpty ? "" : "device-\(number(.device, Self.short(d.name)))", network: network(d.network), addresses: d.addresses.map { ip($0) }, first: d.first)
+        new.maker = owner(d.maker); new.isHiding = d.isHiding; new.isRouter = d.isRouter
+        return new
+    }
 
     /// Says what sort of thing it is, but not what.
     public mutating func cover(_ a: Alert) -> Alert {
