@@ -2,7 +2,8 @@
 # Makes Resources/kinds.txt from the latest lists of what domains are for, so that Mother can tell telemetry from music also for
 # what is not in Resources/services.txt. Look through the difference before it is committed, as anyone can suggest changes to them.
 #
-# From https://github.com/v2fly/domain-list-community, MIT licence, about 400 kB.
+# From https://github.com/v2fly/domain-list-community, MIT licence, about 400 kB, and from GitHub its own addresses. Many of those are in
+# Microsoft's cloud, where only the address tells that it is GitHub when the name is not known.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,9 +14,12 @@ trap 'rm -rf "$NEW"' EXIT
 COMMIT=$(curl -fsSL --proto '=https' --max-filesize 1000 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/master")
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "GitHub did not say which version is the latest." >&2; exit 1; }
 curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 20000000 -o "$NEW/lists.tgz" "https://codeload.github.com/$REPO/tar.gz/$COMMIT"
+curl -fsSL --proto '=https' --max-filesize 5000000 -o "$NEW/github.json" "https://api.github.com/meta"
 
 # Read from the archive as it is, so that nothing in it ends up anywhere else.
-python3 -I - "$NEW/lists.tgz" "$COMMIT" > "$NEW/kinds.txt" <<'PYTHON'
+python3 -I - "$NEW/lists.tgz" "$COMMIT" "$NEW/github.json" > "$NEW/kinds.txt" <<'PYTHON'
+import ipaddress
+import json
 import re
 import sys
 import tarfile
@@ -93,6 +97,14 @@ for kind, names in KINDS:
 
     sections.append((kind, sorted(d for d in domains if not is_covered(d))))
 
+# Single addresses only, as the networks that are GitHub's own are known by their owner.
+with open(sys.argv[3]) as file:
+    meta = json.load(file)
+networks = {ipaddress.ip_network(n) for part in ("api", "git", "web", "packages") for n in meta[part]}
+addresses = sorted(n.network_address for n in networks if n.num_addresses == 1 and n.version == 4 and n.is_global)
+if not 20 < len(addresses) < 500:
+    sys.exit("The addresses of GitHub did not look right, so the old ones are kept.")
+
 if not licence.startswith("MIT License") or not 5_000 < sum(len(d) for _, d in sections) < 60_000:
     sys.exit("The lists did not look right, so the old ones are kept.")
 
@@ -104,6 +116,8 @@ for line in licence.strip().splitlines():
 for kind, domains in sections:
     print(f"\n[{kind}]")
     print("\n".join(domains))
+    if kind == "development":
+        print("GitHub: " + " ".join(f"={a}" for a in addresses))
 PYTHON
 
 mv "$NEW/kinds.txt" Resources/kinds.txt

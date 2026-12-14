@@ -262,6 +262,22 @@ public struct ConnectionTracker: Sendable {
         let room = max(Self.historyLimit - history.count, 0)
         history = past.suffix(room) + history
         markListed()
+        for c in connections.values where c.isOpen { recognise(c) }
+    }
+
+    /// A name is only said when a connection begins. One that was open already when Mother started may have been seen by the Mother before.
+    private mutating func recognise(_ c: Connection) {
+        let f = c.flow
+        guard !f.ip.isEmpty, f.localPort > 0, let i = history.lastIndex(where: {
+            // Two connections cannot have the same ends at the same time.
+            $0.isRestored && $0.flow.localPort == f.localPort && $0.flow.pid == f.pid && $0.flow.ip == f.ip && $0.flow.port == f.port && $0.flow.transport == f.transport
+                && $0.flow.path == f.path && c.openedOn > $0.openedOn - 2 && c.openedOn < ($0.endedOn ?? 0) + 2
+        }) else { return }
+        let old = history.remove(at: i).flow
+        trimmed += 1
+        var identity = Identity(host: f.host == nil ? old.host : nil, proto: f.host == nil ? old.proto : nil, security: f.security == nil ? old.security : nil)
+        if f.opener == nil { identity.opener = old.opener }
+        identify(f.id, identity)
     }
 
     /// Looks everything up again, as when a list has been fetched.
@@ -297,6 +313,7 @@ public struct ConnectionTracker: Sendable {
             add(flow, .live, age: age)
             connections[flow.id]?.stats = stats
             time(flow, stats)
+            if let c = connections[flow.id] { recognise(c) }
 
         case .updated(let id, let stats):
             guard var item = connections[id] else { return }

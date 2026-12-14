@@ -404,7 +404,9 @@ extension Monitor {
                     }
                     // An address says nothing by itself.
                     if c.flow.host == nil || showsAddresses, !c.flow.owner.isEmpty, x + field.width - end > 40 {
-                        canvas.text(canvas.fit(c.flow.owner, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
+                        // Some addresses are known by themselves, such as those of GitHub in Microsoft's cloud.
+                        let known = c.flow.host == nil ? c.flow.service?.name ?? "" : ""
+                        canvas.text(canvas.fit(known.isEmpty || c.flow.owner.hasPrefix(known) ? c.flow.owner : known, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
                     } else if let service = c.flow.service, !hasKinds, x + field.width - end > 60 {
                         canvas.text(canvas.fit(service.kind.title, x + field.width - end), end, y, selected ? soft : Palette.tertiary)
                     }

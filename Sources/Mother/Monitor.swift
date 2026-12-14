@@ -365,11 +365,20 @@ final class Monitor {
     /// Saves from now on, and fetches what was saved before into the history.
     func keep(in archive: Archive) {
         self.archive = archive
-        archive.latest(ConnectionTracker.historyLimit, clock: live.clock) { [weak self] past in Task { @MainActor in self?.restore(past) } }
+        fetchPast()
+    }
+
+    private var hasPast = false
+    private func fetchPast() {
+        archive?.latest(ConnectionTracker.historyLimit, clock: live.clock) { [weak self] past in Task { @MainActor in self?.restore(past) } }
     }
 
     private func restore(_ past: [Connection]) {
+        guard !hasPast else { return }
+        hasPast = true
         live.restore(past)
+        // Some that are open may have got their names back.
+        if !watchlist.isEmpty { showWatchlist() }
         isDirty = true
     }
 
@@ -497,13 +506,14 @@ final class Monitor {
 
     /// Fetches what is known from before. The key to it may come later than Mother starts.
     private func recall(_ dt: Double) {
-        guard let archive, !hasRecalled else { return }
+        guard let archive, !hasRecalled || !hasPast else { return }
         // With nothing saved, everything is new, and then nothing is said about it for a day.
         if archive.days == 0 { if knownPrograms == nil { knownPrograms = KnownPrograms([], now: live.date) }; return }
         sinceRecall += dt
         // Soon, as who signed a program is replaced when its next connection is saved.
         guard sinceRecall >= 1 else { return }
         sinceRecall = 0
+        if !hasPast { fetchPast() }
         archive.recall { [weak self] memory in Task { @MainActor in self?.remember(memory) } }
     }
 
@@ -540,6 +550,7 @@ final class Monitor {
         knownPrograms = KnownPrograms([], now: live.date)
         usage.forget()
         hasRecalled = true
+        hasPast = true
         hasRecalledWatchlist = true
         watchlist.forget()
         saveWatchlist()

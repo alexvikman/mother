@@ -83,6 +83,13 @@ public struct ProgramFacts: Sendable, Equatable {
     public var script = ""
     /// The program that started it, the one that started that, and so on.
     public var ancestors: [String] = []
+    /// What Homebrew says about it, if that is where it lies.
+    public var package: Package?
+    public struct Package: Sendable, Equatable {
+        /// Empty when it does not say.
+        public let about: String, site: String
+        public init(about: String, site: String) { self.about = about; self.site = site }
+    }
 
     public init(path: String = "", signature: Signature = .unknown) { self.path = path; self.signature = signature }
 }
@@ -227,6 +234,7 @@ public struct SecurityCheck {
         switch signature { case .apple, .appStore, .unknown, .broken: false; default: true }
     }
 
+    static let unvouched = "Nobody vouches for this program, and it uses the internet"
     private static func homebrew(_ path: String) -> Bool { ["/opt/homebrew/", "/usr/local/", "/opt/local/"].contains { path.hasPrefix($0) } }
 
     // MARK: - The check
@@ -295,7 +303,7 @@ public struct SecurityCheck {
         if let place = Self.oddPlace(p.path), !outside.isEmpty || !p.listeners.isEmpty, !isTrusted {
             add(.medium, "Runs from \(place)", ["Signature: \(f.signature.description)"] + places + origin, "Unwanted programs often live here, as no password is needed to put them there. Developer tools do too.")
         } else if !outside.isEmpty, [.adHoc, .none].contains(f.signature) || { if case .other = f.signature { true } else { false } }() {
-            add(Self.homebrew(p.path) ? .low : .medium, "Nobody vouches for this program, and it uses the internet", ["Signature: \(f.signature.description)"] + places + origin,
+            add(Self.homebrew(p.path) ? .low : .medium, Self.unvouched, ["Signature: \(f.signature.description)"] + places + origin,
                 "Most malware for Mac is unsigned or signed ad hoc. So is what you build yourself or install with Homebrew.")
         }
 

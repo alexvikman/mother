@@ -28,7 +28,7 @@ public struct Explanation: Sendable, Equatable {
 
     /// `signs` are those of the program, and `facts` are missing for traffic that is made up. `hasNames` is whether Mother's helper is running.
     public static func of(_ c: Connection, facts: ProgramFacts?, signs: [Sign], hasNames: Bool) -> Explanation {
-        let f = c.flow, signs = signs.sorted { $0.level > $1.level }
+        let f = c.flow, signs = worthSaying(signs)
         var level = level(of: signs), advice: [String] = []
         var parts = [Part("The app", describe(f.app, facts)), Part("The other end", otherEnd(f, hasNames))]
         if f.listed?.isHarmful == true {
@@ -58,7 +58,7 @@ public struct Explanation: Sendable, Equatable {
 
     /// `connections` are those of the app that are known of.
     public static func of(_ app: String, _ connections: [Connection], facts: ProgramFacts?, signs: [Sign]) -> Explanation {
-        let signs = signs.sorted { $0.level > $1.level }
+        let signs = worthSaying(signs)
         var parts = [Part("The app", describe(app, facts))], level = level(of: signs), advice: [String] = []
         func most(_ name: (Flow) -> String?) -> [String] {
             var sums: [String: (bytes: Double, count: Int)] = [:]
@@ -87,6 +87,9 @@ public struct Explanation: Sendable, Equatable {
         return Explanation(title: app, subject: "", level: level, parts: parts)
     }
 
+    /// The worst first. That nobody vouches for a program is said about the app already, so it is only repeated when it weighs something.
+    private static func worthSaying(_ signs: [Sign]) -> [Sign] { signs.filter { $0.level > .low || $0.title != SecurityCheck.unvouched }.sorted { $0.level > $1.level } }
+
     private static func level(of signs: [Sign]) -> Level { signs.contains { $0.level == .high } ? .serious : signs.contains { $0.level == .medium } ? .look : .calm }
 
     private static func list(_ items: [String]) -> String { items.count < 2 ? items.first ?? "" : items.dropLast().joined(separator: ", ") + " and " + items.last! }
@@ -106,6 +109,9 @@ public struct Explanation: Sendable, Equatable {
         case .developer(let name, let isNotarized):
             text = "Made by \(maker(name)), and Apple knows who that is." + (isNotarized ? " Apple has also scanned it for known malware." : "")
         case .other(let name): text = "Signed by \(maker(name)), but not in a way that is meant for giving apps to others. Apple does not vouch for it."
+        case .adHoc where f.package != nil, .none where f.package != nil:
+            let about = Alert.tidy(f.package?.about ?? "", 120), site = Alert.tidy(f.package?.site ?? "", 60)
+            text = "Installed with Homebrew" + (about.isEmpty ? "." : ", which describes it as \"\(about)\"\(site.isEmpty ? "" : " from \(site)").") + " What Homebrew installs is seldom signed, so Mother goes by where the file is."
         case .adHoc, .none: text = "Nobody vouches for it. That is normal for what you build yourself or install with Homebrew, but otherwise a reason to ask where it came from."
         case .broken: text = "Its file has been changed after it was signed, so it may not be what its maker sent out."
         case .unknown: text = f.fileExists ? "Mother could not read who made it." : "Its file is gone, so it is not known who made it. That happens when an app is updated while it runs."

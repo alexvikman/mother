@@ -59,6 +59,9 @@ import Testing
     @Test func goesByTheAddressWithoutAName() {
         #expect(Self.book.find(host: nil, address: "1.1.1.1", owner: "Cloudflare, Inc.")?.description == "Cloudflare DNS, network services")
         #expect(Self.book.find(host: nil, address: "104.16.1.1", owner: "Cloudflare, Inc.")?.kind == .delivery)
+        // Much of GitHub is in Microsoft's cloud.
+        #expect(Self.book.find(host: nil, address: "4.225.11.201", owner: "Microsoft Corporation") == Service(name: "GitHub", kind: .development))
+        #expect(Self.book.find(host: nil, address: "4.225.11.1", owner: "Microsoft Corporation")?.name == "Microsoft")
         // Anyone can choose what their network is called, so it has to be the very same.
         #expect(Self.book.find(host: nil, address: "5.5.5.5", owner: "Cloudflare, Inc. Fans") == nil && Self.book.find(host: nil, address: "5.5.5.5") == nil)
         // With a name, it is the name that counts.

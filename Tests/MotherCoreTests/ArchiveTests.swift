@@ -126,6 +126,32 @@ import Testing
         #expect(try all(reader()).count == before)
     }
 
+    @Test func namesComeBackAfterARestart() throws {
+        defer { clean() }
+        var t = tracker(at: now - 100)
+        t.handle(.opened(flow(1))); t.handle(.opened(flow(2, "other.example", localPort: 50_001))); t.handle(.opened(flow(3, "third.example", localPort: 50_002)))
+        for _ in 0..<60 { t.date += 1; t.advance(1) }
+        let first = archive(session: 1)
+        first.save(t, open: true)
+        #expect(first.finish(seconds: 10))
+        let past = try reader().latest(5000, before: Int64(now * 1000), clock: 0)
+        func bare(_ id: UInt64, pid: Int32 = 7, localPort: UInt16 = 50_000) -> Flow { Flow(id: id, app: "Hush", process: "HushHelper", pid: pid, host: nil, ip: "9.8.7.6", localPort: localPort, path: "/opt/hidden/Hush") }
+        // Whichever comes first, the connections or what was saved.
+        for isLate in [false, true] {
+            var u = tracker(at: now)
+            if isLate { u.restore(past) }
+            u.handle(.existing(bare(9), FlowStats(), age: 100))
+            u.handle(.existing(bare(10, pid: 8, localPort: 50_001), FlowStats(), age: 100))
+            u.handle(.existing(bare(11, localPort: 50_002), FlowStats(), age: 5))
+            if !isLate { u.restore(past) }
+            #expect(u.connections[9]?.flow.host == "secret-site.example" && u.connections[9]?.flow.security == flow(1).security)
+            #expect(u.connections[10]?.flow.host == nil, "Another process")
+            #expect(u.connections[11]?.flow.host == nil, "Opened after the other had ended")
+            #expect(Set(u.history.map(\.flow.host)) == ["other.example", "third.example"], "The same connection is not there twice")
+            #expect(u.processes["Hush"]?.destinations["secret-site.example"]?.connections == 1)
+        }
+    }
+
     @Test func forgetsAfterThirtyDays() throws {
         defer { clean() }
         let a = archive()

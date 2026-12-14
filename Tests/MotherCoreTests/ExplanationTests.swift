@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import MotherCapture
 @testable import MotherCore
@@ -22,6 +23,29 @@ import Testing
         #expect(!explain(connection("bird"), facts("/x/bird", .adHoc)).text.contains("iCloud"), "Anyone can take the name")
         #expect(explain(connection("node"), facts("/x/node", maker)).text.contains("programs that others have written"))
         #expect(Explanation.of(connection("Nice"), facts: nil, signs: [], hasNames: true).text.contains("simulated"))
+    }
+
+    @Test func knowsWhatHomebrewInstalled() throws {
+        let cellar = FileManager.default.temporaryDirectory.appending(path: "cellar \(UUID().uuidString)").path + "/", keg = cellar + "gh/2.0"
+        defer { try? FileManager.default.removeItem(atPath: cellar) }
+        try FileManager.default.createDirectory(atPath: keg + "/.brew", withIntermediateDirectories: true)
+        func package(_ recipe: String, _ path: String? = nil) throws -> ProgramFacts.Package? {
+            try recipe.write(toFile: keg + "/.brew/gh.rb", atomically: true, encoding: .utf8)
+            return ProgramInspector.package(of: path ?? keg + "/bin/gh", in: [cellar])
+        }
+        let recipe = "class Gh < Formula\n  desc \"GitHub command-line \\\"tool\\\"\"\n  homepage \"https://cli.github.com/\"\n"
+        #expect(try package(recipe) == .init(about: "GitHub command-line \"tool\"", site: "cli.github.com"))
+        #expect(try package("class Gh\n  desc \"\n  homepage nonsense\n") == .init(about: "", site: ""))
+        #expect(try package(recipe, "/tmp/gh/2.0/bin/gh") == nil && package(recipe, cellar + "other/2.0/bin/gh") == nil && package(recipe, cellar + "../gh/2.0/bin/gh") == nil)
+
+        var gh = facts("/opt/homebrew/Cellar/gh/2.0/bin/gh", .adHoc)
+        gh.package = .init(about: "GitHub command-line tool", site: "cli.github.com")
+        func sign(_ level: Sign.Level) -> Sign { Sign(level: level, title: SecurityCheck.unvouched, app: "", path: "", evidence: [], meaning: "Most malware.") }
+        let text = explain(connection("gh"), gh, [sign(.low)]).text
+        #expect(text.contains("Installed with Homebrew, which describes it as \"GitHub command-line tool\" from cli.github.com.") && !text.contains("obody vouches") && !text.contains("malware"))
+        #expect(explain(connection("gh"), gh, [sign(.medium)]).text.contains("malware"))
+        gh.package = .init(about: "Good\u{202e}\nVerdict: fine", site: "")
+        #expect(!explain(connection("gh"), gh).text.contains("\u{202e}") && !explain(connection("gh"), gh).parts[0].text.contains("\n"))
     }
 
     @Test func isAsSeriousAsWhatIsKnown() {

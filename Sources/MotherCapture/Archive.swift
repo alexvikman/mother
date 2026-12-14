@@ -414,12 +414,11 @@ public final class Archive: @unchecked Sendable {
 
     // MARK: - Reading
 
-    /// The latest connections from before, oldest first, for showing after a restart.
+    /// The latest connections from before, oldest first, for showing after a restart. Nothing happens if the file could not be opened yet.
     public func latest(_ count: Int, clock: Double, then: @escaping @Sendable ([Connection]) -> Void) {
         queue.async {
             guard let sealer = self.sealer else { return }
-            let past = (try? ArchiveReader(self.path, sealer))?.latest(count, before: self.session, clock: clock) ?? []
-            if !past.isEmpty { then(past) }
+            then((try? ArchiveReader(self.path, sealer))?.latest(count, before: self.session, clock: clock) ?? [])
         }
     }
 

@@ -6,7 +6,7 @@ import Security
 /// Finds out what programs are: who signed them, where they came from and what starts them.
 /// Everything is read on this Mac. Nothing is looked up on the internet.
 public final class ProgramInspector {
-    private struct OnDisk { var signature = Signature.unknown, identifier = "", exists = false, changed: Double?, isProtected = true, stamp = "" }
+    private struct OnDisk { var signature = Signature.unknown, identifier = "", exists = false, changed: Double?, isProtected = true, stamp = "", package: ProgramFacts.Package? }
     private var known: [String: OnDisk] = [:]
 
     public init() {}
@@ -17,7 +17,7 @@ public final class ProgramInspector {
         if !path.isEmpty {
             let file = onDisk(path)
             f.signature = file.signature; f.identifier = file.identifier; f.fileExists = file.exists; f.changed = file.changed
-            f.isProtected = file.isProtected
+            f.isProtected = file.isProtected; f.package = file.package
         }
         // Numbers are used again, so it has to be the same program still.
         guard pid > 0, let process = Self.process(pid), path.isEmpty || ProcessNames.path(of: pid) == path else { return f }
@@ -43,8 +43,24 @@ public final class ProgramInspector {
         var new = OnDisk(exists: true, changed: changed, stamp: stamp)
         (new.signature, new.identifier) = Self.signature(path)
         new.isProtected = Self.isProtected(path)
+        new.package = Self.package(of: path)
         known[path] = new
         return new
+    }
+
+    /// Homebrew keeps a copy of its recipe beside what it has installed, as in Cellar/gh/2.0/.brew/gh.rb.
+    static func package(of path: String, in cellars: [String] = ["/opt/homebrew/Cellar/", "/usr/local/Cellar/"]) -> ProgramFacts.Package? {
+        guard let cellar = cellars.first(where: path.hasPrefix) else { return nil }
+        let parts = path.dropFirst(cellar.count).split(separator: "/")
+        guard parts.count > 2, !parts.contains(".."), let file = FileHandle(forReadingAtPath: "\(cellar)\(parts[0])/\(parts[1])/.brew/\(parts[0]).rb") else { return nil }
+        defer { try? file.close() }
+        // What it is comes first, and the rest can be long.
+        let lines = String(decoding: (try? file.read(upToCount: 16_384)) ?? Data(), as: UTF8.self).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        func value(_ name: String) -> String {
+            guard let line = lines.first(where: { $0.hasPrefix(name + " \"") && $0.hasSuffix("\"") && $0.count > name.count + 3 }) else { return "" }
+            return line.dropFirst(name.count + 2).dropLast().replacingOccurrences(of: "\\\"", with: "\"")
+        }
+        return ProgramFacts.Package(about: value("desc"), site: URL(string: value("homepage"))?.host() ?? "")
     }
 
     /// The file has to belong to the administrator, and so does every folder on the way, or it could be swapped.
