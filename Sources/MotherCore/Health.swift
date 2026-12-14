@@ -3,7 +3,7 @@ extension ConnectionTracker {
     /// Leaves out what the source cannot know, instead of calling it healthy.
     public func findings(window: Double = 300) -> [Finding] {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
-        let common = [handshakeFinding(since, name), qualityFinding, cleartextFinding]
+        let common = [handshakeFinding(since, name), qualityFinding, crowdingFinding(since, name), cleartextFinding]
         guard seesPackets else { return common + [listFinding(since, name)].compactMap { $0 } }
         return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, refusalFinding(since, name), passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
                          conflictFinding(since, name)] + [tunnelFinding(since, name), smuggleFinding, listFinding(since, name)].compactMap { $0 }
@@ -36,6 +36,14 @@ extension ConnectionTracker {
                            + (stalled.isEmpty ? "" : ", \(Self.count(stalled.count, "connection")) \(stalled.count == 1 ? "waits" : "wait") for a receiver that is full"), window: "open now",
                        evidence: grouped(stalled.map { ($0.flow, "The receiver is full") }) + poor.map { .init(app: $0.flow.app, subject: $0.flow.endpoint,
                                                   detail: String(format: "%.0f%% resent", min($0.stats.resentBytes / max($0.stats.bytesOut, 1), 1) * 100), filter: Self.filter($0.flow)) })
+    }
+
+    /// One app that makes all others wait.
+    private func crowdingFinding(_ since: Double, _ window: String) -> Finding {
+        let times = crowding.episodes.filter { $0.end >= since }.sorted { $0.during - $0.before > $1.during - $1.before }
+        return Finding(title: "Under load", severity: times.isEmpty ? .good : .warning, verdict: times.isEmpty ? "Good" : "Slow",
+                       summary: times.first.map { "Answers took \(Int($0.during.rounded())) ms instead of \(Int($0.before.rounded())) ms while \($0.app) \($0.direction == .up ? "sent" : "received") much" } ?? "No app has made the others wait", window: window,
+                       evidence: times.map { .init(app: $0.app, subject: $0.what.prefix(1).uppercased() + $0.what.dropFirst(), detail: "\($0.change), \($0.seconds < 90 ? "\(Int($0.seconds)) s" : "\(Int(($0.seconds / 60).rounded())) min")", filter: "process:\(Alert.quoted($0.app))") }, isOccasional: true)
     }
 
     private func dnsFinding(_ since: Double, _ window: String) -> Finding {

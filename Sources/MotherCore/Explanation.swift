@@ -189,6 +189,7 @@ public struct Explanation: Sendable, Equatable {
         case .limit: (.look, "You have set how much this network may be used in a month.", "See in Activity which app uses the most, and wait with large downloads until you are on another network.")
         case .wanted: (.calm, "You asked Mother to tell you about this.", "Nothing, unless it surprises you. You can change what you are told about under Rules.")
         case .unusual: (.look, "The app has used the internet far more today than it has before. That can be a backup, an update or a large file, or someone taking things from this Mac.", "Think of whether you have done something today that explains it. If not, see where it went, and look in the settings of the app.")
+        case .crowded: (.look, "It sends or receives so much that everything else has to wait in line, most often in the router or the modem. Video calls and games suffer the most.", "Limit the speed in the settings of the app, or let it work when you do not need the connection. If it happens often, many routers can share more fairly, with a setting called QoS or SQM.")
         }
         return Explanation(title: alert.title, subject: "", level: level, verdict: level == .calm ? "Most likely nothing to worry about" : nil, parts: [Part("What happened", alert.text), Part("What it means", what), Part("What to do", todo)])
     }
@@ -209,6 +210,7 @@ public struct Explanation: Sendable, Equatable {
         "TCP handshakes": ("This is how connections begin. When it fails, nobody answered or someone said no.", "If it is one server, it is most likely down. If it is many, check the Wi-Fi, the VPN and the firewall."),
         "Resets": ("The other side cut off a connection that was in use. Servers do that when they are restarted or tired of waiting.", "Nothing, unless an app stops working. If it happens to many at once, something on the way may be cutting them off, such as a VPN or a firewall."),
         "Flow quality": ("What gets lost has to be sent again, which makes everything slower.", "Move closer to the router or use a cable, and see if it gets better. If it is only one server, the trouble is there."),
+        "Under load": ("One app sends or receives so much that everything else has to wait in line, most often in the router or the modem. Video calls and games suffer the most.", "Limit the speed in the settings of the app, or let it work when you do not need the connection. If it happens often, many routers can share more fairly, with a setting called QoS or SQM."),
         "DNS": ("Names such as apple.com have to be looked up before anything can be fetched. When that fails, nothing seems to work.", "Try another DNS server, under Network in System Settings. If you use a VPN or an ad blocker, try without it."),
         "Unencrypted": ("Anyone on the way can read and change what is sent, such as others on a public Wi-Fi.", "Do not type in passwords there. Use https if the site has it."),
         "Old encryption": ("The encryption has known weaknesses. Breaking it takes effort, but it can be done.", "Update the app. If it is new, the server is old, and only those who run it can mend that."),

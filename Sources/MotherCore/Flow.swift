@@ -201,6 +201,8 @@ public struct FlowStats: Sendable, Equatable {
     public var packetsOut: Double = 0
     /// Milliseconds. Missing until it has been measured.
     public var roundTrip: Double?
+    /// The shortest there has been lately.
+    public var leastRoundTrip: Double?
     /// Sent again because it got lost, and received in the wrong order.
     public var resentBytes = 0.0
     public var outOfOrderBytes = 0.0

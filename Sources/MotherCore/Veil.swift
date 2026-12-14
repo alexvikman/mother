@@ -183,6 +183,7 @@ public struct Veil: Sendable {
         case .limit: "Much has been used"
         case .wanted: "Something that one of your rules is about has happened"
         case .unusual: "An app uses the network more than usual"
+        case .crowded: "An app slows down everything else"
         }
         return Alert(a.kind, title: title, text: "Privacy mode hides the rest.", app: app(a.app), subject: "Hidden", date: a.date)
     }

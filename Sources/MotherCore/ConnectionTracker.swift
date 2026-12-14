@@ -21,6 +21,8 @@ public struct Connection: Sendable, Identifiable {
     public internal(set) var trend = Trend(capacity: 120)
     /// The most the other side has had room for, in bytes, and since when it has had none while nothing got through.
     private var mostRoom = 0.0, fullSince: Double?
+    /// The soonest it has been answered, in milliseconds.
+    private(set) var soonest = Double.infinity
 
     /// Whether the other side has stopped receiving. What is sent has to wait until it has read what it already has.
     public func isStalled(at clock: Double) -> Bool { status == .live && fullSince.map { clock - $0 >= 2 } ?? false }
@@ -32,6 +34,8 @@ public struct Connection: Sendable, Identifiable {
         let isFull = stats.state == .established && stats.window < 8192 && mostRoom >= 16 * max(stats.window, 1024)
         fullSince = !isFull ? nil : stats.bytesOut != self.stats.bytesOut ? clock : fullSince ?? clock
     }
+
+    mutating func followLatency(_ stats: FlowStats) { soonest = min(soonest, stats.roundTrip ?? .infinity, stats.leastRoundTrip ?? .infinity) }
 
     /// Made from what was saved, a moment `ago` by the tracker's clock.
     public init(restored flow: Flow, stats: FlowStats, status: Status, openedOn: Double, endedOn: Double, now: Double, clock: Double) {
@@ -216,6 +220,8 @@ public struct ConnectionTracker: Sendable {
     /// Lookups during the last hour that seem to carry data. Takes some work, so it is only done now and then.
     public private(set) var tunnels: [DNSTunnel] = []
     private var sinceTunnels = 0.0, hasNewLookups = false
+    /// When one app has made the others wait.
+    public private(set) var crowding = Crowding()
     private var sinceSecond = 0.0, sinceHalf = 0.0
     private var used = Usage()
     /// Whether the source reads packets, and so knows about DNS and why connections end.
@@ -312,6 +318,7 @@ public struct ConnectionTracker: Sendable {
         case .existing(let flow, let stats, let age):
             add(flow, .live, age: age)
             connections[flow.id]?.stats = stats
+            connections[flow.id]?.followLatency(stats)
             time(flow, stats)
             if let c = connections[flow.id] { recognise(c) }
 
@@ -328,7 +335,11 @@ public struct ConnectionTracker: Sendable {
             processes[item.flow.app]?.destinations[item.flow.destination]?.usage += used
             processes[item.flow.app]?.pids[item.flow.pid]? += used
             packets += stats.packetsIn - item.stats.packetsIn + stats.packetsOut - item.stats.packetsOut
-            if item.flow.transport == .tcp { item.followRoom(stats, at: clock) }
+            if item.flow.transport == .tcp {
+                item.followRoom(stats, at: clock)
+                item.followLatency(stats)
+                crowding.take(item.flow, item.stats, stats, openedAt: item.openedAt, least: item.soonest, at: clock)
+            }
             item.stats = stats
             connections[id] = item
             time(item.flow, stats)
@@ -425,6 +436,12 @@ public struct ConnectionTracker: Sendable {
         if sinceSecond >= 0.95 {
             packetsPerSecond = (packets - packetsAtSecond) / sinceSecond
             packetsAtSecond = packets
+            var rates: [String: Usage] = [:]
+            // What goes through a VPN is seen once more on its way out.
+            for item in connections.values where item.isOpen && item.stats.rate > 0 && item.flow.proto != .wireguard && item.flow.proto != .openvpn {
+                rates[item.flow.app, default: Usage()] += Usage(down: item.stats.rateIn, up: item.stats.rateOut)
+            }
+            crowding.advance(rates, sinceSecond, at: clock, date: date)
             sinceSecond = 0
             let oldest = clock - Self.windows.last!
             func trim<T>(_ list: inout [T], _ time: (T) -> Double) {
@@ -446,6 +463,9 @@ public struct ConnectionTracker: Sendable {
         }
     }
     private var packetsAtSecond = 0.0
+
+    /// What there is to tell about apps that make others wait, since last time.
+    public mutating func takeCrowding() -> [Alert] { crowding.takeAlerts() }
 
     /// Takes up what each connection has done since last time, once for every second by the calendar.
     private mutating func note() {
@@ -582,6 +602,7 @@ extension ConnectionTracker {
         new.conflicts = conflicts.map { ($0.time, veil.cover($0.conflict)) }
         new.harmful = harmful.map { ($0.time, veil.cover($0.flow)) }
         new.tunnels = tunnels.map { veil.cover($0) }
+        new.crowding = crowding.covered(by: &veil)
         new.fastest = [:]
         for (ip, latency) in fastest { new.fastest[veil.ip(ip)] = latency }
         return new

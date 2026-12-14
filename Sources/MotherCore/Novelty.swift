@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that the user may want to know at once.
 public struct Alert: Sendable, Equatable {
-    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual }
+    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual, crowded }
     public let kind: Kind
     public let title: String, text: String
     /// For one line in a list: which app, if any, and what it is about.
@@ -130,8 +130,8 @@ extension Alert {
     /// For Health. Nil when nothing has happened.
     public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
         guard !alerts.isEmpty else { return nil }
-        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual].contains($0.kind) }
-        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount")]
+        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual, .crowded].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount"), (.crowded, "slowdown")]
         let parts = names.compactMap { kind, name in
             let n = alerts.count { $0.kind == kind }
             return n == 0 ? nil : "\(n) \(name)\(n == 1 || kind == .wanted ? "" : "s")"
@@ -151,6 +151,7 @@ extension Alert {
         case .limit: "Used up"
         case .wanted: "Asked for"
         case .unusual: "More than usual"
+        case .crowded: "Others wait"
         }
     }
 }

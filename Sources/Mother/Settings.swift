@@ -397,6 +397,7 @@ struct SettingsView: View {
             topic(.settings, "Changed proxy or name servers", "When what this Mac sends starts to go through someone else.")
             topic(.harmful, "Harmful sites", model.findsHarm ? "When something contacts a site that is known for phishing or malware." : "Needs one of the lists of such sites, under Trackers.")
             topic(.unusual, "Unusual amounts", "When an app sends or receives far more in a day than it has before. Needs a few days of history to know what is usual.")
+            topic(.crowded, "Slow connection", "When an app sends or receives so much that all others have to wait.")
             LabeledContent {
                 Button("Show Rules…") { model.showRules() }
             } label: {

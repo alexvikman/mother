@@ -145,6 +145,7 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **Something contacts a harmful site**, if the lists are on.
 - **A network is close to its limit**, or has reached it.
 - **An app sends or receives far more than usual**, see below.
+- **An app slows down everything else**, see below.
 - **One of your own rules is met**, see below.
 
 Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports and each new network, and for an hour with name servers and proxies. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
@@ -179,6 +180,12 @@ A rule can also say *block*. **Mother cannot block real traffic yet**, so until 
 
 Mother tells you when an app has sent or received far more in a day than it tends to: ten times an ordinary day, twice the most there has been in one, and at least 100 MB sent or 2 GB received. It goes by the last 28 days, and needs five days when the app was used before it says anything. Traffic on the local network is left out, as a backup at home can be of any size. It needs the history, and can be turned off in Settings.
 
+### When one app slows down the rest
+
+What does not fit through a connection waits in line, most often in the router, and everything that is sent after it waits just as long. A large upload can make a call stutter that way, even though the call needs very little. Mother sees it as answers to all other apps taking longer, and tells which app it is, such as *Dropbox sends 4.1 MB/s*, *22 → 340 ms*. It shows under **Under load** in Health after ten seconds, and as a notification after half a minute, at most once a day for each app.
+
+It goes by how long the kernel says that answers take, so nothing is sent to find out. At least three places that other apps talk to have to answer at least 100 ms later than before, and some app has to send 100 KB or receive 500 KB a second. What is slow anyway, as with a weak Wi-Fi, is left out, and so is what another device at home does. With few other connections open there is nothing to go by.
+
 ### Privacy
 
 **Privacy** shows which apps send telemetry, analytics and advertising, to whom, how much, and whether it has become more than in the period before. It goes by the [names](#what-traffic-is-for) of where traffic goes, so it needs names turned on, and shows the least there is: a company can also receive such things at the same address as everything else. **Make a Rule…** starts a rule from it.
@@ -202,6 +209,7 @@ When the screen has been locked or off for ten minutes or more, Mother shows wha
 - **Failed encryption**: one side gave up before there was an encrypted connection, and why. Look closer when this Mac does not trust a certificate: it may have expired, but someone along the way may also be showing their own. With TLS 1.3 the app's reason is encrypted, so this does not see everything.
 - **Undelivered**: the network answers that something cannot be delivered, because there is no way there, a firewall refuses or nobody listens on the port.
 - **Flow quality**: also receivers that are full, so that what is sent has to wait. Works without names.
+- **Under load**: apps that send or receive so much that all others have to wait. Works without names.
 - **Web servers** that answer with errors. Only those without encryption can be read.
 - **VPN** handshakes that get no answer, for WireGuard and OpenVPN. Shown when there have been any.
 - **Unknown names**: at least 20 different names within a minute that do not exist. Malware guesses like that, but so can a wrong setting for search domains.

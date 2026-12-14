@@ -19,7 +19,7 @@ public struct SocketReading: Sendable, Equatable {
     public var bytesIn = 0.0, bytesOut = 0.0, packetsIn = 0.0, packetsOut = 0.0
     public var resentBytes = 0.0, outOfOrderBytes = 0.0
     /// Milliseconds.
-    public var roundTrip: Double?
+    public var roundTrip: Double?, leastRoundTrip: Double?
     public var window = 0.0
     public var interface: UInt32 = 0
     /// Seconds since the socket was made, and when this was read.
@@ -150,6 +150,7 @@ public struct FlowAssembler: Sendable {
         s.rateIn = max(now.bytesIn - base.bytesIn, 0) / elapsed
         s.rateOut = max(now.bytesOut - base.bytesOut, 0) / elapsed
         s.roundTrip = r.roundTrip
+        s.leastRoundTrip = r.leastRoundTrip
         s.resentBytes = r.resentBytes
         s.outOfOrderBytes = r.outOfOrderBytes
         s.window = r.window

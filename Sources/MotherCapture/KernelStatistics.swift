@@ -136,8 +136,9 @@ public final class KernelStatistics: Sendable {
         r.packetsIn = number("rxPackets"); r.packetsOut = number("txPackets")
         r.resentBytes = number("txRetransmittedBytes")
         r.outOfOrderBytes = number("rxOutOfOrderBytes")
-        let roundTrip = number("rttAverage")
+        let roundTrip = number("rttAverage"), least = number("rttMinimum")
         r.roundTrip = roundTrip > 0 ? roundTrip * 1000 : nil
+        r.leastRoundTrip = least > 0 ? least * 1000 : nil
         r.age = number("durationAbsoluteTime") * secondsPerTick
         r.time = now
         r.window = number("txWindow")

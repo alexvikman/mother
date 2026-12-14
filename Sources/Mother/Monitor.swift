@@ -465,6 +465,7 @@ final class Monitor {
         guard sinceLooked >= 5 else { return }
         sinceLooked = 0
         lookAtHabits()
+        if !isSimulated { tell(live.takeCrowding()) }
         if watchlist.canChange { tell(live.openConnections.flatMap { watchlist.see($0, day: today, date: live.date) }) }
     }
 
