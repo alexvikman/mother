@@ -51,10 +51,10 @@ import Testing
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let program = folder.appending(path: "dump"), file = folder.appending(path: "it's a file"), marker = folder.appending(path: "on")
-        // tcpdump on macOS goes on when it is told to end.
+        // tcpdump on macOS goes on when it is told to end. The file comes last, as it can be told as soon as there is one.
         let onSignal = how == "stuck" ? "" : "echo end >> \"$1\"; exit 0"
         let body = how == "failed" ? "echo 'no such device' >&2; exit 3"
-            : "while [ $# -gt 1 ]; do shift; done; echo packets > \"$1\"; trap '\(onSignal)' TERM; while :; do sleep 0.1; done"
+            : "while [ $# -gt 1 ]; do shift; done; trap '\(onSignal)' TERM; echo packets > \"$1\"; while :; do sleep 0.1; done"
         try "#!/bin/sh\n\(body)\n".write(to: program, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
         FileManager.default.createFile(atPath: marker.path, contents: nil)
