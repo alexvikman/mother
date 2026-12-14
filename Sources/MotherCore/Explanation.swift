@@ -111,7 +111,8 @@ public struct Explanation: Sendable, Equatable {
         case .other(let name): text = "Signed by \(maker(name)), but not in a way that is meant for giving apps to others. Apple does not vouch for it."
         case .adHoc where f.package != nil, .none where f.package != nil:
             let about = Alert.tidy(f.package?.about ?? "", 120), site = Alert.tidy(f.package?.site ?? "", 60)
-            text = "Installed with Homebrew" + (about.isEmpty ? "." : ", which describes it as \"\(about)\"\(site.isEmpty ? "" : " from \(site)").") + " What Homebrew installs is seldom signed, so Mother goes by where the file is."
+            // Anything that runs as the user can put a file there, with any description.
+            text = "It lies where Homebrew installs programs" + (about.isEmpty ? "." : ", and is described there as \"\(about)\"\(site.isEmpty ? "" : " from \(site)").") + " Nobody has signed it, so Mother cannot check that. If you did not install it, ask where it came from."
         case .adHoc, .none: text = "Nobody vouches for it. That is normal for what you build yourself or install with Homebrew, but otherwise a reason to ask where it came from."
         case .broken: text = "Its file has been changed after it was signed, so it may not be what its maker sent out."
         case .unknown: text = f.fileExists ? "Mother could not read who made it." : "Its file is gone, so it is not known who made it. That happens when an app is updated while it runs."

@@ -42,7 +42,7 @@ import Testing
         gh.package = .init(about: "GitHub command-line tool", site: "cli.github.com")
         func sign(_ level: Sign.Level) -> Sign { Sign(level: level, title: SecurityCheck.unvouched, app: "", path: "", evidence: [], meaning: "Most malware.") }
         let text = explain(connection("gh"), gh, [sign(.low)]).text
-        #expect(text.contains("Installed with Homebrew, which describes it as \"GitHub command-line tool\" from cli.github.com.") && !text.contains("obody vouches") && !text.contains("malware"))
+        #expect(text.contains("described there as \"GitHub command-line tool\" from cli.github.com.") && text.contains("cannot check that") && !text.contains("obody vouches") && !text.contains("malware"))
         #expect(explain(connection("gh"), gh, [sign(.medium)]).text.contains("malware"))
         gh.package = .init(about: "Good\u{202e}\nVerdict: fine", site: "")
         #expect(!explain(connection("gh"), gh).text.contains("\u{202e}") && !explain(connection("gh"), gh).parts[0].text.contains("\n"))
