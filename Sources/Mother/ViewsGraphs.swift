@@ -67,19 +67,24 @@ extension Monitor {
         heading(focus?.name ?? "Traffic", area.x, area.y, note: canvas.fit(note, max(left - area.x - 200, 100)))
 
         let side = min(area.w * 0.32, 460), gap: Float = 40
-        let chart = Rect(x: area.x, y: area.y + 48, w: area.w - side - gap, h: (area.h * 0.52 - 64).rounded()), middle = (chart.y + chart.h * 0.64).rounded()
+        // The same whatever the numbers are, so that the bars stay where they are.
+        let axis = (canvas.width("500 MB") + 12).rounded(.up)
+        let chart = Rect(x: area.x + axis, y: area.y + 48, w: area.w - side - gap - axis, h: (area.h * 0.52 - 64).rounded()), middle = (chart.y + chart.h * 0.64).rounded()
         barAreas.removeAll(keepingCapacity: true)
         let upper = Rect(x: chart.x, y: chart.y, w: chart.w, h: middle - chart.y), lower = Rect(x: chart.x, y: middle, w: chart.w, h: chart.bottom - middle)
         barAreas.append(chart)
-        drawBars(upper, graphed, pointedBar, "Down \(Format.bytes(shown.used.down))", Palette.green, value: \.used.down) { "\(Format.bytes($0)) in \(self.span.unit)" }
-        drawBars(lower, graphed, pointedBar, "Up \(Format.bytes(shown.used.up))", Palette.blue, hanging: true, value: \.used.up) { "\(Format.bytes($0)) in \(self.span.unit)" }
+        drawBars(upper, axis, graphed, pointedBar, "Down \(Format.bytes(shown.used.down))", Palette.green, value: \.used.down, unit: " in \(span.unit)", most: Format.bytes)
+        drawBars(lower, axis, graphed, pointedBar, "Up \(Format.bytes(shown.used.up))", Palette.blue, hanging: true, value: \.used.up, unit: " in \(span.unit)", most: Format.bytes)
+        canvas.text("0", chart.x - 8, middle - 8, Palette.tertiary, align: .right)
         drawTimes(graphed.stretches, chart)
 
         let between: Float = 26, each = ((chart.h - 3 * between) / 4).rounded(.down)
+        // There is no room for numbers beside the lowest ones.
+        let edge = each < 45 ? 0 : axis
         func small(_ i: Int, _ label: String, _ color: SIMD3<Float>, _ value: KeyPath<Measure, Double>, _ format: @escaping (Double) -> String) {
-            let r = Rect(x: chart.right + gap, y: i == 3 ? chart.bottom - each : chart.y + Float(i) * (each + between), w: side, h: each)
+            let r = Rect(x: chart.right + gap + edge, y: i == 3 ? chart.bottom - each : chart.y + Float(i) * (each + between), w: side - edge, h: each)
             barAreas.append(r)
-            drawBars(r, graphed, pointedBar, label, color, value: value, most: format)
+            drawBars(r, edge, graphed, pointedBar, label, color, value: value, most: format)
         }
         func number(_ value: Double) -> String { "\(Int(value))" }
         small(0, "Opened \(number(shown.opened))", Palette.primary, \.opened, number)
@@ -98,12 +103,19 @@ extension Monitor {
         }
     }
 
-    private func drawBars(_ r: Rect, _ graphed: Graphed, _ pointedBar: Int?, _ label: String, _ color: SIMD3<Float>, hanging: Bool = false, value: KeyPath<Measure, Double>, most: (Double) -> String) {
+    private func drawBars(_ r: Rect, _ axis: Float, _ graphed: Graphed, _ pointedBar: Int?, _ label: String, _ color: SIMD3<Float>, hanging: Bool = false, value: KeyPath<Measure, Double>, unit: String = "", most: (Double) -> String) {
         let bars = graphed.picture.bars, peak = bars.reduce(0) { max($0, $1[keyPath: value]) }, y = hanging ? r.bottom + 6 : r.y - 20
-        let end = canvas.text(label, r.x, y, color), text = "Most \(most(peak))"
+        let end = canvas.text(label, r.x - axis, y, color), text = "Most \(most(peak))\(unit)"
         if peak > 0, r.right - canvas.width(text) > end + 12 { canvas.text(text, r.right, y, Palette.tertiary, align: .right) }
         divider(r.x, r.y, r.w)
         divider(r.x, r.bottom, r.w)
+        for mark in Scale.marks(to: peak, share: Double(max(28 / r.h, 0.2))) {
+            let h = Float(mark / peak) * (r.h - 2), at = (hanging ? r.y + 1 + h : r.bottom - h).rounded()
+            // The highest is told above, or below for what hangs.
+            guard r.h - h >= 10 else { continue }
+            canvas.fill(Rect(x: r.x, y: at, w: r.w, h: 1), Palette.line, alpha: 0.6)
+            if axis > 0 { canvas.text(most(mark).replacingOccurrences(of: ".0 ", with: " "), r.x - 8, at - 8, Palette.tertiary, align: .right) }
+        }
         let slot = r.w / Float(max(bars.count, 1)), gap: Float = slot > 8 ? 2 : slot > 3 ? 1 : 0
         for i in bars.indices {
             let x = (r.x + Float(i) * slot).rounded(), right = (r.x + Float(i + 1) * slot).rounded(), whole = Rect(x: x, y: r.y, w: right - x, h: r.h)

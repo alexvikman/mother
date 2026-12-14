@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import MotherCapture
 @testable import MotherCore
@@ -258,6 +259,18 @@ import Testing
         for _ in 0..<50 { t.handle(.dns(DNSAnswer(host: "a.se", outcome: .notFound, latency: 1))) }
         for i in 0..<50 { t.handle(.dns(DNSAnswer(host: "\(i).0.0.10.in-addr.arpa", kind: "PTR", outcome: .notFound, latency: 1))) }
         #expect(finding(t, "Unknown names")?.severity == .good)
+    }
+
+    @Test func graphsHaveRoundMarks() {
+        #expect(Scale.marks(to: 38_500, share: 0.2) == [10_000, 20_000, 30_000])
+        #expect(Scale.marks(to: 606_600, share: 0.2) == [200_000, 400_000, 600_000])
+        #expect(Scale.marks(to: 66, share: 0.3) == [20, 40, 60] && Scale.marks(to: 12, share: 0.3) == [5, 10])
+        #expect(Scale.marks(to: 1, share: 0.3) == [1] && Scale.marks(to: 2, share: 0.1) == [1, 2])
+        for none in [0, 0.4, -5, .infinity, .nan] { #expect(Scale.marks(to: none, share: 0.2).isEmpty) }
+        for i in 0..<200 {
+            let peak = pow(1.17, Double(i)), marks = Scale.marks(to: peak, share: 0.2)
+            #expect(marks.count <= 5 && marks.last! <= peak, "\(peak)")
+        }
     }
 
     @Test func noticesConflicts() {
