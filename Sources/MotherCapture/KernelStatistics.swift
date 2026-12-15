@@ -123,8 +123,8 @@ public final class KernelStatistics: Sendable {
 
     private static func read(_ d: NSDictionary, _ id: UInt64, _ identity: Identity, _ reader: Reader) -> SocketReading? {
         guard var r = read(d, id) else { return nil }
-        // Traffic within the Mac is not shown, but ports that are open to it are.
-        if !r.isLocal || r.remoteIP.isEmpty {
+        // Traffic within the Mac is not shown, except to resolve names for local ports and established TCP loopback links (proxies/tunnels).
+        if !r.isLocal || r.remoteIP.isEmpty || (r.transport == .tcp && r.state == .established) {
             // Looked up once, while the process is most likely still running.
             if identity.name == nil { identity.name = reader.names.name(pid: r.pid, unique: r.unique, fallback: r.process) }
             r.app = identity.name!.app

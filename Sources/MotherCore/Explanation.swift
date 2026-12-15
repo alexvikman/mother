@@ -236,6 +236,10 @@ public struct Explanation: Sendable, Equatable {
         "Interfaces": ("Packets are lost or damaged already between the Mac and the router or the cable.", "Try another cable or port, or move closer to the router."),
         "What is new": ("Mother remembers which programs, ports, devices and settings it has seen, and tells when there is something else.", "Choose one of the lines to see what it means."),
         "Data in lookups": ("Data can be hidden in the names that are looked up, as those are let through nearly everywhere. Some security products do the same for good reasons.", "Find out which app it is by quitting one at a time. If you use a security product or an ad blocker, ask its maker first."),
+        "Unusual IP traffic": ("Large ping payloads or IP protocols outside TCP and UDP can carry hidden traffic past normal monitoring. VPN tunnels and network diagnostics also use them.", "Check which program or VPN is running. If you did not start a tunnel or ping test, check what talks to that address."),
+        "DNS bypass": ("An app sent DNS lookups over its own encrypted channel instead of asking macOS, which hides what names it looks up from Mother and DNS filters.", "Nothing, if it is a privacy tool or VPN you chose. Otherwise inspect the app to see why it hides its lookups."),
+        "Name mismatch": ("The name asked for during encryption did not match what DNS returned for that address. Domain fronting and spoofed server names look like this, as can shared CDNs.", "Inspect the connection and the app. If it is not a familiar CDN or proxy, look closer."),
+        "Network scanning": ("One program tried many ports or many local addresses within a minute. Compromised tools scan the local network to find open services on nearby devices.", "Nothing, if you ran a network scanner or discovery tool yourself. Otherwise quit the program and check where it came from."),
     ]
 
     // MARK: - What is known

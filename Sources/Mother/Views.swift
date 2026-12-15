@@ -603,8 +603,24 @@ extension Monitor {
         if f.refusal == nil, let keys = f.security?.keyExchange, let at = facts.firstIndex(where: { $0.0 == "Encryption" }) {
             facts.insert(("Keys", keys, f.security!.isReadableLater ? Palette.amber : Palette.primary), at: at + 1)
         }
+        if let ja4 = f.ja4, let at = facts.firstIndex(where: { $0.0 == "Encryption" }) {
+            facts.insert(("Fingerprint", ja4, Palette.secondary), at: at + 1)
+        }
+        if f.isHostMismatch, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
+            facts.insert(("Name check", "SNI does not match DNS for this address", Palette.amber), at: at + 1)
+        }
         if f.isNameHidden, let at = facts.firstIndex(where: { $0.0 == "Domain" }) {
             facts.insert(("Asked for", "Hidden by the app, so the domain is " + (f.host == nil ? "not known" : "a guess"), Palette.secondary), at: at + 1)
+        }
+        if !isSimulated, !localLinks.isEmpty {
+            let callers = Set(localLinks.filter { $0.serverPID == f.pid }.map { "\($0.clientApp) (:\($0.port))" }).sorted()
+            let proxies = Set(localLinks.filter { $0.clientPID == f.pid }.map { "\($0.serverApp) (:\($0.port))" }).sorted()
+            if !callers.isEmpty, let at = facts.firstIndex(where: { $0.0 == "Local address" }) {
+                facts.insert(("Local callers", callers.prefix(4).joined(separator: ", "), Palette.primary), at: at + 1)
+            }
+            if !proxies.isEmpty, let at = facts.firstIndex(where: { $0.0 == "Local address" }) {
+                facts.insert(("Local proxy", proxies.prefix(4).joined(separator: ", "), Palette.primary), at: at + 1)
+            }
         }
         if !isSimulated, f.transport == .tcp, let at = facts.firstIndex(where: { $0.0 == "Protocol" }) {
             facts.insert(("Opened by", f.opener.map { $0 == .here ? "This Mac" : "The other side" } ?? "Not known", f.opener == nil ? Palette.secondary : Palette.primary), at: at)
@@ -662,12 +678,16 @@ extension Monitor {
         let home = NSHomeDirectory() + "/"
         let place = ("Program", f.path.hasPrefix(home) ? "~/" + f.path.dropFirst(home.count) : f.path, Palette.primary)
         guard let facts = facts(of: f) else { return [place, ("Signed by", "…", Palette.secondary), ("Started by", "…", Palette.secondary)] }
-        return [
+        var rows: [(String, String, SIMD3<Float>)] = [
             place,
             ("Signed by", facts.signature.description, facts.signature == .broken ? Palette.red : facts.signature.isTrusted ? Palette.primary : Palette.secondary),
             ("Started by", !facts.isRunning ? "Not known, as it has ended" : facts.ancestors.isEmpty ? "Not known" : facts.ancestors.joined(separator: " < "),
              facts.ancestors.isEmpty ? Palette.secondary : Palette.primary),
         ]
+        if !facts.injectedBy.isEmpty {
+            rows.append(("Code settings", facts.injectedBy.joined(separator: ", "), Palette.red))
+        }
+        return rows
     }
 
     // MARK: - 3 Activity

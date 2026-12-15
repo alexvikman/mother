@@ -156,6 +156,8 @@ public enum PacketNews: Sendable, Equatable {
     case opened(Endpoints, Opener)
     /// The app has encrypted the name it asks for.
     case hidden(Endpoints)
+    /// JA4 TLS/QUIC client fingerprint from a ClientHello.
+    case ja4(Endpoints, String)
     case reset(Endpoints)
     /// Someone uses a UDP port that is open to anyone.
     case peer(Endpoints)
@@ -165,6 +167,8 @@ public enum PacketNews: Sendable, Equatable {
     case noticed(Endpoints, Notice)
     case tunnel(Endpoints, AppProtocol, isAnswered: Bool)
     case conflict(Conflict)
+    case icmp(IcmpActivity)
+    case rawProtocol(RawProtocolActivity)
     /// What a device on the local network says that it is called.
     case device(ip: String, name: String)
     /// Which network card has an address on the local network.
@@ -206,6 +210,12 @@ public enum PacketNews: Sendable, Equatable {
         case "card":
             guard parts.count == 3 else { return nil }
             self = .card(ip: parts[1], card: parts[2])
+        case "icmp":
+            guard parts.count == 5, let packets = Int(parts[2]), let bytes = Int(parts[3]), let maxPayload = Int(parts[4]) else { return nil }
+            self = .icmp(IcmpActivity(ip: parts[1], packets: packets, bytes: bytes, maxPayload: maxPayload))
+        case "rawproto":
+            guard parts.count == 5, let proto = Int(parts[2]), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
+            self = .rawProtocol(RawProtocolActivity(ip: parts[1], proto: proto, packets: packets, bytes: bytes))
         default:
             guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, parts[2], local, parts[4], remote)
@@ -229,6 +239,9 @@ public enum PacketNews: Sendable, Equatable {
                 guard parts.count == 7, ["in", "out"].contains(parts[6]) else { return nil }
                 self = .opened(ends, parts[6] == "in" ? .there : .here)
             case "hidden": self = .hidden(ends)
+            case "ja4":
+                guard parts.count == 7, !parts[6].isEmpty else { return nil }
+                self = .ja4(ends, parts[6])
             case "speaks":
                 guard parts.count == 7, let proto = Self.protocols[parts[6]] else { return nil }
                 self = .speaks(ends, proto)
@@ -272,6 +285,8 @@ public struct Annotator: Sendable {
     private var early: [Endpoints: Early] = [:]
     /// The latest name each address was given as an answer for.
     private var names: [String: String] = [:]
+    /// Base domains resolved to each address via DNS, to spot when TLS SNI asks for an unrelated domain.
+    private var dnsDomains: [String: Set<String>] = [:]
     /// Connections that were cut by the other side, and when. Anyone can send something that looks like it, so it only explains why
     /// a connection ended if it did so at once.
     private var cut: [UInt64: Double] = [:]
@@ -344,13 +359,20 @@ public struct Annotator: Sendable {
         // Nothing that changes a connection.
         case .card: break
         case .conflict(let conflict): result.append(.conflict(conflict))
-        case .name(let key, let host, let proto): identify(key) { $0.host = host; $0.proto = proto }
+        case .icmp(let item): result.append(.icmp(item))
+        case .rawProtocol(let item): result.append(.rawProtocol(item))
+        case .name(let key, let host, let proto):
+            let base = TargetResolver.baseDomain(host)
+            let mismatch = (proto == .https || proto == .tls || proto == .quic)
+                && (dnsDomains[key.remoteIP].map { !$0.isEmpty && $0.count <= 3 && !$0.contains(base) } ?? false)
+            identify(key) { $0.host = host; $0.proto = proto; if mismatch { $0.isHostMismatch = true } }
         case .secure(let key, let security): identify(key) { Security.learn(security, &$0.security) }
         case .refused(let key, let refusal):
             identify(key) { $0.refusal = refusal }
             notice(key, .refused(refusal))
         case .opened(let key, let opener): identify(key) { Opener.learn(opener, &$0.opener) }
         case .hidden(let key): identify(key) { $0.isNameHidden = true }
+        case .ja4(let key, let fp): identify(key) { $0.ja4 = fp }
         case .reset(let key):
             if let known = flows[key] { cut[known.id] = time } else { early[key, default: Early(time: time)].isCut = true }
         case .peer(let key):
@@ -367,7 +389,14 @@ public struct Annotator: Sendable {
                 result.append(.identified(id, Identity(host: item.seen.count == 1 ? names[key.remoteIP] : nil, peer: peer)))
             }
         case .dns(let answer):
-            if resolvers.isEmpty || resolvers.contains(answer.server) { for address in answer.addresses { remember(answer.host, for: address) } }
+            if resolvers.isEmpty || resolvers.contains(answer.server) {
+                let base = TargetResolver.baseDomain(answer.host)
+                for address in answer.addresses {
+                    remember(answer.host, for: address)
+                    if dnsDomains.count >= Self.mostNames { dnsDomains.removeAll(keepingCapacity: true) }
+                    if dnsDomains[address, default: []].count < 8 { dnsDomains[address, default: []].insert(base) }
+                }
+            }
             result.append(.dns(answer))
         case .version, .reading, .failed: break
         }

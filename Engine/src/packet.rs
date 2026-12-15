@@ -30,24 +30,38 @@ pub fn be32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
-pub fn parse(b: &[u8]) -> Option<Packet<'_>> {
-    let (protocol, from, to, body): (u8, IpAddr, IpAddr, &[u8]) = match b.first()? >> 4 {
+/// A parsed IPv4 or IPv6 header and its payload, before checking TCP or UDP.
+#[derive(Debug)]
+pub struct IpPacket<'a> {
+    pub protocol: u8,
+    pub from: IpAddr,
+    pub to: IpAddr,
+    pub body: &'a [u8],
+}
+
+pub fn ip_packet(b: &[u8]) -> Option<IpPacket<'_>> {
+    match b.first()? >> 4 {
         4 => {
             let header = usize::from(b[0] & 15) * 4;
             let total = usize::from(be16(b, 2)?);
             // Zero when the network card cuts up large packets after we have seen them.
             let end = if total == 0 { b.len() } else { total.min(b.len()) };
             let ip = |at: usize| Some(Ipv4Addr::from(<[u8; 4]>::try_from(b.get(at..at + 4)?).ok()?));
-            (*b.get(9)?, ip(12)?.into(), ip(16)?.into(), b.get(header..end)?)
+            Some(IpPacket { protocol: *b.get(9)?, from: ip(12)?.into(), to: ip(16)?.into(), body: b.get(header..end)? })
         }
         6 => {
             let length = usize::from(be16(b, 4)?);
             let end = if length == 0 { b.len() } else { (40 + length).min(b.len()) };
             let ip = |at: usize| Some(Ipv6Addr::from(<[u8; 16]>::try_from(b.get(at..at + 16)?).ok()?));
-            (*b.get(6)?, ip(8)?.into(), ip(24)?.into(), b.get(40..end)?)
+            Some(IpPacket { protocol: *b.get(6)?, from: ip(8)?.into(), to: ip(24)?.into(), body: b.get(40..end)? })
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+pub fn parse(b: &[u8]) -> Option<Packet<'_>> {
+    let ip = ip_packet(b)?;
+    let (protocol, from, to, body) = (ip.protocol, ip.from, ip.to, ip.body);
     let from = SocketAddr::new(from, be16(body, 0)?);
     let to = SocketAddr::new(to, be16(body, 2)?);
     match protocol {

@@ -102,11 +102,11 @@ Details tells whether this Mac or the other side opened a TCP connection, and `â
 
 A program with administrator rights can read all that passes the network card, and send packets of its own making, without a port or a connection. Wireshark, `tcpdump` and `nmap` do that, as do some VPNs and virtual machines, and a back door can wait for orders like that. macOS keeps a list of those that have the card open, which Mother reads once a second, with or without the helper. Sockets shows who they are, which interfaces they listen to and how many packets they have sent. Mother's own helper is among them.
 
-What cannot be seen is where such packets go, programs that were done in less than a second, and the older raw sockets that `ping` and the like can use.
+What cannot be seen is where such packets go and programs that were done in less than a second. Unusual ICMP (ping) payloads and raw IP protocols outside TCP and UDP are reported when the helper is reading packets.
 
 ### If the kernel itself has been taken over
 
-Mother gets all it knows from the kernel. Someone who controls that can hide from every program on the Mac, so only something outside it, such as the router, could tell. What Mother can do is to look at the locks: System Integrity Protection, the seal on the system disk, startup security, the settings the kernel was started with and whether extensions from others than Apple are loaded. Health shows them under **Protection**, and the security check tells assistants.
+Mother gets all it knows from the kernel. Someone who controls that can hide from every program on the Mac, so only something outside it, such as the router, could tell. What Mother can do is to look at the locks: System Integrity Protection, the seal on the system disk, startup security, the settings the kernel was started with, loaded kernel and system extensions from others than Apple, custom trusted root certificates, macOS' firewall and overrides in `/etc/hosts`. Health shows them under **Protection**, and the security check tells assistants.
 
 ### Countries and owners
 
@@ -367,17 +367,17 @@ This cannot stop everything. Within a session that you have allowed, whatever ca
 
 **What you ask about leaves the Mac.** Mother itself sends nothing about what it sees, but the answers go to the assistant, and so to the company behind it: names of apps, where they connect, open ports and what starts by itself. Contents of traffic are never included, and of command lines only which file a script interpreter runs, as the rest can hold passwords.
 
-The check looks for things that back doors tend to have in common: programs that nobody vouches for, odd folders, shells with connections of their own, calls home at steady intervals, connections that stay open for half a day or more, data hidden in DNS lookups, harmful sites if the lists are on, visitors from the internet, and what starts by itself, above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
+The check looks for things that back doors tend to have in common: programs that nobody vouches for, code-injection settings or weakened runtime entitlements, odd folders, shells with connections of their own, calls home at steady or jittered intervals, connections that stay open for half a day or more, encrypted DNS bypass (DoH/DoT), TLS fingerprint anomalies and SNI mismatches, port or local network scanning, data hidden in DNS lookups or ICMP, unusual IP protocols, harmful sites if the lists are on, visitors from the internet, and what starts by itself (launch items, cron jobs and shell startup files), above all with rights it should not have. It is not an antivirus program. It does not see what happened while Mother was closed, what does not use the network, or malware that controls the kernel. A check without signs does not prove that the Mac is clean.
 
 ## Views
 
 | Key | View | Shows |
 |---|---|---|
 | `1` | Overview | Every connection, live, one by one or grouped by app, kind, domain, owner or country, with system status and events beside it |
-| `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, and the others from the same app |
+| `2` | Details | One connection, the program behind it, who signed that and what started it, who opened it, how it is encrypted, its JA4 TLS fingerprint, local proxy links, and the others from the same app |
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | What was received and sent, connections opened and closed, latency and what was sent again, over a minute, ten minutes, an hour, a day, 7 days or 30 days. Down and up have a scale each, as one is often much larger than the other. Below are the apps, kinds and sites behind it. Click a bar or drag over several to choose a period, and click an app, a kind or a site to see only that. What is longer than an hour comes from the history |
-| `5` | Health | Failed handshakes, losses, unencrypted traffic and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, what could not be delivered, web errors, VPNs without answers, data in lookups and address conflicts |
+| `5` | Health | Failed handshakes, losses, unencrypted traffic, scanning, DNS bypass and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, name mismatches, what could not be delivered, web errors, VPNs without answers, data in lookups, unusual IP traffic and address conflicts |
 | `6` | Sockets | Ports that programs on this Mac have open, and who can reach them. Those of macOS itself need the helper. Also programs that read all traffic |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |

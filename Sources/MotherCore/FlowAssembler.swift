@@ -53,6 +53,9 @@ public struct FlowAssembler: Sendable {
     private var loose: [UInt64: Double] = [:]
     /// Open ports, by socket.
     public private(set) var listeners: [UInt64: Listener] = [:]
+    /// Loopback TCP client sockets, kept only to correlate apps using local proxies or tunnels.
+    private struct LocalClient { let app, process, path: String; let pid: Int32; let remotePort: UInt16 }
+    private var localClients: [UInt64: LocalClient] = [:]
     /// Ports that were closed lately, and when. Some programs close theirs as soon as someone has come in.
     private var shut: [(listener: Listener, time: Double)] = []
     private var nextID: UInt64 = 1
@@ -68,14 +71,37 @@ public struct FlowAssembler: Sendable {
         for reading in readings { take(reading, &events) }
         for id in removed {
             loose[id] = nil
+            localClients[id] = nil
             if let listener = listeners.removeValue(forKey: id), listener.transport == .tcp, let now = readings.last?.time { shut.append((listener, now)) }
             if let item = open.removeValue(forKey: id) { events.append(.closed(item.flow.id, Self.reason(item))) }
         }
         return events
     }
 
+    /// Active loopback links between different programs on this Mac (such as an app connecting through an SSH tunnel or local proxy).
+    public var localLinks: [LocalLink] {
+        guard !localClients.isEmpty else { return [] }
+        var byPort: [UInt16: [Listener]] = [:]
+        for l in listeners.values where l.transport == .tcp { byPort[l.port, default: []].append(l) }
+        var seen = Set<LocalLink>()
+        for c in localClients.values {
+            guard let servers = byPort[c.remotePort] else { continue }
+            for s in servers where s.pid != c.pid {
+                seen.insert(LocalLink(clientApp: c.app, clientProcess: c.process, clientPID: c.pid, clientPath: c.path,
+                                      serverApp: s.app, serverProcess: s.process, serverPID: s.pid, serverPath: s.path, port: c.remotePort))
+            }
+        }
+        return seen.sorted { ($0.serverApp, $0.port, $0.clientApp, $0.clientPID) < ($1.serverApp, $1.port, $1.clientApp, $1.clientPID) }
+    }
+
     private mutating func take(_ r: SocketReading, _ events: inout [FlowEvent]) {
-        guard !r.isLocal, r.state != .listen else { return }
+        if r.isLocal {
+            if r.transport == .tcp, r.state != .listen, !r.remoteIP.isEmpty, r.remotePort > 0, !r.app.isEmpty {
+                localClients[r.id] = LocalClient(app: r.app, process: r.process, path: r.path, pid: r.pid, remotePort: r.remotePort)
+            }
+            return
+        }
+        guard r.state != .listen else { return }
         let hasRemote = !r.remoteIP.isEmpty
         if let current = open[r.id], hasRemote, (current.flow.ip, current.flow.port) != (r.remoteIP, r.remotePort) {
             // The socket was pointed at someone else.

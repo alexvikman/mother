@@ -119,7 +119,7 @@ public struct Veil: Sendable {
         let name = app(f.app)
         var new = Flow(id: f.id, app: name, process: f.process == f.app ? name : app(f.process), pid: f.pid, transport: f.transport, proto: f.proto, host: f.host.map { host($0) }, ip: ip(f.ip), port: f.port,
                        localIP: ip(f.localIP), localPort: f.localPort, country: f.country, owner: owner(f.owner))
-        new.security = f.security; new.refusal = f.refusal; new.opener = f.opener; new.isNameHidden = f.isNameHidden; new.otherPeers = f.otherPeers; new.listed = f.listed
+        new.security = f.security; new.refusal = f.refusal; new.opener = f.opener; new.isNameHidden = f.isNameHidden; new.ja4 = f.ja4; new.isHostMismatch = f.isHostMismatch; new.otherPeers = f.otherPeers; new.listed = f.listed
         new.shell = f.shell
         new.service = f.service.map { Service(name: "", kind: $0.kind) }
         return new
@@ -130,6 +130,16 @@ public struct Veil: Sendable {
     }
 
     public mutating func cover(_ c: Conflict) -> Conflict { Conflict(ip: ip(c.ip), devices: c.devices.map { "Device \(number(.device, $0))" }) }
+
+    public mutating func cover(_ i: IcmpActivity) -> IcmpActivity { IcmpActivity(ip: ip(i.ip), packets: i.packets, bytes: i.bytes, maxPayload: i.maxPayload) }
+
+    public mutating func cover(_ r: RawProtocolActivity) -> RawProtocolActivity { RawProtocolActivity(ip: ip(r.ip), proto: r.proto, packets: r.packets, bytes: r.bytes) }
+
+    public mutating func cover(_ link: LocalLink) -> LocalLink {
+        let client = app(link.clientApp), server = app(link.serverApp)
+        return LocalLink(clientApp: client, clientProcess: link.clientProcess == link.clientApp ? client : app(link.clientProcess), clientPID: link.clientPID,
+                         serverApp: server, serverProcess: link.serverProcess == link.serverApp ? server : app(link.serverProcess), serverPID: link.serverPID, port: link.port)
+    }
 
     public mutating func cover(_ t: DNSTunnel) -> DNSTunnel { DNSTunnel(domain: host(t.domain), names: t.names, letters: t.letters, kinds: t.kinds, example: "") }
 

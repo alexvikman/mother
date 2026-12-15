@@ -1,6 +1,6 @@
 //! Turns packets into lines of text for the app, one event per line with tabs in between.
 
-use crate::{dns, packet::{Packet, Transport, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
+use crate::{dns, packet::{IpPacket, Packet, Transport, ip_packet, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
@@ -61,6 +61,30 @@ fn card_name(card: [u8; 6]) -> String {
     card.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
+/// Metadata extracted from a ClientHello alongside its server name.
+struct ClientMeta {
+    how: &'static str,
+    offers_newest: bool,
+    ja4: Option<String>,
+}
+
+/// Recent ICMP Echo activity with one remote address, to spot data smuggling or floods.
+struct IcmpFlow {
+    since: f64,
+    packets: u32,
+    bytes: u64,
+    max_payload: usize,
+    told: f64,
+}
+
+/// Recent packets of an IP protocol other than TCP, UDP or ICMP.
+struct RawProto {
+    since: f64,
+    packets: u32,
+    bytes: u64,
+    told: f64,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     hellos: HashMap<Pair, Waiting>,
@@ -75,6 +99,10 @@ pub struct Analysis {
     shells: HashMap<(SocketAddr, SocketAddr), Shell>,
     /// Tunnels that have been asked for, from and to, and when.
     tunnels: HashMap<(SocketAddr, SocketAddr, Vpn), f64>,
+    /// ICMP Echo activity by remote address.
+    icmp: HashMap<IpAddr, IcmpFlow>,
+    /// Non-TCP/UDP/ICMP IP protocols by remote address and IP protocol number.
+    raw_protos: HashMap<(IpAddr, u8), RawProto>,
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
@@ -122,7 +150,12 @@ impl Analysis {
         if let Some(u) = protocols::undelivered(bytes) {
             return self.undelivered(&u);
         }
-        let Some(p) = parse(bytes) else { return };
+        let Some(p) = parse(bytes) else {
+            if let Some(ip) = ip_packet(bytes) {
+                self.other_ip(&ip, time);
+            }
+            return;
+        };
         match p.transport {
             Transport::Udp => {
                 self.peer(&p, time);
@@ -162,6 +195,8 @@ impl Analysis {
         self.peers.retain(|_, said| time - *said < PEER_INTERVAL);
         self.said.retain(|_, said| time - *said < 60.0);
         self.shells.retain(|_, s| time - s.since < 30.0);
+        self.icmp.retain(|_, f| time - f.since < 60.0);
+        self.raw_protos.retain(|_, r| time - r.since < 60.0);
         let silent: Vec<_> = self.tunnels.iter().filter(|(_, since)| time - **since >= TUNNEL_PATIENCE).map(|(k, _)| *k).collect();
         for key in silent {
             self.tunnels.remove(&key);
@@ -286,6 +321,53 @@ impl Analysis {
             (true, false) => self.line("opened", p.transport, p.from, p.to, &["in"]),
             (false, true) => self.line("opened", p.transport, p.to, p.from, &["out"]),
             _ => {}
+        }
+    }
+
+    /// Tracks ICMP Echo traffic (which can carry hidden data) and unusual IP protocols outside TCP and UDP.
+    fn other_ip(&mut self, ip: &IpPacket<'_>, time: f64) {
+        let (from_here, to_here) = (self.own.contains(&ip.from), self.own.contains(&ip.to));
+        if !self.own.is_empty() && from_here == to_here {
+            return;
+        }
+        let remote = if from_here || !to_here { ip.to } else { ip.from };
+        // ICMPv4 Echo (8/0) or ICMPv6 Echo (128/129).
+        if (ip.protocol == 1 && matches!(ip.body.first(), Some(8 | 0))) || (ip.protocol == 58 && matches!(ip.body.first(), Some(128 | 129))) {
+            let payload = ip.body.len().saturating_sub(8);
+            if self.icmp.len() >= MOST_WAITING && !self.icmp.contains_key(&remote) {
+                self.icmp.clear();
+            }
+            let entry = self.icmp.entry(remote).or_insert(IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: f64::NEG_INFINITY });
+            if time - entry.since >= 60.0 {
+                *entry = IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: entry.told };
+            }
+            entry.packets = entry.packets.saturating_add(1);
+            entry.bytes = entry.bytes.saturating_add(payload as u64);
+            entry.max_payload = entry.max_payload.max(payload);
+            let is_large = entry.max_payload > 128;
+            let is_heavy = entry.packets >= 30 && entry.bytes >= 8192;
+            if (is_large || is_heavy) && time - entry.told >= 30.0 {
+                entry.told = time;
+                self.lines.push(format!("icmp\t{remote}\t{}\t{}\t{}", entry.packets, entry.bytes, entry.max_payload));
+            }
+            return;
+        }
+        // Ignore routine link/multicast/IPsec protocols (IGMP=2, ICMP=1, IPv6-ICMP=58, HOPOPT=0, ESP=50).
+        if matches!(ip.protocol, 0 | 1 | 2 | 6 | 17 | 50 | 58) {
+            return;
+        }
+        if self.raw_protos.len() >= MOST_WAITING && !self.raw_protos.contains_key(&(remote, ip.protocol)) {
+            self.raw_protos.clear();
+        }
+        let entry = self.raw_protos.entry((remote, ip.protocol)).or_insert(RawProto { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
+        if time - entry.since >= 60.0 {
+            *entry = RawProto { since: time, packets: 0, bytes: 0, told: entry.told };
+        }
+        entry.packets = entry.packets.saturating_add(1);
+        entry.bytes = entry.bytes.saturating_add(ip.body.len() as u64);
+        if (entry.packets >= 3 || entry.bytes >= 512) && time - entry.told >= 60.0 {
+            entry.told = time;
+            self.lines.push(format!("rawproto\t{remote}\t{}\t{}\t{}", ip.protocol, entry.packets, entry.bytes));
         }
     }
 
@@ -483,8 +565,8 @@ impl Analysis {
         // In any order. What comes from somewhere else in the connection is too far away to fit.
         w.pieces.add(vec![(u64::from(p.sequence.wrapping_sub(w.sequence)), p.content.to_vec())]);
         let bytes = w.pieces.start();
-        let (hello, offers_newest) = (tls::client_hello(&bytes), tls::offers_newest_in(&bytes));
-        self.finish(key, hello, "tls", offers_newest, &[], time);
+        let meta = ClientMeta { how: "tls", offers_newest: tls::offers_newest_in(&bytes).unwrap_or(false), ja4: tls::ja4_in(&bytes) };
+        self.finish(key, tls::client_hello(&bytes), &meta, &[], time);
     }
 
     /// What the server chose. `key` goes from the app to the server.
@@ -527,27 +609,30 @@ impl Analysis {
         let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, pieces: Default::default() });
         w.pieces.add(pieces);
         let start = w.pieces.start();
-        let (hello, offers_newest) = (tls::client_hello_message(&start), tls::offers_newest(&start));
-        self.finish(key, hello, "quic", offers_newest, quic::destination(p.content).unwrap_or_default(), time);
+        let meta = ClientMeta { how: "quic", offers_newest: tls::offers_newest(&start).unwrap_or(false), ja4: tls::ja4_message(&start, true) };
+        self.finish(key, tls::client_hello_message(&start), &meta, quic::destination(p.content).unwrap_or_default(), time);
     }
 
-    fn finish(&mut self, key: Pair, hello: tls::Hello, how: &str, offers_newest: Option<bool>, called: &[u8], time: f64) {
+    fn finish(&mut self, key: Pair, hello: tls::Hello, meta: &ClientMeta, called: &[u8], time: f64) {
         match hello {
             tls::Hello::Partial => return,
             // Stands in for the real name, which is encrypted.
             tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => self.line("hidden", key.0, key.1, key.2, &[]),
             // An address is no name, but could be made to look like where the connection goes.
             tls::Hello::Server(Some(name)) if name.parse::<IpAddr>().is_ok() => {}
-            tls::Hello::Server(Some(name)) => self.line("name", key.0, key.1, key.2, &[&name, how]),
+            tls::Hello::Server(Some(name)) => self.line("name", key.0, key.1, key.2, &[&name, meta.how]),
             tls::Hello::Server(None) => {}
             tls::Hello::Other => {
                 self.hellos.remove(&key);
                 return;
             }
         }
+        if let Some(fp) = &meta.ja4 {
+            self.line("ja4", key.0, key.1, key.2, &[fp]);
+        }
         self.hellos.remove(&key);
         Self::make_room(&mut self.asking, &self.own);
-        self.asking.insert(key, Asking { since: time, offers_newest: offers_newest.unwrap_or(false), called: called.to_vec(), pieces: Default::default() });
+        self.asking.insert(key, Asking { since: time, offers_newest: meta.offers_newest, called: called.to_vec(), pieces: Default::default() });
     }
 
     /// Strangers go first, so that they cannot push out what this computer has asked.
@@ -631,18 +716,20 @@ mod tests {
     fn names_a_connection() {
         let hello = client_hello("example.com", 1800);
         let split = [tcp(false, 50000, 443, 100, ACK, &hello[..1400]), tcp(false, 50000, 443, 1500, PUSH, &hello[1400..])];
-        assert_eq!(lines(&split), ["name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\texample.com\ttls"]);
+        let without_ja4 = |p: &[Vec<u8>]| lines(p).into_iter().filter(|l| !l.starts_with("ja4\t")).collect::<Vec<_>>();
+        assert_eq!(without_ja4(&split), ["name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\texample.com\ttls"]);
+        assert!(lines(&split).iter().any(|l| l.starts_with("ja4\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\t")));
         // In the wrong order, with the beginning sent twice, and where the numbers start over
         assert_eq!(lines(&[split[1].clone(), split[0].clone()]), lines(&split));
         assert_eq!(lines(&[split[0].clone(), split[0].clone(), split[1].clone()]), lines(&split));
         let part = |port: u16, sequence: u32, range: std::ops::Range<usize>| tcp(false, 50000, port, sequence, PUSH, &hello[range]);
         assert_eq!(lines(&[part(443, u32::MAX - 99, 0..700), part(443, 1300, 1400..hello.len()), part(443, 600, 700..1400)]), lines(&split));
-        assert_eq!(lines(&[part(8443, 1, 0..1400), part(8443, 1401, 1400..hello.len())]).len(), 1);
+        assert_eq!(without_ja4(&[part(8443, 1, 0..1400), part(8443, 1401, 1400..hello.len())]).len(), 1);
         // The end of something else must not be joined on.
         let wrong = [split[0].clone(), tcp(false, 50000, 443, 9999, PUSH, &hello[1400..])];
         assert!(lines(&wrong).is_empty());
-        assert_eq!(lines(&[tcp(true, 5, 443, 1, PUSH, &client_hello("a.se", 0))]), ["name\ttcp\tfd00::2\t5\t2a00::9\t443\ta.se\ttls"]);
-        assert_eq!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("cloudflare-ech.com", 0))]), ["hidden\ttcp\t10.0.0.2\t5\t9.9.9.9\t443"]);
+        assert_eq!(without_ja4(&[tcp(true, 5, 443, 1, PUSH, &client_hello("a.se", 0))]), ["name\ttcp\tfd00::2\t5\t2a00::9\t443\ta.se\ttls"]);
+        assert_eq!(without_ja4(&[tcp(false, 5, 443, 1, PUSH, &client_hello("cloudflare-ech.com", 0))]), ["hidden\ttcp\t10.0.0.2\t5\t9.9.9.9\t443"]);
     }
 
     #[test]
@@ -669,18 +756,18 @@ mod tests {
         let ends = "tcp\t10.0.0.2\t50000\t9.9.9.9\t443";
         // Asked for by an app that can do better, and by one nobody has heard
         let hello = tcp(false, 50000, 443, 1, PUSH, &client_hello("a.se", 0));
-        assert_eq!(lines(&[hello, old.clone()])[1], format!("secure\t{ends}\t0303\tc02f\t0000\tdowngraded"));
+        assert_eq!(lines(&[hello, old.clone()]).into_iter().filter(|l| l.starts_with("secure\t")).collect::<Vec<_>>(), [format!("secure\t{ends}\t0303\tc02f\t0000\tdowngraded")]);
         // Made to look like an answer, where nobody has asked or after the real one
         assert!(lines(&[old]).is_empty());
         let (hello, weak) = (tcp(false, 50000, 443, 1, PUSH, &client_hello("a.se", 0)), tcp_answer(50000, 443, &server_hello(0x0005, &[7; 32], &[])));
         let good = tcp_answer(50000, 443, &server_hello(0x1301, &[7; 32], &[(43, &[3, 4]), (51, &[0, 0x1d])]));
-        assert_eq!(lines(&[hello, weak, good])[1..], [format!("secure\t{ends}\t0303\t0005\t0000\t")]);
+        assert_eq!(lines(&[hello, weak, good]).into_iter().filter(|l| l.starts_with("secure\t")).collect::<Vec<_>>(), [format!("secure\t{ends}\t0303\t0005\t0000\t")]);
         // Someone who connects to this computer
         let mut a = Analysis::default();
         a.set_own(["10.0.0.2".parse().unwrap()].into());
         a.take(&tcp_answer(443, 50000, &client_hello("a.se", 0)), 0.0);
         a.take(&tcp(false, 443, 50000, 1, PUSH, &server_hello(0x1301, &[7; 32], &[(51, &[0, 0x1d])])), 0.0);
-        assert_eq!(a.lines[1..], ["secure\ttcp\t10.0.0.2\t443\t9.9.9.9\t50000\t0304\t1301\t001d\t"]);
+        assert_eq!(a.lines.into_iter().filter(|l| l.starts_with("secure\t")).collect::<Vec<_>>(), ["secure\ttcp\t10.0.0.2\t443\t9.9.9.9\t50000\t0304\t1301\t001d\t"]);
     }
 
     #[test]
@@ -690,7 +777,7 @@ mod tests {
         let asks = udp(false, 6000, 443, &seal(&[1; 8], 0, &crypto(0, hello)));
         let (first, second) = (udp_back(6000, 443, &seal_answer(&[1; 8], &crypto(0, &answer[..45]))), udp_back(6000, 443, &seal_answer(&[1; 8], &crypto(45, &answer[45..]))));
         let found = lines(&[asks, first.clone(), second.clone(), second]);
-        assert_eq!(found[1..], ["secure\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\t0304\t1301\t11ec\t"]);
+        assert_eq!(found.into_iter().filter(|l| l.starts_with("secure\t")).collect::<Vec<_>>(), ["secure\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\t0304\t1301\t11ec\t"]);
         assert!(lines(&[first]).is_empty());
     }
 
@@ -709,7 +796,9 @@ mod tests {
             udp(false, 6000, 443, &seal(&[1; 8], 0, &crypto(0, &hello[..1000]))),
             udp(false, 6000, 443, &seal(&[1; 8], 1, &crypto(1000, &hello[1000..]))),
         ];
-        assert_eq!(lines(&packets), ["name\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\twww.youtube.com\tquic"]);
+        let found = lines(&packets);
+        assert_eq!(found.iter().filter(|l| l.starts_with("name\t")).cloned().collect::<Vec<_>>(), ["name\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\twww.youtube.com\tquic"]);
+        assert!(found.iter().any(|l| l.starts_with("ja4\tudp\t10.0.0.2\t6000\t9.9.9.9\t443\tq")));
     }
 
     #[test]
@@ -920,7 +1009,7 @@ mod tests {
         a.take_from(own, &welcome, 0.0);
         a.take_from(own, &hello, 0.0);
         a.take_from(other, &tcp_back(50001, 443, 0x12), 0.0);
-        assert_eq!(a.lines.len(), 3);
+        assert_eq!(a.lines.iter().filter(|l| !l.starts_with("ja4\t")).count(), 3);
     }
 
     #[test]
@@ -945,7 +1034,28 @@ mod tests {
 
     #[test]
     fn an_address_is_no_name() {
-        assert!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("17.253.144.10", 0))]).is_empty());
+        assert!(lines(&[tcp(false, 5, 443, 1, PUSH, &client_hello("17.253.144.10", 0))]).iter().all(|l| !l.starts_with("name\t")));
+    }
+
+    #[test]
+    fn notices_large_icmp_and_unusual_protocols() {
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        // Normal 56-byte ping stays silent.
+        let small = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 1][..], &[0x41; 56]].concat(), false);
+        a.take(&small, 0.0);
+        assert!(a.lines.is_empty());
+        // Large ICMP payload (e.g. tunnel) is reported.
+        let large = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 2][..], &[0x42; 300]].concat(), false);
+        a.take(&large, 1.0);
+        assert_eq!(a.lines, ["icmp\t9.9.9.9\t2\t356\t300"]);
+        // Unusual IP protocol (GRE = 47) is reported after 3 packets.
+        a.lines.clear();
+        let gre = ip(false, 47, &[0; 64], false);
+        for i in 0..3 {
+            a.take(&gre, 2.0 + i as f64);
+        }
+        assert_eq!(a.lines, ["rawproto\t9.9.9.9\t47\t3\t192"]);
     }
 
     #[test]

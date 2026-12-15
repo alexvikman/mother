@@ -83,6 +83,12 @@ public struct ProgramFacts: Sendable, Equatable {
     public var script = ""
     /// The program that started it, the one that started that, and so on.
     public var ancestors: [String] = []
+    /// Whether macOS keeps other programs out of its memory.
+    public var isHardened = true
+    /// Signing rights that let other code into the process, such as DYLD environment variables or debugging.
+    public var looseEntitlements: [String] = []
+    /// Names of environment settings that can load external code into this running process, never their values.
+    public var injectedBy: [String] = []
     /// What Homebrew says about it, if that is where it lies.
     public var package: Package?
     public struct Package: Sendable, Equatable {
@@ -135,13 +141,20 @@ public struct Contact: Sendable {
 
 /// Something that macOS starts by itself, at login or when the Mac starts.
 public struct StartupItem: Sendable, Equatable {
+    public enum Kind: String, Sendable { case launch, cron, shell }
     public let label: String, file: String, program: String
+    /// Additional target or script summary from ProgramArguments, cron or a shell startup file.
+    public let arguments: String
+    /// Environment variables in a launch item that inject code, such as DYLD_INSERT_LIBRARIES.
+    public let injectedBy: [String]
+    public let kind: Kind
     /// When the description was last changed, in seconds since 1970.
     public let changed: Double?
     /// Whether it runs with all rights.
     public let isRoot: Bool
-    public init(label: String, file: String, program: String, changed: Double? = nil, isRoot: Bool = false) {
+    public init(label: String, file: String, program: String, changed: Double? = nil, isRoot: Bool = false, arguments: String = "", injectedBy: [String] = [], kind: Kind = .launch) {
         self.label = label; self.file = file; self.program = program; self.changed = changed; self.isRoot = isRoot
+        self.arguments = arguments; self.injectedBy = injectedBy; self.kind = kind
     }
 }
 
@@ -220,15 +233,99 @@ public struct SecurityCheck {
         return nil
     }
 
-    /// How often something happens, when it happens with clockwork regularity. Seconds.
+    /// Known DNS-over-HTTPS resolver domains and addresses. Traffic here bypasses macOS' system DNS.
+    static let dohHosts: Set<String> = [
+        "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com", "one.one.one.one",
+        "dns.quad9.net", "dns9.quad9.net", "dns.nextdns.io", "doh.opendns.com", "dns.adguard-dns.com",
+        "doh.cleanbrowsing.org", "dns.mullvad.net", "doh.mullvad.net", "dns.controld.com", "dns.alidns.com",
+    ]
+    static let dohIPs: Set<String> = [
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+        "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe",
+    ]
+    /// Apps that normally use encrypted DNS of their own, so DoH/DoT from them is routine.
+    static let dohNormalApps: Set<String> = [
+        "safari", "google chrome", "firefox", "arc", "brave browser", "microsoft edge", "orion", "vivaldi", "opera", "zen",
+        "mdnsresponder", "trustd", "cloudd",
+    ]
+
+    /// Whether a flow uses DNS-over-HTTPS (port 443 to a known resolver) or DNS-over-TLS (port 853).
+    public static func isEncryptedDNS(_ flow: Flow) -> Bool {
+        if flow.port == 853 { return true }
+        guard flow.port == 443 else { return false }
+        if let host = flow.host?.lowercased() {
+            return dohHosts.contains(host) || dohHosts.contains(where: { host.hasSuffix("." + $0) })
+        }
+        return dohIPs.contains(flow.ip.lowercased())
+    }
+
+    /// A detected burst of port probing or local host discovery by one program.
+    public struct Scan: Sendable, Equatable {
+        public enum Kind: String, Sendable { case ports = "port scan", hosts = "network scan" }
+        public let kind: Kind, app: String, path: String, target: String, count: Int
+    }
+
+    /// Detects vertical port scanning (>= 15 distinct ports on one host within 60 s) and horizontal local network scanning (>= 12 distinct local IPs within 60 s).
+    public static func scans(in connections: [Connection], window: Double = 60) -> [Scan] {
+        var found: [Scan] = []
+        let byApp = Dictionary(grouping: connections) { $0.flow.path.isEmpty ? "?" + $0.flow.app : $0.flow.path }
+        for group in byApp.values {
+            let sorted = group.sorted { $0.openedAt < $1.openedAt }
+            guard sorted.count >= 12 else { continue }
+            let app = sorted[0].flow.app, path = sorted[0].flow.path
+            // Vertical: many distinct destination ports to a single IP in a 60 s window.
+            var bestPort: (ip: String, count: Int)?
+            let byIP = Dictionary(grouping: sorted.filter { !$0.flow.ip.isEmpty && $0.flow.port > 0 }, by: \.flow.ip)
+            for (ip, list) in byIP where list.count >= 15 {
+                var start = 0
+                for end in list.indices {
+                    while list[end].openedAt - list[start].openedAt > window { start += 1 }
+                    if end - start + 1 >= 15 {
+                        let ports = Set(list[start...end].map(\.flow.port)).count
+                        if ports >= 15, ports > (bestPort?.count ?? 0) { bestPort = (ip, ports) }
+                    }
+                }
+            }
+            if let bestPort { found.append(Scan(kind: .ports, app: app, path: path, target: bestPort.ip, count: bestPort.count)) }
+            // Horizontal: many distinct local/nearby IPs contacted within 60 s.
+            let local = sorted.filter { $0.flow.isNearby && !$0.flow.ip.isEmpty && $0.flow.port != 5353 && $0.flow.port != 1900 }
+            var bestHost = 0
+            if local.count >= 12 {
+                var start = 0
+                for end in local.indices {
+                    while local[end].openedAt - local[start].openedAt > window { start += 1 }
+                    if end - start + 1 >= 12 {
+                        bestHost = max(bestHost, Set(local[start...end].map(\.flow.ip)).count)
+                    }
+                }
+            }
+            if bestHost >= 12 { found.append(Scan(kind: .hosts, app: app, path: path, target: "local network", count: bestHost)) }
+        }
+        return found.sorted { ($1.count, $0.app) < ($0.count, $1.app) }
+    }
+
+    /// How often something happens, when it happens with clockwork regularity or steady jittered beaconing. Seconds.
     public static func interval(of times: [Double]) -> (seconds: Double, count: Int)? {
+        beacon(of: times).map { ($0.seconds, $0.count) }
+    }
+
+    /// Detects both strict clockwork intervals (>= 6 contacts within ±15%) and jittered beacons (>= 8 contacts with <= 35% jitter).
+    public static func beacon(of times: [Double]) -> (seconds: Double, count: Int, isJittered: Bool)? {
         // Apps often open several connections at once. That is one contact.
         var contacts: [Double] = []
         for time in times.sorted() where time - (contacts.last ?? -.infinity) > 2 { contacts.append(time) }
         guard contacts.count >= 6 else { return nil }
         let gaps = zip(contacts.dropFirst(), contacts).map { $0 - $1 }, middle = gaps.sorted()[gaps.count / 2]
         let close = gaps.filter { abs($0 - middle) <= max(middle * 0.15, 1) }.count
-        return middle >= 5 && Double(close) >= Double(gaps.count) * 0.8 ? (middle, contacts.count) : nil
+        if middle >= 5 && Double(close) >= Double(gaps.count) * 0.8 { return (middle, contacts.count, false) }
+        // Jitter-tolerant check: C2 frameworks commonly add 20–40% random jitter around a base interval.
+        guard contacts.count >= 8, middle >= 10 else { return nil }
+        let mean = gaps.reduce(0, +) / Double(gaps.count)
+        guard mean >= 10 else { return nil }
+        let variance = gaps.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(gaps.count)
+        let cv = variance.squareRoot() / mean
+        let bounded = gaps.filter { $0 >= middle * 0.5 && $0 <= middle * 1.5 }.count
+        return cv <= 0.35 && Double(bounded) >= Double(gaps.count) * 0.8 ? (middle, contacts.count, true) : nil
     }
 
     /// The App Store only lets Apple use Apple's names.
@@ -278,6 +375,25 @@ public struct SecurityCheck {
             signs.append(Sign(level: .medium, title: "Two devices use the same address on the local network", app: "", path: "", evidence: ["\(conflict.ip): \(conflict.devices.joined(separator: " and "))"],
                               meaning: "Someone who wants to listen in pretends to be the router like this. A wrong setting in the network, or a device that answers for one that sleeps, looks the same. Compare with the router's address."))
         }
+        for item in Dictionary(tracker.icmpActivity.map { ($0.item.ip, $0.item) }, uniquingKeysWith: { a, b in b.bytes > a.bytes ? b : a }).values {
+            let level: Sign.Level = item.maxPayload > 256 || item.bytes >= 16_384 ? .high : .medium
+            signs.append(Sign(level: level, title: "Unusual amount of data carried in ICMP (ping)", app: "", path: "",
+                              evidence: ["\(item.ip): \(item.packets) packets, \(Self.megabytes(Double(item.bytes))), largest payload \(item.maxPayload) bytes"],
+                              meaning: "Normal ping packets carry 56 bytes. Large or sustained ICMP payloads are used to smuggle data past firewalls without opening TCP or UDP connections."))
+        }
+        for item in Dictionary(tracker.rawProtocols.map { ("\($0.item.ip)\t\($0.item.proto)", $0.item) }, uniquingKeysWith: { a, b in b.bytes > a.bytes ? b : a }).values {
+            signs.append(Sign(level: .medium, title: "Traffic using an unusual IP protocol (\(item.name))", app: "", path: "",
+                              evidence: ["\(item.ip): \(item.name), \(item.packets) packets, \(Self.megabytes(Double(item.bytes)))"],
+                              meaning: "Ordinary apps use TCP and UDP. Raw IP protocols such as GRE or IP-in-IP are used for tunnels and can bypass normal socket monitoring."))
+        }
+        for scan in Self.scans(in: tracker.watched) {
+            let f = facts(scan.path, 0), kind = Self.kind(scan.app)
+            let level: Sign.Level = !f.signature.isTrusted || Self.shells.contains(kind) ? .high : f.signature == .apple ? .low : .medium
+            let title = scan.kind == .ports ? "Probed many ports on one address" : "Probed many devices on the local network"
+            let detail = scan.kind == .ports ? "\(scan.count) distinct ports on \(scan.target) within a minute" : "\(scan.count) distinct local addresses within a minute"
+            signs.append(Sign(level: level, title: title, app: scan.app, path: scan.path, evidence: [detail, "Signature: \(f.signature.description)"],
+                              meaning: "Malware and compromised tools scan the network to find open services on nearby devices. Network scanners and discovery tools also do this."))
+        }
         return signs.sorted { ($1.level, $0.app, $0.title) < ($0.level, $1.app, $1.title) }
     }
 
@@ -297,6 +413,16 @@ public struct SecurityCheck {
         // The file itself
         if f.signature == .broken {
             add(.high, "Program changed after it was signed", places + origin, "Malware that has got into another program looks like this. An update that is half done, or a program that someone has altered on purpose, does too.")
+        }
+        let injected = Array(Set(all.flatMap(\.injectedBy))).sorted()
+        if !injected.isEmpty, !outside.isEmpty || !p.listeners.isEmpty {
+            add(.high, "Program was started with settings that can load other code",
+                ["Settings: \(injected.joined(separator: ", "))", "Signature: \(f.signature.description)"] + places + origin,
+                "Another program can inject code into a trusted app like this so that its traffic appears to come from the app. Developers also use these settings when debugging.")
+        } else if isTrusted, !outside.isEmpty, !f.looseEntitlements.isEmpty {
+            add(.low, "Trusted app allows other code to be loaded into it",
+                ["Entitlements: \(f.looseEntitlements.joined(separator: ", "))", "Signature: \(f.signature.description)"] + places + origin,
+                "These entitlements weaken the hardened runtime and make it easier for another program to inject code into this app. Some developer tools and plugins need them.")
         }
         if f.identifier.hasPrefix("com.apple."), Self.isUnlikeApple(f.signature) {
             add(.high, "Claims to be made by Apple, but is not signed by Apple", ["Calls itself \(f.identifier)", "Signature: \(f.signature.description)"] + places + origin, "Malware often borrows Apple's names. There is seldom an innocent reason.")
@@ -332,9 +458,32 @@ public struct SecurityCheck {
             .reduce(into: [:]) { $0["\($1.key), under \(Set($1.value.map(\.flow.destination)).count) names"] = $1.value }
         let destinations = Dictionary(grouping: outside, by: \.flow.destination).merging(sameAddress) { $1 }
         for (place, contacts) in destinations where f.signature != .apple {
-            guard let rhythm = Self.interval(of: contacts.flatMap(\.times)) else { continue }
-            add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, every \(Self.duration(rhythm.seconds))"] + origin,
-                "Back doors call home on a schedule to ask for orders. So do update checks, monitoring and apps that fetch news.")
+            guard let rhythm = Self.beacon(of: contacts.flatMap(\.times)) else { continue }
+            let how = rhythm.isJittered ? "about every \(Self.duration(rhythm.seconds)) (with jitter)" : "every \(Self.duration(rhythm.seconds))"
+            add(isTrusted ? .low : .medium, "Calls the same place at a steady interval", ["\(place): \(rhythm.count) times, \(how)"] + origin,
+                "Back doors call home on a schedule to ask for orders, often with slight random delays. So do update checks, monitoring and apps that fetch news.")
+        }
+        // DNS-over-HTTPS / DNS-over-TLS bypasses macOS' DNS so Mother cannot see the lookups.
+        let doh = outside.filter { Self.isEncryptedDNS($0.flow) }
+        if !doh.isEmpty, !Self.dohNormalApps.contains(p.app.lowercased()), !Self.dohNormalApps.contains(p.process.lowercased()) {
+            add(!isTrusted || isShell ? .high : .medium, "Bypasses system DNS with encrypted DNS", Self.summary(doh) + script + origin,
+                "This app talks directly to an encrypted DNS server instead of using macOS DNS, which hides what names it looks up from Mother and from DNS filters. Privacy apps and some VPNs also do this.")
+        }
+        // TLS SNI did not match the domain DNS returned for the address.
+        let mismatched = outside.filter(\.flow.isHostMismatch)
+        if !mismatched.isEmpty {
+            add(isTrusted ? .low : .medium, "Asked for a different name than DNS gave for this address", Self.summary(mismatched) + origin,
+                "Domain fronting and spoofed server names look like this. Content networks that host many unrelated sites on one address can also trigger it.")
+        }
+        // Multiple unrelated TLS stacks (cipher/extension hashes) inside one non-browser process.
+        let tlsStacks = Set(outside.compactMap(\.flow.ja4).compactMap { fp -> String? in
+            let parts = fp.split(separator: "_")
+            return parts.count == 3 && fp.hasPrefix("t") ? "\(parts[1])_\(parts[2])" : nil
+        })
+        if tlsStacks.count >= 3, !Self.dohNormalApps.contains(p.app.lowercased()) {
+            add(isTrusted ? .low : .medium, "Uses several different TLS fingerprints",
+                ["\(tlsStacks.count) distinct JA4 cipher/extension profiles: \(tlsStacks.sorted().prefix(4).joined(separator: ", "))"] + origin,
+                "One program normally uses a single TLS library. Different fingerprints from the same binary can mean injected code or bundled tools.")
         }
         let nameless = outside.filter { $0.flow.host == nil && $0.flow.opener != .there && $0.flow.transport == .tcp && $0.couldBeNamed && $0.down > 0 }
         if !isTrusted, !nameless.isEmpty {
@@ -399,13 +548,28 @@ public struct SecurityCheck {
     }
 
     private func look(at item: StartupItem, isOnline: Bool) -> Sign? {
+        if item.kind == .cron {
+            return Sign(level: .medium, title: "Scheduled task runs through cron", app: item.label, path: item.program,
+                        evidence: ["Described in \(item.file)", item.arguments.isEmpty ? item.program : item.arguments],
+                        meaning: "Cron jobs survive restarts and run in the background without showing up in LaunchAgents. Check that you added it yourself.")
+        }
+        if item.kind == .shell {
+            return Sign(level: .medium, title: "Shell startup file runs a command that stands out", app: item.label, path: item.file,
+                        evidence: ["In \(item.file)", item.arguments],
+                        meaning: "Commands placed in shell startup files run whenever a terminal opens. Malware uses this to stay on the Mac or fetch code quietly.")
+        }
         let f = facts(item.program, 0)
         guard !item.program.isEmpty else { return nil }
         var evidence = ["Described in \(item.file)", "Signature: \(f.signature.description)"]
+        if !item.arguments.isEmpty { evidence.append("Runs \(item.arguments)") }
+        if !item.injectedBy.isEmpty { evidence.append("Sets \(item.injectedBy.joined(separator: ", "))") }
         if isOnline { evidence.append("It also uses the internet") }
         let name = item.program.split(separator: "/").last.map(String.init) ?? item.program, kind = Self.kind(name)
         func sign(_ level: Sign.Level, _ title: String, _ meaning: String) -> Sign {
             Sign(level: level, title: title, app: item.label, path: item.program, evidence: evidence, meaning: meaning)
+        }
+        if !item.injectedBy.isEmpty {
+            return sign(.high, "Starts by itself with settings that inject code", "Setting DYLD or runtime injection variables in a launch item lets code load into another program on every start.")
         }
         if item.label == Self.helper.label, item.file == Self.helper.file, item.program == Self.helper.program, f.isProtected {
             return sign(.low, "Mother's own helper", "It reads names for Mother, and is there because you let Mother install it.")

@@ -39,10 +39,14 @@ public struct Identity: Sendable, Equatable {
     public var refusal: Refusal?
     public var opener: Opener?
     public var isNameHidden = false
+    /// JA4 TLS/QUIC client fingerprint when seen on this connection.
+    public var ja4: String?
+    /// True when the SNI host does not match the DNS name resolved for this IP.
+    public var isHostMismatch = false
     /// For connections that the kernel knows no address for.
     public var peer: Peer?
-    public init(host: String? = nil, proto: AppProtocol? = nil, security: Security? = nil, shell: Shell? = nil, peer: Peer? = nil) {
-        self.host = host; self.proto = proto; self.security = security; self.shell = shell; self.peer = peer
+    public init(host: String? = nil, proto: AppProtocol? = nil, security: Security? = nil, shell: Shell? = nil, ja4: String? = nil, peer: Peer? = nil) {
+        self.host = host; self.proto = proto; self.security = security; self.shell = shell; self.ja4 = ja4; self.peer = peer
     }
 }
 
@@ -89,6 +93,10 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var opener: Opener?
     /// The app has encrypted the name it asks for, so the host is at best a guess.
     public internal(set) var isNameHidden = false
+    /// JA4 TLS/QUIC client fingerprint, when packets were read.
+    public internal(set) var ja4: String?
+    /// True when the name asked for in TLS/QUIC did not match what DNS returned for the address.
+    public internal(set) var isHostMismatch = false
     /// Empty when it is not known, as for a UDP port that can send to anyone.
     public internal(set) var ip: String
     public internal(set) var port: UInt16
@@ -142,6 +150,8 @@ public struct Flow: Sendable, Identifiable, Equatable {
         if let refusal = identity.refusal { self.refusal = refusal }
         if let opener = identity.opener { Opener.learn(opener, &self.opener) }
         if identity.isNameHidden { isNameHidden = true }
+        if let ja4 = identity.ja4 { self.ja4 = ja4 }
+        if identity.isHostMismatch { isHostMismatch = true }
         if let peer = identity.peer { ip = peer.ip; port = peer.port; otherPeers = peer.others; place = peer.place }
     }
 
@@ -276,6 +286,33 @@ public struct Conflict: Sendable, Equatable {
     public init(ip: String, devices: [String]) { self.ip = ip; self.devices = devices }
 }
 
+/// Unusual ICMP Echo traffic (large payloads or sustained volume) reported by the packet engine.
+public struct IcmpActivity: Sendable, Equatable {
+    public let ip: String, packets: Int, bytes: Int, maxPayload: Int
+    public init(ip: String, packets: Int, bytes: Int, maxPayload: Int) {
+        self.ip = ip; self.packets = packets; self.bytes = bytes; self.maxPayload = maxPayload
+    }
+}
+
+/// Unusual IP protocol traffic outside TCP, UDP and ICMP (such as GRE or IP-in-IP tunnels).
+public struct RawProtocolActivity: Sendable, Equatable {
+    public let ip: String, proto: Int, packets: Int, bytes: Int
+    public init(ip: String, proto: Int, packets: Int, bytes: Int) {
+        self.ip = ip; self.proto = proto; self.packets = packets; self.bytes = bytes
+    }
+    public var name: String {
+        switch proto {
+        case 4: "IP-in-IP"
+        case 41: "IPv6-in-IPv4"
+        case 47: "GRE"
+        case 51: "AH"
+        case 89: "OSPF"
+        case 132: "SCTP"
+        default: "IP protocol \(proto)"
+        }
+    }
+}
+
 /// Everything the interface learns about traffic. Simulated and real traffic arrive the same way.
 public enum FlowEvent: Sendable {
     case opened(Flow)
@@ -292,4 +329,6 @@ public enum FlowEvent: Sendable {
     case dns(DNSAnswer)
     case noticed(UInt64, Notice)
     case conflict(Conflict)
+    case icmp(IcmpActivity)
+    case rawProtocol(RawProtocolActivity)
 }

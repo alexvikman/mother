@@ -11,6 +11,8 @@ public struct Watch: Sendable {
     public var seesSystem = false
     /// Those that go straight to the network card, and how well the kernel is protected. Nil when it is not known.
     public var readers: [PacketReader]?, protection: Protection?
+    /// Active loopback links between local apps and local listeners (proxies and tunnels).
+    public var localLinks: [LocalLink] = []
     /// Who has been watching, as the one asking needs to know how far back it goes.
     public var source: String
     /// What has been new since Mother was opened, who else is on the network, and how much each network has been used this month.
@@ -245,7 +247,7 @@ public final class Inquiry {
         var cannot = [
             (reader == nil ? "Anything before watching started, and anything" : "Anything older than what is saved, and anything") + " that happened while Mother was not open",
             "Programs that do not use the network and do not start by themselves",
-            "Login items, cron jobs, configuration profiles and browser extensions",
+            "Login items (SMAppService), configuration profiles and browser extensions",
             "The contents of encrypted traffic, such as what a trusted app like a browser sends",
             "Malware with control over the kernel, which can hide from every program on the Mac. Whether the kernel is protected is checked, but one that has been taken over can lie about that too",
             "Where packets go that a program sends straight through the network card. That a program does so is seen",
@@ -309,6 +311,11 @@ public final class Inquiry {
                 var o: Object = ["network": n.label, "down": Self.size(n.used.down), "up": Self.size(n.used.up), "in_use_now": n.isCurrent]
                 if n.limit > 0 { o["limit"] = Self.size(n.limit) }
                 return o
+            }
+        }
+        if !w.localLinks.isEmpty {
+            answer["local_tunnels"] = w.localLinks.prefix(50).map {
+                ["client": $0.clientApp, "client_pid": Int($0.clientPID), "server": $0.serverApp, "server_pid": Int($0.serverPID), "port": Int($0.port)] as Object
             }
         }
         return answer
@@ -405,6 +412,7 @@ public final class Inquiry {
                 if let started = f.startedOn { p["started"] = Self.time(started) }
                 if !f.user.isEmpty { p["user"] = f.user == NSUserName() ? "the one using this Mac" : f.user }
                 if !f.script.isEmpty { p["runs"] = short(f.script) }
+                if !f.injectedBy.isEmpty { p["injected_by"] = f.injectedBy }
                 if !f.ancestors.isEmpty { p["started_by"] = f.ancestors }
                 return p
             }
@@ -422,12 +430,21 @@ public final class Inquiry {
             if let listed = flow.listed { o["list"] = Self.describe(listed) }
             return (down + up, o)
         }.sorted { $0.0 > $1.0 }
-        return ["programs": programs, "destinations": places.prefix(40).map(\.1), "destinations_in_all": places.count, "open_ports": ports(listeners),
-                "starts_by_itself": items.map { i -> Object in
-                    var o: Object = ["label": i.label, "described_in": short(i.file), "program": short(i.program), "as_administrator": i.isRoot]
-                    if let changed = i.changed { o["changed"] = Self.time(changed) }
-                    return o
-                }]
+        let localTunnels: [Object] = w.localLinks.filter {
+            fits($0.clientApp, $0.clientProcess, $0.clientPID) || fits($0.serverApp, $0.serverProcess, $0.serverPID)
+        }.map {
+            ["client": $0.clientApp, "client_pid": Int($0.clientPID), "server": $0.serverApp, "server_pid": Int($0.serverPID), "port": Int($0.port)]
+        }
+        var result: Object = ["programs": programs, "destinations": places.prefix(40).map(\.1), "destinations_in_all": places.count, "open_ports": ports(listeners),
+                              "starts_by_itself": items.map { i -> Object in
+                                  var o: Object = ["label": i.label, "kind": i.kind.rawValue, "described_in": short(i.file), "program": short(i.program), "as_administrator": i.isRoot]
+                                  if !i.arguments.isEmpty { o["arguments"] = short(i.arguments) }
+                                  if !i.injectedBy.isEmpty { o["injected_by"] = i.injectedBy }
+                                  if let changed = i.changed { o["changed"] = Self.time(changed) }
+                                  return o
+                              }]
+        if !localTunnels.isEmpty { result["local_tunnels"] = localTunnels }
+        return result
     }
 
     static let notOpen = "Mother is not open, so the user cannot be asked. Tell them to open Mother, and try again"
@@ -502,6 +519,8 @@ public final class Inquiry {
         if let listed = f.listed { o["list"] = Self.describe(listed) }
         if c.isStalled(at: w.tracker.clock) { o["note"] = "Waits for a receiver that is full" }
         if let encryption = f.encryption { o["encryption"] = encryption }
+        if let ja4 = f.ja4 { o["ja4"] = ja4 }
+        if f.isHostMismatch { o["name_mismatch"] = "SNI differs from DNS for this address" }
         if let weakness = f.weakness { o["weak_encryption"] = weakness }
         if let keys = f.security?.keyExchange { o["key_exchange"] = keys }
         if let refusal = f.refusal { o["encryption_failed"] = refusal.description }
@@ -520,6 +539,7 @@ public final class Inquiry {
     private func describe(_ f: ProgramFacts) -> Object {
         var o: Object = ["path": f.path.isEmpty ? "not known" : short(f.path), "signed_by": f.signature.description, "file_exists": f.fileExists]
         if !f.identifier.isEmpty { o["identifier"] = f.identifier }
+        if !f.looseEntitlements.isEmpty { o["loose_entitlements"] = f.looseEntitlements }
         if let changed = f.changed { o["file_changed"] = Self.time(changed) }
         if let place = SecurityCheck.oddPlace(f.path) { o["note"] = "Runs from \(place)" }
         return o
@@ -530,6 +550,11 @@ public final class Inquiry {
         answer["straight_to_the_network_card"] = w.readers?.prefix(50).map { r -> Object in
             ["app": r.app, "process": r.process, "pid": Int(r.pid), "listens_on": r.interfaces, "packets_sent": r.sent, "is_open": r.isOpen, "first_seen": Self.time(r.first),
              "signed_by": inspector.facts(r.path, 0).signature.description, "is_mothers_own_helper": r.isMother]
+        }
+        if !w.localLinks.isEmpty {
+            answer["local_tunnels"] = w.localLinks.prefix(50).map {
+                ["client": $0.clientApp, "client_pid": Int($0.clientPID), "server": $0.serverApp, "server_pid": Int($0.serverPID), "port": Int($0.port)] as Object
+            }
         }
         return answer
     }

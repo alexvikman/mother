@@ -2,6 +2,7 @@ import Foundation
 import IOKit
 import IOKit.kext
 import MotherCore
+import Security
 
 /// Asks macOS how well its kernel is protected. Any program may ask. Takes about ten milliseconds.
 public enum ProtectionReader {
@@ -30,7 +31,116 @@ public enum ProtectionReader {
             let path = about["OSBundlePath"] as? String ?? ""
             return isFromOthers(name, path) ? .init(name: Alert.tidy(name, 120), path: Alert.tidy(path.isEmpty ? "not known where it is" : path, 300)) : nil
         }.sorted { $0.name < $1.name }
+        p.systemExtensions = readSystemExtensions()
+        p.trustedCertificates = readTrustedCertificates()
+        p.isFirewallOn = readFirewallState()
+        p.hostOverrides = readHostOverrides()
         return p
+    }
+
+    /// Reads macOS' world-readable database of system extensions without starting another process.
+    static func readSystemExtensions(at path: String = "/Library/SystemExtensions/db.plist") -> [Protection.SystemExtension] {
+        guard let data = try? Data(contentsOf: URL(filePath: path)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let list = plist["extensions"] as? [[String: Any]] else { return [] }
+        var found: [Protection.SystemExtension] = [], seen = Set<String>()
+        for entry in list {
+            let state = (entry["state"] as? String ?? "").lowercased()
+            guard state.hasPrefix("activated") || state.hasPrefix("activating") else { continue }
+            let id = entry["identifier"] as? String ?? ""
+            let team = entry["teamID"] as? String ?? ""
+            guard !id.isEmpty, !id.hasPrefix("com.apple."), team.lowercased() != "apple" else { continue }
+            let container = (entry["container"] as? [String: Any])?["bundlePath"] as? String ?? (entry["originPath"] as? String ?? "")
+            let rawCategory = (entry["categories"] as? [String])?.first ?? ""
+            let category = categoryName(rawCategory)
+            let key = "\(id)\t\(team)"
+            guard seen.insert(key).inserted else { continue }
+            found.append(.init(name: Alert.tidy(id, 120), team: Alert.tidy(team, 40), path: Alert.tidy(container, 300), category: category))
+        }
+        return found.sorted { ($0.name, $0.team) < ($1.name, $1.team) }
+    }
+
+    private static func categoryName(_ raw: String) -> String {
+        switch raw.split(separator: ".").last.map(String.init) ?? "" {
+        case "network_extension": "network extension"
+        case "endpoint_security": "endpoint security"
+        case "driver_extension": "driver extension"
+        case let other where !other.isEmpty: other.replacingOccurrences(of: "_", with: " ")
+        default: "system extension"
+        }
+    }
+
+    /// Custom certificates trusted by the administrator or the current user. Denied ones are skipped.
+    static func readTrustedCertificates() -> [String] {
+        var names = Set<String>()
+        for domain in [SecTrustSettingsDomain.admin, .user] {
+            var list: CFArray?
+            guard SecTrustSettingsCopyCertificates(domain, &list) == errSecSuccess, let certs = list as? [SecCertificate] else { continue }
+            for cert in certs {
+                guard isTrusted(cert, in: domain) else { continue }
+                let summary = (SecCertificateCopySubjectSummary(cert) as String?) ?? ""
+                let clean = Alert.tidy(summary, 160).trimmingCharacters(in: .whitespaces)
+                if !clean.isEmpty { names.insert(clean) }
+            }
+        }
+        return names.sorted()
+    }
+
+    /// An empty trust settings list means unconditional trust on macOS; only explicit denials are excluded.
+    private static func isTrusted(_ cert: SecCertificate, in domain: SecTrustSettingsDomain) -> Bool {
+        var settings: CFArray?
+        let status = SecTrustSettingsCopyTrustSettings(cert, domain, &settings)
+        guard status == errSecSuccess else { return false }
+        guard let list = settings as? [[String: Any]], !list.isEmpty else { return true }
+        return list.contains { item in
+            let result = (item[kSecTrustSettingsResult as String] as? NSNumber)?.uint32Value ?? SecTrustSettingsResult.trustRoot.rawValue
+            return result == SecTrustSettingsResult.trustRoot.rawValue || result == SecTrustSettingsResult.trustAsRoot.rawValue
+        }
+    }
+
+    /// Reads the macOS Application Firewall state. Needs no special rights.
+    static func readFirewallState(executable: String = "/usr/libexec/ApplicationFirewall/socketfilterfw") -> Bool? {
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(filePath: executable)
+        process.arguments = ["--getglobalstate"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return parseFirewallState(text)
+    }
+
+    static func parseFirewallState(_ text: String) -> Bool? {
+        if text.contains("State = 0") || text.localizedCaseInsensitiveContains("disabled") { return false }
+        if text.contains("State = 1") || text.contains("State = 2") || text.localizedCaseInsensitiveContains("enabled") { return true }
+        return nil
+    }
+
+    /// Entries in `/etc/hosts` other than the standard loopback defaults.
+    static func readHostOverrides(at path: String = "/etc/hosts") -> [Protection.HostOverride] {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        return parseHosts(text)
+    }
+
+    static func parseHosts(_ text: String) -> [Protection.HostOverride] {
+        let defaults: Set<String> = ["localhost", "broadcasthost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"]
+        var found: [Protection.HostOverride] = [], seen = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            let clean = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let parts = clean.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let address = Alert.tidy(parts[0], 64)
+            for rawHost in parts.dropFirst() {
+                let host = Alert.tidy(rawHost.lowercased(), 253)
+                guard !host.isEmpty, !defaults.contains(host) else { continue }
+                let key = "\(host)\t\(address)"
+                if seen.insert(key).inserted { found.append(.init(host: host, address: address)) }
+            }
+        }
+        return found.sorted { ($0.host, $0.address) < ($1.host, $1.address) }
     }
 
     /// The flags in `csr.h`. Two of them are only meant for recovery, and never count.

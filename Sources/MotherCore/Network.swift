@@ -27,6 +27,20 @@ public struct Listener: Sendable, Identifiable, Equatable {
     func renamed(app: String, process: String, reach: Reach) -> Listener { Listener(self, app, process, reach) }
 }
 
+/// An active loopback connection between two different programs on this Mac, such as an app talking through a local proxy or SSH tunnel.
+public struct LocalLink: Sendable, Hashable {
+    public let clientApp: String, clientProcess: String, clientPID: Int32, clientPath: String
+    public let serverApp: String, serverProcess: String, serverPID: Int32, serverPath: String
+    public let port: UInt16
+
+    public init(clientApp: String, clientProcess: String, clientPID: Int32, clientPath: String = "",
+                serverApp: String, serverProcess: String, serverPID: Int32, serverPath: String = "", port: UInt16) {
+        self.clientApp = clientApp; self.clientProcess = clientProcess; self.clientPID = clientPID; self.clientPath = clientPath
+        self.serverApp = serverApp; self.serverProcess = serverProcess; self.serverPID = serverPID; self.serverPath = serverPath
+        self.port = port
+    }
+}
+
 /// Counters of a network interface since the Mac started.
 public struct InterfaceReading: Sendable {
     public var name: String, title: String

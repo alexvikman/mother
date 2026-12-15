@@ -1,6 +1,7 @@
 //! The readable beginning of an encrypted connection.
 
 use crate::packet::{be16, be32};
+use sha2::{Digest, Sha256};
 
 /// Where encryption begins with the first byte: web, mail, names, push notifications and what runs servers.
 /// Only here is the end of a hello that did not fit in one packet looked for, as it looks like anything else.
@@ -104,6 +105,124 @@ pub fn offers_newest(message: &[u8]) -> Option<bool> {
 /// The same, from TCP.
 pub fn offers_newest_in(records: &[u8]) -> Option<bool> {
     offers_newest(&handshake(records)?.0)
+}
+
+/// Computes a JA4 client fingerprint (`t13d1516h2_..._...`) from a complete ClientHello message.
+pub fn ja4_message(m: &[u8], is_quic: bool) -> Option<String> {
+    if m.first() != Some(&1) {
+        return None;
+    }
+    let length = (be32(m, 0)? & 0xff_ffff) as usize;
+    if length > 64 * 1024 || m.len() < 4 + length {
+        return None;
+    }
+    let m = &m[4..4 + length];
+    let mut version = be16(m, 0)?;
+    let at = 34 + 1 + usize::from(*m.get(34)?);
+    let cipher_len = usize::from(be16(m, at)?);
+    let cipher_bytes = m.get(at + 2..at + 2 + cipher_len)?;
+    let mut ciphers: Vec<u16> = cipher_bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).filter(|c| !is_grease(*c)).collect();
+    let at = at + 2 + cipher_len;
+    let at = at + 1 + usize::from(*m.get(at)?);
+
+    let mut has_sni = false;
+    let mut alpn = String::from("00");
+    let mut exts: Vec<u16> = vec![];
+    let mut sigs: Vec<u16> = vec![];
+    let mut total_exts = 0usize;
+    let _ = extensions(m, at, |kind, body| {
+        if is_grease(kind) {
+            return Some(());
+        }
+        total_exts += 1;
+        match kind {
+            0 => {
+                if body.get(2) == Some(&0)
+                    && let Some(len) = be16(body, 3).map(usize::from)
+                    && let Some(sni) = body.get(5..5 + len).and_then(|s| std::str::from_utf8(s).ok()).and_then(clean)
+                    && sni.parse::<std::net::IpAddr>().is_err()
+                {
+                    has_sni = true;
+                }
+            }
+            16 => {
+                if let Some(len) = body.get(2).copied().map(usize::from)
+                    && let Some(first) = body.get(3..3 + len)
+                    && !first.is_empty()
+                {
+                    alpn = ja4_alpn(first);
+                }
+            }
+            43 => {
+                // Supported versions extension: highest non-GREASE version wins.
+                if let Some(len) = body.first().copied().map(usize::from)
+                    && let Some(list) = body.get(1..1 + len)
+                    && let Some(best) = list.as_chunks::<2>().0.iter().map(|v| u16::from_be_bytes(*v)).filter(|v| !is_grease(*v)).max()
+                {
+                    version = best;
+                }
+                exts.push(kind);
+            }
+            13 => {
+                if let Some(len) = be16(body, 0).map(usize::from)
+                    && let Some(list) = body.get(2..2 + len)
+                {
+                    sigs.extend(list.as_chunks::<2>().0.iter().map(|v| u16::from_be_bytes(*v)).filter(|v| !is_grease(*v)));
+                }
+                exts.push(kind);
+            }
+            _ => exts.push(kind),
+        }
+        Some(())
+    });
+
+    let ver = match version {
+        0x0304 => "13",
+        0x0303 => "12",
+        0x0302 => "11",
+        0x0301 => "10",
+        0x0300 => "s3",
+        _ => "00",
+    };
+    let part_a = format!("{}{}{}{:02}{:02}{}", if is_quic { 'q' } else { 't' }, ver, if has_sni { 'd' } else { 'i' }, ciphers.len().min(99), total_exts.min(99), alpn);
+    ciphers.sort_unstable();
+    let part_b = if ciphers.is_empty() { "000000000000".into() } else { ja4_hash(&hex_list(&ciphers)) };
+    exts.sort_unstable();
+    let part_c = if exts.is_empty() && sigs.is_empty() {
+        "000000000000".into()
+    } else if sigs.is_empty() {
+        ja4_hash(&hex_list(&exts))
+    } else {
+        ja4_hash(&format!("{}_{}", hex_list(&exts), hex_list(&sigs)))
+    };
+    Some(format!("{part_a}_{part_b}_{part_c}"))
+}
+
+/// The same, from TCP TLS records.
+pub fn ja4_in(records: &[u8]) -> Option<String> {
+    ja4_message(&handshake(records)?.0, false)
+}
+
+fn is_grease(v: u16) -> bool {
+    (v & 0x0f0f) == 0x0a0a && (v >> 8) == (v & 0xff)
+}
+
+fn ja4_alpn(first: &[u8]) -> String {
+    let (a, b) = (first[0], first[first.len() - 1]);
+    if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+        format!("{}{}", a as char, b as char)
+    } else {
+        format!("{:x}{:x}", a >> 4, b & 0x0f)
+    }
+}
+
+fn hex_list(values: &[u16]) -> String {
+    values.iter().map(|v| format!("{v:04x}")).collect::<Vec<_>>().join(",")
+}
+
+fn ja4_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What the server chose.
@@ -248,6 +367,25 @@ mod tests {
         // Goodbye, something to think about, and one that is encrypted
         for other in [&[0x15, 3, 3, 0, 2, 2, 0][..], &[0x15, 3, 3, 0, 2, 1, 112], &[0x15, 3, 3, 0, 26, 2, 48], &[0x15, 3, 3, 0, 2, 2], &[]] {
             assert_eq!(alert(other), None);
+        }
+    }
+
+    #[test]
+    fn fingerprints_client_hello() {
+        let fp = ja4_in(&make("example.com", 0)).unwrap();
+        let parts: Vec<_> = fp.split('_').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].starts_with("t13d02"));
+        assert_eq!(parts[1].len(), 12);
+        assert_eq!(parts[2].len(), 12);
+        // Same ciphers and extensions for another domain produce the exact same fingerprint.
+        assert_eq!(ja4_in(&make("other.org", 0)).as_deref(), Some(fp.as_str()));
+        // An IP literal in SNI marks the fingerprint with 'i' instead of 'd'.
+        assert!(ja4_in(&make("1.2.3.4", 0)).unwrap().starts_with("t13i"));
+        // Partial hello returns None and never panics.
+        let whole = make("example.com", 0);
+        for end in 0..whole.len() {
+            assert_eq!(ja4_in(&whole[..end]), None);
         }
     }
 }

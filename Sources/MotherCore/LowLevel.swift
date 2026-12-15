@@ -36,6 +36,24 @@ public struct Protection: Sendable, Equatable {
         public let name: String, path: String
         public init(name: String, path: String) { self.name = name; self.path = path }
     }
+    /// A system extension from another developer, such as a network filter or security agent.
+    public struct SystemExtension: Sendable, Equatable {
+        public let name: String, team: String, path: String, category: String
+        public init(name: String, team: String, path: String, category: String) {
+            self.name = name; self.team = team; self.path = path; self.category = category
+        }
+    }
+    /// An entry in `/etc/hosts` other than macOS' own localhost lines.
+    public struct HostOverride: Sendable, Equatable {
+        public let host: String, address: String
+        public init(host: String, address: String) { self.host = host; self.address = address }
+        /// Sending a name to a public address is more unusual than local development or blocking to 0.0.0.0.
+        public var isPublic: Bool {
+            !address.isEmpty && !Flow.isNearby(address) && !address.hasPrefix("127.") && !["::1", "::", "0.0.0.0"].contains(address)
+        }
+        /// Blocking a name by pointing it to nothing or this Mac.
+        public var isSinkhole: Bool { ["0.0.0.0", "::", "127.0.0.1", "::1"].contains(address) }
+    }
     /// System Integrity Protection.
     public var isSystemProtected = true
     /// Whether macOS checks that the disk it starts from is as Apple made it.
@@ -49,6 +67,14 @@ public struct Protection: Sendable, Equatable {
     public var arguments = ""
     /// Those in the kernel now that do not come from Apple.
     public var extensions: [Extension] = []
+    /// Active system extensions from other developers.
+    public var systemExtensions: [SystemExtension] = []
+    /// Root or custom certificates added to this Mac's trust store.
+    public var trustedCertificates: [String] = []
+    /// Whether macOS' own application firewall is turned on. Nil when it could not be read.
+    public var isFirewallOn: Bool?
+    /// Non-default entries in `/etc/hosts`.
+    public var hostOverrides: [HostOverride] = []
 
     public init() {}
 
@@ -84,6 +110,41 @@ public struct Protection: Sendable, Equatable {
         }
         if extensions.isEmpty, allowsExtensions {
             add("allowed", .low, "Extensions from others are allowed in the kernel", "None is loaded. Startup security: \(startup?.rawValue ?? "lowered")", "An app that brings one still needs your yes and a restart. \(restart) Choose Full Security there if you no longer use an app that needs it.")
+        }
+        for item in systemExtensions {
+            let team = item.team.isEmpty ? "" : ", team \(item.team)"
+            let place = item.path.isEmpty ? "" : ", \(item.path)"
+            add("sysext \(item.name) \(item.team)", .low, "A system extension from someone else is active", "\(item.name) (\(item.category))\(team)\(place)",
+                "It runs with system rights and can filter or inspect traffic or programs. Security tools, VPNs and virtual machines work like this. Remove the app it belongs to if you do not recognise it.")
+        }
+        for cert in trustedCertificates {
+            add("cert \(cert)", .low, "A custom certificate is trusted on this Mac", cert,
+                "Any site signed with it is trusted without warning, which lets whoever holds its key read encrypted traffic. Local development tools and company networks also install these.")
+        }
+        if isFirewallOn == false {
+            add("firewall", .low, "macOS firewall is off", "Incoming connections are not blocked by macOS",
+                "Turn it on under Network, Firewall in System Settings so that programs on this Mac cannot be reached from the network by mistake.")
+        }
+        // Large ad-blocking hosts files contain thousands of sinkholes; surface real redirects individually and summarise bulk sinkholes.
+        let redirects = hostOverrides.filter { !$0.isSinkhole }, sinkholes = hostOverrides.filter(\.isSinkhole)
+        for item in redirects.prefix(20) {
+            add("host \(item.host) \(item.address)", item.isPublic ? .medium : .low,
+                item.isPublic ? "A domain is pointed to a public address in /etc/hosts" : "A name is set in /etc/hosts",
+                "\(item.host) -> \(item.address)",
+                item.isPublic ? "Lookups for this name skip DNS and go straight to that address. Malware uses this to divert traffic to its own servers." : "Lookups for this name skip DNS. Developers often add local addresses here.")
+        }
+        if redirects.count > 20 {
+            add("host-extra \(redirects.count)", .low, "More custom entries in /etc/hosts", "\(redirects.count) redirects in all",
+                "Lookups for these names skip DNS. Check /etc/hosts if you did not add them.")
+        }
+        if sinkholes.count <= 20 {
+            for item in sinkholes {
+                add("host \(item.host) \(item.address)", .low, "A name is blocked in /etc/hosts", "\(item.host) -> \(item.address)",
+                    "Lookups for this name are sent to \(item.address). Ad blockers and malware both use this to stop apps from reaching a site.")
+            }
+        } else {
+            add("host-sinkholes \(sinkholes.count)", .low, "Many names are blocked in /etc/hosts", "\(sinkholes.count) names pointed to nothing or localhost",
+                "Common when using a hosts-based blocker. Check /etc/hosts if you did not set one up.")
         }
         return all
     }

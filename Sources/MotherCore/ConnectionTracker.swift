@@ -215,6 +215,8 @@ public struct ConnectionTracker: Sendable {
     private(set) var resets: [(time: Double, flow: Flow)] = []
     private(set) var notices: [(time: Double, flow: Flow, notice: Notice)] = []
     private(set) var conflicts: [(time: Double, conflict: Conflict)] = []
+    private(set) var icmpActivity: [(time: Double, item: IcmpActivity)] = []
+    private(set) var rawProtocols: [(time: Double, item: RawProtocolActivity)] = []
     /// Connections to what is on a list of harmful names.
     public private(set) var harmful: [(time: Double, flow: Flow)] = []
     /// Lookups during the last hour that seem to carry data. Takes some work, so it is only done now and then.
@@ -376,6 +378,8 @@ public struct ConnectionTracker: Sendable {
             if let flow = connection(id)?.flow { notices.append((clock, flow, notice)) }
 
         case .conflict(let conflict): conflicts.append((clock, conflict))
+        case .icmp(let item): icmpActivity.append((clock, item))
+        case .rawProtocol(let item): rawProtocols.append((clock, item))
         }
     }
 
@@ -454,6 +458,8 @@ public struct ConnectionTracker: Sendable {
             trim(&lookups) { $0.time }
             trim(&notices) { $0.time }
             trim(&conflicts) { $0.time }
+            trim(&icmpActivity) { $0.time }
+            trim(&rawProtocols) { $0.time }
             trim(&harmful) { $0.time }
             sinceTunnels += 1
             if sinceTunnels >= 20, hasNewLookups {
@@ -600,6 +606,8 @@ extension ConnectionTracker {
         new.resets = resets.map { ($0.time, veil.cover($0.flow)) }
         new.notices = notices.map { ($0.time, veil.cover($0.flow), $0.notice) }
         new.conflicts = conflicts.map { ($0.time, veil.cover($0.conflict)) }
+        new.icmpActivity = icmpActivity.map { ($0.time, veil.cover($0.item)) }
+        new.rawProtocols = rawProtocols.map { ($0.time, veil.cover($0.item)) }
         new.harmful = harmful.map { ($0.time, veil.cover($0.flow)) }
         new.tunnels = tunnels.map { veil.cover($0) }
         new.crowding = crowding.covered(by: &veil)

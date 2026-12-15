@@ -130,12 +130,14 @@ final class Monitor {
     private var capture: KernelCapture?
     // What has names in it has two of each from here on: the real one, which is private, and the one to show.
     private var openPorts: [Listener] = []
+    private var localConnections: [LocalLink] = []
     private var cards = InterfaceTracker(step: 1)
     /// Those that go straight to the network card. Nil when macOS does not say.
     var packetReaders: [PacketReader]? { hidesNames ? capture?.packetReaders?.map { veil.cover($0) } : capture?.packetReaders }
     /// How well the kernel is protected, and how many seconds ago that was looked at.
     private var protection: Protection?, sinceProtection = 60
     var listeners: [Listener] { hidesNames ? openPorts.map { veil.cover($0) } : openPorts }
+    var localLinks: [LocalLink] { hidesNames ? localConnections.map { veil.cover($0) } : localConnections }
     var interfaces: InterfaceTracker { hidesNames ? veil.cover(cards) : cards }
     private var sinceInterfaces = 0.0
     /// Where real traffic is saved. Nil when trying things out.
@@ -921,7 +923,7 @@ final class Monitor {
             }
         }
         sinceInterfaces += dt
-        if !isPaused { openPorts = capture!.listeners }
+        if !isPaused { openPorts = capture!.listeners; localConnections = capture!.localLinks }
         // Costs more than all connections together, and once a second is plenty.
         guard sinceInterfaces >= 0.95 || cards.all.isEmpty else { return }
         let readings = capture!.readInterfaces()
@@ -938,6 +940,7 @@ final class Monitor {
         watch.seesSystem = seesSystem
         watch.readers = capture?.packetReaders
         watch.protection = protection
+        watch.localLinks = capture?.localLinks ?? []
         watch.alerts = told
         watch.devices = surroundings.devices
         watch.own = watchlist.all.map { ($0, watchlist.used($0, day: today, date: live.date), watchlist.hits($0, day: today)) }

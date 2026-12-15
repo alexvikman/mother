@@ -117,6 +117,8 @@ public struct KernelCapture {
     }
 
     public var listeners: [Listener] { Array(assembler.listeners.values) }
+    /// Active loopback TCP links between two programs on this Mac (local proxies and tunnels).
+    public var localLinks: [LocalLink] { assembler.localLinks }
     public mutating func readInterfaces() -> [InterfaceReading] { reader.read() }
 
     public var packets: PacketEngine.State { engine.state }

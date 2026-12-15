@@ -4,9 +4,9 @@ extension ConnectionTracker {
     public func findings(window: Double = 300) -> [Finding] {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
         let common = [handshakeFinding(since, name), qualityFinding, crowdingFinding(since, name), cleartextFinding]
-        guard seesPackets else { return common + [listFinding(since, name)].compactMap { $0 } }
+        guard seesPackets else { return common + [scanFinding(since, name), dohFinding(since, name), listFinding(since, name)].compactMap { $0 } }
         return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, refusalFinding(since, name), passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
-                         conflictFinding(since, name)] + [tunnelFinding(since, name), smuggleFinding, listFinding(since, name)].compactMap { $0 }
+                         conflictFinding(since, name)] + [tunnelFinding(since, name), smuggleFinding, icmpFinding(since, name), dohFinding(since, name), sniMismatchFinding(since, name), scanFinding(since, name), listFinding(since, name)].compactMap { $0 }
     }
 
     private func handshakeFinding(_ since: Double, _ window: String) -> Finding {
@@ -192,6 +192,44 @@ extension ConnectionTracker {
         return Finding(title: "Local network", severity: found.isEmpty ? .good : .bad, verdict: found.isEmpty ? "Good" : "Conflict",
                        summary: found.isEmpty ? "No devices use the same address" : "\(Self.count(addresses.count, "address", "addresses")) used by two devices at once", window: window,
                        evidence: addresses.values.sorted { $0.ip < $1.ip }.map { .init(app: "", subject: $0.ip, detail: $0.devices.joined(separator: " and "), filter: "") }, isOccasional: true)
+    }
+
+    /// Nil when no unusual ICMP or raw IP protocol traffic has been seen.
+    private func icmpFinding(_ since: Double, _ window: String) -> Finding? {
+        let icmp = icmpActivity.filter { $0.time >= since }, raw = rawProtocols.filter { $0.time >= since }
+        guard !icmp.isEmpty || !raw.isEmpty else { return nil }
+        let evidence = icmp.map { Finding.Evidence(app: "", subject: $0.item.ip, detail: "ICMP: \($0.item.packets) packets, max \($0.item.maxPayload) B", filter: "") }
+            + raw.map { Finding.Evidence(app: "", subject: $0.item.ip, detail: "\($0.item.name): \($0.item.packets) packets", filter: "") }
+        return Finding(title: "Unusual IP traffic", severity: .warning, verdict: "Seen",
+                       summary: "\(Self.count(icmp.count + raw.count, "event")) outside normal TCP and UDP", window: window,
+                       evidence: evidence, isOccasional: true)
+    }
+
+    /// Nil when only browsers or system DNS use encrypted DNS.
+    private func dohFinding(_ since: Double, _ window: String) -> Finding? {
+        let found = watched.filter { $0.openedAt >= since && SecurityCheck.isEncryptedDNS($0.flow) && !SecurityCheck.dohNormalApps.contains($0.flow.app.lowercased()) }
+        guard !found.isEmpty else { return nil }
+        return Finding(title: "DNS bypass", severity: .warning, verdict: "Encrypted",
+                       summary: "\(Self.count(Set(found.map(\.flow.app)).count, "app")) bypassed macOS DNS with DoH or DoT", window: window,
+                       evidence: grouped(found.map { ($0.flow, $0.flow.port == 853 ? "DNS-over-TLS" : "DNS-over-HTTPS") }), isOccasional: true)
+    }
+
+    /// Nil when TLS server names match DNS lookups.
+    private func sniMismatchFinding(_ since: Double, _ window: String) -> Finding? {
+        let found = watched.filter { $0.openedAt >= since && $0.flow.isHostMismatch }
+        guard !found.isEmpty else { return nil }
+        return Finding(title: "Name mismatch", severity: .warning, verdict: "Seen",
+                       summary: "\(Self.count(found.count, "connection")) asked for a name that differed from DNS", window: window,
+                       evidence: grouped(found.map { ($0.flow, "SNI differs from DNS") }), isOccasional: true)
+    }
+
+    /// Nil when no program has probed many ports or local hosts.
+    private func scanFinding(_ since: Double, _ window: String) -> Finding? {
+        let found = SecurityCheck.scans(in: watched.filter { $0.openedAt >= since })
+        guard !found.isEmpty else { return nil }
+        return Finding(title: "Network scanning", severity: .warning, verdict: "Detected",
+                       summary: "\(Self.count(found.count, "scan")) seen on the network", window: window,
+                       evidence: found.map { .init(app: $0.app, subject: $0.target, detail: "\($0.count) \($0.kind == .ports ? "ports" : "hosts") in 1 min", filter: "process:\(Alert.quoted($0.app))") }, isOccasional: true)
     }
 
     /// Finds the connections that a piece of evidence is about.
