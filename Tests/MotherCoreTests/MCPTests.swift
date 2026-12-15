@@ -118,6 +118,41 @@ import Testing
         }
     }
 
+    @Test func reportsDirectionAndPortsClearly() throws {
+        var t = ConnectionTracker(step: 1, seesPackets: true)
+        t.date = 1_700_000_000
+        t.handle(.opened(Flow(id: 1, app: "Remote Desktop", process: "Remote Desktop", pid: 10, transport: .tcp, proto: .unknown, host: "reid.local", ip: "172.16.12.34", port: 5900, localPort: 54001, country: "", owner: "", path: "/Applications/Remote Desktop.app", security: nil, opener: .here)))
+        t.handle(.opened(Flow(id: 2, app: "ARDAgent", process: "ARDAgent", pid: 11, transport: .udp, proto: .unknown, host: "reid.local", ip: "172.16.12.34", port: 3283, localPort: 55123, country: "", owner: "", path: "/System/ARDAgent", security: nil, opener: nil)))
+        t.handle(.opened(Flow(id: 3, app: "rapportd", process: "rapportd", pid: 12, transport: .tcp, proto: .unknown, host: "iphone.local", ip: "172.16.12.29", port: 49522, localPort: 54954, country: "", owner: "", path: "/usr/libexec/rapportd", security: nil, opener: .there)))
+        t.handle(.opened(Flow(id: 4, app: "Sync", process: "Sync", pid: 13, transport: .tcp, proto: .unknown, host: "peer.local", ip: "172.16.12.50", port: 9000, localPort: 56000, country: "", owner: "", path: "/Applications/Sync", security: nil, opener: .here)))
+        t.handle(.opened(Flow(id: 5, app: "Sync", process: "Sync", pid: 13, transport: .tcp, proto: .unknown, host: "peer.local", ip: "172.16.12.50", port: 49100, localPort: 9000, country: "", owner: "", path: "/Applications/Sync", security: nil, opener: .there)))
+        let w = Watch(tracker: t, listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
+
+        let ard = try ask("inspect_program", ["name": "ARDAgent"], w)
+        let ardDest = try #require((ard["destinations"] as? [[String: Any]])?.first)
+        #expect(ardDest["to"] as? String == "reid.local")
+        #expect(ardDest["remote_ports"] as? [Int] == [3283])
+        #expect(ardDest["local_ports"] as? [Int] == [55123])
+        #expect(ardDest["transports"] as? [String] == ["UDP"])
+        #expect(ardDest["opened_by"] as? String == "not known (UDP)")
+
+        let rapport = try ask("inspect_program", ["name": "rapportd"], w)
+        let rapportDest = try #require((rapport["destinations"] as? [[String: Any]])?.first)
+        #expect(rapportDest["remote_ports"] as? [Int] == [49522])
+        #expect(rapportDest["local_ports"] as? [Int] == [54954])
+        #expect(rapportDest["opened_by"] as? String == "the other side")
+
+        let sync = try ask("inspect_program", ["name": "Sync"], w)
+        let syncDest = try #require((sync["destinations"] as? [[String: Any]])?.first)
+        #expect(syncDest["opened_by"] as? String == "both (1 by this Mac, 1 by the other side)")
+        #expect(syncDest["local_ports"] as? [Int] == [9000])
+
+        let list = try #require(try ask("list_connections", ["filter": "process:ARDAgent"], w)["connections"] as? [[String: Any]])
+        let udpConn = try #require(list.first)
+        #expect(udpConn["opened_by"] as? String == "not known (UDP)")
+        #expect(udpConn["local_port"] as? Int == 55123)
+    }
+
     @Test func hasQuestionsReadyToAsk() throws {
         let server = MCPServer { _, _ in "" }
         let hello = try send(server, #"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#)?["result"] as? [String: Any]

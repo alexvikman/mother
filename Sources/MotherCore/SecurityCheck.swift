@@ -522,13 +522,30 @@ public struct SecurityCheck {
             add(.high, "Someone on the internet has connected to this Mac", visitors.prefix(8).map { "\($0.flow.remoteAddress) \($0.flow.country) to port \($0.flow.localPort)" } + origin,
                 "This is only right if you run a server that others are meant to reach.")
         }
-        let remote = open.filter { $0.transport == .tcp }.compactMap { l in Self.remoteAccess[l.port].map { "\($0), port \(l.port)" } }
+        func incomingSummary(to listeningPorts: Set<UInt16>) -> String {
+            let incoming = p.contacts.filter { c in
+                c.flow.transport == .tcp && listeningPorts.contains(c.flow.localPort)
+                    && (c.flow.opener.map { $0 == .there } ?? (c.down > 0))
+            }
+            let total = incoming.reduce(0) { $0 + $1.count }
+            guard total > 0 else { return "No incoming TCP connections seen" }
+            let fromInternet = incoming.filter { !$0.flow.ip.isEmpty && !$0.flow.isNearby }.reduce(0) { $0 + $1.count }
+            let fromLocal = incoming.filter { !$0.flow.ip.isEmpty && $0.flow.isNearby }.reduce(0) { $0 + $1.count }
+            let parts = [
+                fromInternet > 0 ? "\(fromInternet) from the internet" : nil,
+                fromLocal > 0 ? "\(fromLocal) from the local network" : nil,
+            ].compactMap { $0 }
+            return "Incoming TCP connections seen: \(parts.isEmpty ? "\(total)" : parts.joined(separator: ", "))"
+        }
+        let remoteOpen = open.filter { $0.transport == .tcp && Self.remoteAccess[$0.port] != nil }
+        let remote = Array(Set(remoteOpen.compactMap { l in Self.remoteAccess[l.port].map { "\($0), port \(l.port)" } })).sorted()
         if f.signature == .apple, !remote.isEmpty {
-            add(.low, "Remote access is turned on", Array(Set(remote)).sorted(), "Others can sign in to or read from this Mac with the right password. Turn it off under General, Sharing in System Settings if you do not use it.")
+            add(.low, "Remote access is turned on", remote + [incomingSummary(to: Set(remoteOpen.map(\.port)))],
+                "Others can sign in to or read from this Mac with the right password. Turn it off under General, Sharing in System Settings if you do not use it.")
         }
         if !ports.isEmpty, f.signature != .apple || isShell || isInterpreter {
             add(isShell ? .high : isTrusted || Self.homebrew(p.path) ? .low : .medium, "Others on the network can connect to this program",
-                ["Open ports: \(ports.sorted().prefix(12).map(String.init).joined(separator: ", "))"] + script + origin,
+                ["Open ports: \(ports.sorted().prefix(12).map(String.init).joined(separator: ", "))", incomingSummary(to: ports)] + script + origin,
                 "A back door can wait for its owner like this. So do development servers, file sharing and apps that talk to your phone.")
         }
         return signs

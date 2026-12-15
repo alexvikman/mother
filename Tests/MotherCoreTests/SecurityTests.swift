@@ -102,6 +102,41 @@ import Testing
         #expect(signs.map(\.level) == signs.map(\.level).sorted(by: >) && worst(signs) == .high)
     }
 
+    @Test func reportsWhetherOpenPortsSawIncomingConnections() throws {
+        var t = ConnectionTracker(step: 1, seesPackets: true)
+        t.date = 1000
+        // ARDAgent listens on TCP 3283, but only talks UDP out to reid.local:3283.
+        t.handle(.opened(Flow(id: 1, app: "ARDAgent", process: "ARDAgent", pid: 7, transport: .udp, proto: .unknown, host: "reid.local", ip: "172.16.12.34", port: 3283, localPort: 55123, country: "", owner: "", path: "/System/ARDAgent", security: nil, opener: nil)))
+        var ardListen = SocketReading(id: 10)
+        ardListen.app = "ARDAgent"; ardListen.process = "ARDAgent"; ardListen.path = "/System/ARDAgent"; ardListen.pid = 7; ardListen.localPort = 3283; ardListen.state = .listen
+
+        // Screen Sharing (launchd) listens on TCP 5900 and receives one local incoming connection.
+        t.handle(.opened(Flow(id: 2, app: "launchd", process: "launchd", pid: 1, transport: .tcp, proto: .unknown, host: "peer.local", ip: "172.16.12.34", port: 49500, localPort: 5900, country: "", owner: "", path: "/sbin/launchd", security: nil, opener: .there)))
+        var vncListen = SocketReading(id: 11)
+        vncListen.app = "launchd"; vncListen.process = "launchd"; vncListen.path = "/sbin/launchd"; vncListen.pid = 1; vncListen.localPort = 5900; vncListen.state = .listen
+
+        // A third-party server listens on TCP 8080 and receives one connection from the internet.
+        t.handle(.opened(Flow(id: 3, app: "Server", process: "Server", pid: 20, transport: .tcp, proto: .unknown, host: nil, ip: "9.9.9.9", port: 51000, localPort: 8080, country: "US", owner: "", path: "/Applications/Server", security: nil, opener: .there)))
+        var srvListen = SocketReading(id: 12)
+        srvListen.app = "Server"; srvListen.process = "Server"; srvListen.path = "/Applications/Server"; srvListen.pid = 20; srvListen.localPort = 8080; srvListen.state = .listen
+
+        let listeners = [ardListen, vncListen, srvListen].compactMap(Listener.init)
+        let signs = SecurityCheck(tracker: t, listeners: listeners, startup: []) { path, _ in
+            var f = ProgramFacts(path: path, signature: path.hasPrefix("/Applications/") ? developer : .apple)
+            f.isRunning = true
+            return f
+        }.run()
+
+        let ardSign = try #require(signs.first { $0.app == "ARDAgent" && $0.title == "Remote access is turned on" })
+        #expect(ardSign.evidence.contains("No incoming TCP connections seen"))
+
+        let vncSign = try #require(signs.first { $0.app == "launchd" && $0.title == "Remote access is turned on" })
+        #expect(vncSign.evidence.contains("Incoming TCP connections seen: 1 from the local network"))
+
+        let srvSign = try #require(signs.first { $0.app == "Server" && $0.title == "Others on the network can connect to this program" })
+        #expect(srvSign.evidence.contains("Incoming TCP connections seen: 1 from the internet"))
+    }
+
     @Test func tellsClockworkFromPeople() throws {
         let steady = try #require(SecurityCheck.interval(of: (0..<20).map { Double($0) * 60 + Double($0 % 3) }))
         #expect((58...62).contains(steady.seconds) && steady.count == 20)

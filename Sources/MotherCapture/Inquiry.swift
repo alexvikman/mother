@@ -420,8 +420,32 @@ public final class Inquiry {
         }
         let places = Dictionary(grouping: connections, by: \.flow.destination).map { place, items -> (Double, Object) in
             let down = items.reduce(0) { $0 + $1.down }, up = items.reduce(0) { $0 + $1.up }, flow = items[0].flow
-            var o: Object = ["to": place, "ports": Set(items.map { Int($0.flow.port) }).sorted(), "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
+            let incoming = items.filter { $0.flow.opener == .there }.reduce(0) { $0 + $1.count }
+            let outgoing = items.filter { $0.flow.opener == .here }.reduce(0) { $0 + $1.count }
+            let unknown = items.filter { $0.flow.opener == nil }.reduce(0) { $0 + $1.count }
+            let onlyUDPUnknown = unknown > 0 && items.allSatisfy { $0.flow.opener != nil || $0.flow.transport == .udp }
+            let openedBy: String
+            switch (outgoing > 0, incoming > 0) {
+            case (true, true):
+                openedBy = "both (\(outgoing) by this Mac, \(incoming) by the other side\(unknown > 0 ? ", \(unknown) not known" : ""))"
+            case (true, false):
+                openedBy = unknown == 0 ? "this Mac" : "this Mac (\(outgoing)), \(unknown) not known"
+            case (false, true):
+                openedBy = unknown == 0 ? "the other side" : "the other side (\(incoming)), \(unknown) not known"
+            case (false, false):
+                openedBy = onlyUDPUnknown ? "not known (UDP)" : "not known"
+            }
+            var o: Object = ["to": place, "remote_ports": Set(items.map { Int($0.flow.port) }).sorted(),
+                             "transports": Set(items.map(\.flow.transport.rawValue)).sorted(), "opened_by": openedBy,
+                             "connections": items.reduce(0) { $0 + $1.count }, "open": items.reduce(0) { $0 + $1.open },
                              "down": Self.size(down), "up": Self.size(up), "first": Self.time(items.map(\.first).min() ?? 0), "last": Self.time(items.map(\.last).max() ?? 0)]
+            let incomingPorts = Set(items.filter { $0.flow.opener == .there && $0.flow.localPort > 0 }.map { Int($0.flow.localPort) }).sorted()
+            if !incomingPorts.isEmpty {
+                o["local_ports"] = Array(incomingPorts.prefix(12))
+            } else if onlyUDPUnknown {
+                let udpLocalPorts = Set(items.filter { $0.flow.transport == .udp && $0.flow.localPort > 0 }.map { Int($0.flow.localPort) }).sorted()
+                if !udpLocalPorts.isEmpty, udpLocalPorts.count <= 6 { o["local_ports"] = udpLocalPorts }
+            }
             if !flow.country.isEmpty { o["country"] = country(flow, w) }
             if !flow.owner.isEmpty { o["owner"] = flow.owner }
             if let rhythm = SecurityCheck.interval(of: items.flatMap(\.times)) { o["steady_interval_seconds"] = Int(rhythm.seconds.rounded()) }
@@ -525,7 +549,12 @@ public final class Inquiry {
         if let keys = f.security?.keyExchange { o["key_exchange"] = keys }
         if let refusal = f.refusal { o["encryption_failed"] = refusal.description }
         if f.isNameHidden { o["name"] = "Hidden by the app (ECH), so any name here is a guess from DNS" }
-        if let opener = f.opener { o["opened_by"] = opener == .here ? "this Mac" : "the other side, to port \(f.localPort) here" }
+        if let opener = f.opener {
+            o["opened_by"] = opener == .here ? "this Mac" : "the other side, to port \(f.localPort) here"
+        } else if f.transport == .udp {
+            o["opened_by"] = "not known (UDP)"
+        }
+        if f.localPort > 0 { o["local_port"] = Int(f.localPort) }
         if let ended = c.endedOn { o["ended"] = Self.time(ended) }
         return o
     }
