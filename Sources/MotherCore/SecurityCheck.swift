@@ -244,7 +244,7 @@ public struct SecurityCheck {
         "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe",
     ]
     /// Apps that normally use encrypted DNS of their own, so DoH/DoT from them is routine.
-    static let dohNormalApps: Set<String> = [
+    public static let dohNormalApps: Set<String> = [
         "safari", "google chrome", "firefox", "arc", "brave browser", "microsoft edge", "orion", "vivaldi", "opera", "zen",
         "mdnsresponder", "trustd", "cloudd",
     ]
@@ -339,7 +339,9 @@ public struct SecurityCheck {
     // MARK: - The check
 
     private struct Program {
-        let app: String, process: String, path: String
+        let app: String, process: String
+        var path: String
+        var latest = -Double.infinity
         var pids: Set<Int32> = []
         var contacts: [Contact] = []
         var listeners: [Listener] = []
@@ -352,21 +354,35 @@ public struct SecurityCheck {
     /// The most serious first. With `only`, what is about that program and nothing else.
     public func run(only: (path: String, process: String)? = nil) -> [Sign] {
         var programs: [String: Program] = [:]
-        func key(_ path: String, _ process: String) -> String { path.isEmpty ? "?" + process : path }
+        // Normalise versioned paths (such as Homebrew Cellar or self-updating tools) so old versions do not create duplicate signs.
+        func key(_ path: String, _ process: String) -> String { path.isEmpty ? "?" + process : KnownPrograms.place(path) }
         let wanted = only.map { key($0.path, $0.process) }
         for c in tracker.watched.map({ Contact($0, in: tracker) }) + past {
-            let f = c.flow
-            guard wanted == nil || wanted == key(f.path, f.process) else { continue }
-            programs[key(f.path, f.process), default: Program(app: f.app, process: f.process, path: f.path)].contacts.append(c)
-            programs[key(f.path, f.process)]!.pids.insert(f.pid)
+            let f = c.flow, k = key(f.path, f.process)
+            guard wanted == nil || wanted == k else { continue }
+            if programs[k] == nil {
+                programs[k] = Program(app: f.app, process: f.process, path: f.path, latest: c.last)
+            } else if c.last > programs[k]!.latest, !f.path.isEmpty {
+                programs[k]!.path = f.path
+                programs[k]!.latest = c.last
+            }
+            programs[k]!.contacts.append(c)
+            programs[k]!.pids.insert(f.pid)
         }
         for l in listeners where wanted == nil || wanted == key(l.path, l.process) {
-            programs[key(l.path, l.process), default: Program(app: l.app, process: l.process, path: l.path)].listeners.append(l)
-            programs[key(l.path, l.process)]!.pids.insert(l.pid)
+            let k = key(l.path, l.process)
+            if programs[k] == nil {
+                programs[k] = Program(app: l.app, process: l.process, path: l.path, latest: .infinity)
+            } else if !l.path.isEmpty {
+                programs[k]!.path = l.path
+                programs[k]!.latest = .infinity
+            }
+            programs[k]!.listeners.append(l)
+            programs[k]!.pids.insert(l.pid)
         }
         var signs: [Sign] = []
         for program in programs.values { signs += look(at: program) }
-        signs += startup.filter { wanted == nil || $0.program == wanted }.compactMap { item in look(at: item, isOnline: programs[item.program]?.outside.isEmpty == false) }
+        signs += startup.filter { wanted == nil || key($0.program, "") == wanted }.compactMap { item in look(at: item, isOnline: programs[key(item.program, "")]?.outside.isEmpty == false) }
         // Run many times, it is still the same program.
         for group in Dictionary(grouping: readers.filter { !$0.isMother && (wanted == nil || wanted == key($0.path, $0.process)) }, by: { key($0.path, $0.process) }).values { signs.append(look(at: group)) }
         guard wanted == nil else { return signs.sorted { ($1.level, $0.title) < ($0.level, $1.title) } }

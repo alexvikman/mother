@@ -87,6 +87,31 @@ public struct Explanation: Sendable, Equatable {
         return Explanation(title: app, subject: "", level: level, parts: parts)
     }
 
+    /// Explains one open listening port, including who can reach it and which local apps talk to it now.
+    public static func of(_ listener: Listener, facts: ProgramFacts?, signs: [Sign], localCallers: [LocalLink] = []) -> Explanation {
+        let signs = worthSaying(signs)
+        var level = level(of: signs), advice: [String] = []
+        let reach = switch listener.reach {
+        case .everyone: "anyone on the local network (unless a firewall blocks it)"
+        case .thisMac: "only programs on this Mac"
+        case .address(let ip): "devices that can reach \(ip)"
+        }
+        let guess = AppProtocol(guessedFrom: listener.port, listener.transport)
+        let proto = guess == .unknown ? listener.transport.rawValue : "\(listener.transport.rawValue) · \(guess.rawValue)"
+        var portText = "Port \(listener.port) (\(proto)), reachable by \(reach)."
+        if let remote = SecurityCheck.remoteAccess[listener.port] { portText += " This is \(remote)." }
+        let callers = Set(localCallers.map { "\($0.clientApp) (pid \($0.clientPID))" }).sorted()
+        if !callers.isEmpty { portText += " Local programs connected now: \(list(Array(callers.prefix(5))))." }
+        var parts = [Part("The app", describe(listener.app, facts)), Part("The port", portText)]
+        if listener.reach != .thisMac, facts?.signature != .apple {
+            level = max(level, .look)
+            advice.append("If this service only needs to be used from this Mac, bind it to 127.0.0.1 in its settings or keep macOS Firewall turned on.")
+        }
+        if !signs.isEmpty { parts.append(standsOut(signs)) }
+        parts.append(Part("What to do", todo(advice, signs, facts, level)))
+        return Explanation(title: listener.app, subject: "Port \(listener.port)", level: level, parts: parts)
+    }
+
     /// The worst first. That nobody vouches for a program is said about the app already, so it is only repeated when it weighs something.
     private static func worthSaying(_ signs: [Sign]) -> [Sign] { signs.filter { $0.level > .low || $0.title != SecurityCheck.unvouched }.sorted { $0.level > $1.level } }
 
@@ -197,6 +222,7 @@ public struct Explanation: Sendable, Equatable {
         case .crowded: (.look, "It sends or receives so much that everything else has to wait in line, most often in the router or the modem. Video calls and games suffer the most.", "Limit the speed in the settings of the app, or let it work when you do not need the connection. If it happens often, many routers can share more fairly, with a setting called QoS or SQM.")
         case .packets: (.look, "Ordinary apps get help from macOS with their connections. This one has gone straight to the network card, which tools for examining networks, some VPNs and virtual machines do. Someone who listens in does too.", "Nothing, if you have just started such a tool. If you do not know it, quit it and find out where it came from. Passwords sent without encryption can be read by it.")
         case .protection: (.serious, "macOS guards its innermost part, so that not even programs with all rights can change it. Something that kept it safe is no longer there.", "Nothing, if you have changed it yourself or installed an app that asked for it. Otherwise find out who has had the Mac in their hands.")
+        case .threat: (.serious, "Mother noticed network or process behaviour that is uncommon for ordinary apps, such as scanning, raw IP traffic, code-injection settings or an unfamiliar TLS fingerprint.", "Check the app and its connections. If you did not start a tool that explains it, quit the app and run a security check.")
         }
         return Explanation(title: alert.title, subject: "", level: level, verdict: level == .calm ? "Most likely nothing to worry about" : nil, parts: [Part("What happened", alert.text), Part("What it means", what), Part("What to do", todo)])
     }

@@ -2,7 +2,7 @@ import Foundation
 
 /// Something that the user may want to know at once.
 public struct Alert: Sendable, Equatable {
-    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual, crowded, packets, protection }
+    public enum Kind: String, Sendable, CaseIterable { case app, changed, port, device, settings, harmful, limit, wanted, unusual, crowded, packets, protection, threat }
     public let kind: Kind
     public let title: String, text: String
     /// For one line in a list: which app, if any, and what it is about.
@@ -30,7 +30,7 @@ public struct Alert: Sendable, Equatable {
 
 /// Something that is the same from one time to the next, so that a new one stands out.
 public struct Seen: Sendable, Hashable {
-    public enum Kind: String, Sendable { case port, device, server, proxy, packets, protection }
+    public enum Kind: String, Sendable { case port, device, server, proxy, packets, protection, fingerprint }
     public let kind: Kind
     /// Where it belongs, such as one network. What is new in one place may be old in another.
     public let scope: String
@@ -154,11 +154,48 @@ extension Alert {
                      app: flow.app, subject: flow.destination, filter: "host:\(quoted(flow.destination))", date: date)
     }
 
+    public static func scan(_ scan: SecurityCheck.Scan, date: Double) -> Alert {
+        let what = scan.kind == .ports ? "probed \(scan.count) ports on \(scan.target)" : "probed \(scan.count) devices on the local network"
+        return Alert(.threat, title: "\(scan.app) \(what)",
+                     text: "Scanning many ports or local addresses within a minute is unusual outside network scanners and discovery tools.",
+                     app: scan.app, subject: scan.target, filter: "process:\(quoted(scan.app.lowercased()))", date: date)
+    }
+
+    public static func icmp(_ item: IcmpActivity, date: Double) -> Alert {
+        Alert(.threat, title: "Unusual data carried in ICMP (ping) with \(item.ip)",
+              text: "\(item.packets) packets carrying \(item.bytes) bytes, largest payload \(item.maxPayload) bytes. Normal ping carries 56 bytes.",
+              subject: item.ip, date: date)
+    }
+
+    public static func rawProtocol(_ item: RawProtocolActivity, date: Double) -> Alert {
+        Alert(.threat, title: "Unusual IP protocol (\(item.name)) with \(item.ip)",
+              text: "\(item.packets) packets (\(item.bytes) bytes) outside TCP and UDP. Raw IP protocols can bypass ordinary socket monitoring.",
+              subject: "\(item.name) · \(item.ip)", date: date)
+    }
+
+    public static func hostMismatch(_ flow: Flow, date: Double) -> Alert {
+        Alert(.threat, title: "\(flow.app) asked for a name that differed from DNS",
+              text: "TLS asked for \(flow.destination) on \(flow.ip), which DNS resolved to another domain. Domain fronting and shared CDNs look like this.",
+              app: flow.app, subject: flow.destination, filter: "process:\(quoted(flow.app.lowercased())) mismatch:yes", date: date)
+    }
+
+    public static func injected(_ app: String, path: String, variables: [String], date: Double) -> Alert {
+        Alert(.threat, title: "\(app) started with code-injection settings",
+              text: "Started with \(variables.joined(separator: ", ")), which can load external code into a trusted app. It is at \(path).",
+              app: app, subject: variables.joined(separator: ", "), filter: "process:\(quoted(app.lowercased()))", date: date)
+    }
+
+    public static func newFingerprint(_ flow: Flow, ja4: String, date: Double) -> Alert {
+        Alert(.threat, title: "\(flow.app) used a new TLS fingerprint",
+              text: "Contacted \(flow.destination) with JA4 \(ja4), which this program has not used before. That happens after an update or when different code runs inside it.",
+              app: flow.app, subject: ja4, filter: "ja4:\(ja4)", date: date)
+    }
+
     /// For Health. Nil when nothing has happened.
     public static func finding(_ alerts: [Alert], time: (Double) -> String) -> Finding? {
         guard !alerts.isEmpty else { return nil }
-        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual, .crowded, .packets, .protection].contains($0.kind) }
-        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount"), (.crowded, "slowdown"), (.packets, "packet reader"), (.protection, "lowered protection")]
+        let isSerious = alerts.contains { [.changed, .settings, .harmful, .limit, .unusual, .crowded, .packets, .protection, .threat].contains($0.kind) }
+        let names: [(Kind, String)] = [(.app, "app"), (.changed, "changed app"), (.port, "port"), (.device, "device"), (.settings, "setting"), (.harmful, "harmful site"), (.limit, "limit"), (.wanted, "that you asked for"), (.unusual, "unusual amount"), (.crowded, "slowdown"), (.packets, "packet reader"), (.protection, "lowered protection"), (.threat, "suspicious event")]
         let parts = names.compactMap { kind, name in
             let n = alerts.count { $0.kind == kind }
             return n == 0 ? nil : "\(n) \(name)\(n == 1 || kind == .wanted ? "" : "s")"
@@ -181,6 +218,7 @@ extension Alert {
         case .crowded: "Others wait"
         case .packets: "Reads packets"
         case .protection: "Lowered"
+        case .threat: "Suspicious"
         }
     }
 }
@@ -217,7 +255,7 @@ public struct KnownPrograms: Sendable {
     }
 
     /// Where a program is, without the version that some have in their path, or they would be new after every update.
-    static func place(_ path: String) -> String {
+    public static func place(_ path: String) -> String {
         path.split(separator: "/", omittingEmptySubsequences: false).map { part in
             let digits = part.filter(\.isNumber).count
             // Such as 22.1.0, v5.2 or 1.4-beta, but not 1Password.app.

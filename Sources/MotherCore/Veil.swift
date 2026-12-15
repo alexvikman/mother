@@ -206,6 +206,7 @@ public struct Veil: Sendable {
         case .crowded: "An app slows down everything else"
         case .packets: "An app has direct access to the network card"
         case .protection: "A protection in macOS is lower than before"
+        case .threat: "Something unusual was seen on the network"
         }
         return Alert(a.kind, title: title, text: "Privacy mode hides the rest.", app: app(a.app), subject: "Hidden", date: a.date)
     }

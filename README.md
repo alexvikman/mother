@@ -158,12 +158,13 @@ Mother tells you, with a notification and under **What is new** in Health, when:
 - **A new device** turns up on a network you use. macOS does not let apps see who is on the network, so Mother only tells about those that say what they are called over Bonjour, as phones, computers, printers and TVs tend to do. It needs the helper. On a network with many new faces, such as a café, Mother stops at five a day.
 - **The name servers or the proxy change**, as whoever runs them can see or change what you visit. Turning on a VPN does this too.
 - **Something contacts a harmful site**, if the lists are on.
+- **Suspicious network or process activity turns up**: port or host scans, unusual ICMP or raw IP protocols, a TLS name that does not match DNS, a running program with code-injection settings, or an unfamiliar TLS fingerprint for an app that already has a usual one.
 - **A network is close to its limit**, or has reached it.
 - **An app sends or receives far more than usual**, see below.
 - **An app slows down everything else**, see below.
 - **One of your own rules is met**, see below.
 
-Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports, readers of packets and each new network, and for an hour with name servers, proxies and protection. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
+Nothing is new where everything is, so Mother learns in silence first: for a day with programs, ports, TLS fingerprints, readers of packets and each new network, and for an hour with name servers, proxies and protection. With saving turned off it starts over each time. Each kind of notification can be turned off in Settings. macOS asks if Mother may show any the first time there is something to tell.
 
 ### In plain words
 
@@ -378,7 +379,7 @@ The check looks for things that back doors tend to have in common: programs that
 | `3` | Activity | Traffic per app, down or up, with where it goes and which processes are behind it |
 | `4` | Graphs | What was received and sent, connections opened and closed, latency and what was sent again, over a minute, ten minutes, an hour, a day, 7 days or 30 days. Down and up have a scale each, as one is often much larger than the other. Below are the apps, kinds and sites behind it. Click a bar or drag over several to choose a period, and click an app, a kind or a site to see only that. What is longer than an hour comes from the history |
 | `5` | Health | Failed handshakes, losses, unencrypted traffic, scanning, DNS bypass and interface errors. With names on, also resets, DNS failures, passwords, old and failed encryption, name mismatches, what could not be delivered, web errors, VPNs without answers, data in lookups, unusual IP traffic and address conflicts |
-| `6` | Sockets | Ports that programs on this Mac have open, and who can reach them. Those of macOS itself need the helper. Also programs that read all traffic |
+| `6` | Sockets | Ports that programs on this Mac have open, who can reach them, and which local programs are connected to them. Press `enter` or `e` to explain a port. Those of macOS itself need the helper. Also programs that read all traffic |
 | `7` | Interfaces | Wi-Fi, VPN and the rest: traffic, errors, addresses and speed. Also how much each network has been used, and other devices on it |
 | `8` | DNS | Who answers, how fast, and what is asked for. Needs names turned on |
 | `9` | Rules | Your own rules: what each is about, how often it has been met today and what it would have done so far |
@@ -456,6 +457,9 @@ Words are searched for everywhere. These fields narrow it down, and everything t
 | `kind:`, `service:` | What the destination is for, such as `ai` or `telemetry`, and who it belongs to, such as `openai` |
 | `owner:` | Who runs the network of the address, part of it is enough |
 | `list:` | `tracker`, `phishing` or `malware`, or `harmful` for both of the last two, if the lists are on |
+| `ja4:` | JA4 TLS client fingerprint, part of it is enough |
+| `mismatch:` | `yes` or `no`: whether the TLS server name differs from what DNS looked up |
+| `doh:` | `yes` or `no`: whether an unexpected app talks to a known encrypted DNS resolver |
 
 They can be put together:
 

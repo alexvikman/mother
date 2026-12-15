@@ -523,7 +523,7 @@ import Testing
         a.save(t, open: true)
         #expect(a.finish(seconds: 10) && a.trouble == nil)
         let saved = try all(reader()), new = try #require(saved.first { $0.flow.app == "nc" })
-        #expect(try columns() == 22 && saved.count == 2 && new.flow.opener == .there && new.flow.security == door.security)
+        #expect(try columns() == 23 && saved.count == 2 && new.flow.opener == .there && new.flow.security == door.security)
         // Nobody listens on the port any more, but someone came in.
         let quiet = Watch(tracker: tracker(at: now), listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
         let text = try Inquiry { [] }.answer("security_check", [:], quiet, past: .open(reader()))

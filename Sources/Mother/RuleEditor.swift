@@ -172,10 +172,10 @@ private extension ConnectionFilter.Field {
     var isNumber: Bool { [.port, .localPort, .remotePort, .pid, .sent, .received, .used, .lasted].contains(self) }
     /// Always compared with something.
     var isMeasure: Bool { [.sent, .received, .used, .lasted].contains(self) }
-    static let offered: [Self] = [.process, .host, .country, .kind, .service, .owner, .list, .to, .encrypted, .opener, .proto, .port, .day, .hour, .sent, .received, .lasted, .path, .any]
+    static let offered: [Self] = [.process, .host, .country, .kind, .service, .owner, .list, .to, .encrypted, .doh, .mismatch, .ja4, .opener, .proto, .port, .day, .hour, .sent, .received, .lasted, .path, .any]
 
     var signs: [RuleEditorModel.Sign] {
-        isMeasure ? [.over, .under] : isNumber ? [.equals, .differs, .among, .notAmong, .over, .under] : [.to, .encrypted, .opener].contains(self) ? [.equals] : self == .hour || self == .any ? [.equals, .differs] : [.equals, .differs, .among, .notAmong]
+        isMeasure ? [.over, .under] : isNumber ? [.equals, .differs, .among, .notAmong, .over, .under] : [.to, .encrypted, .doh, .mismatch, .opener].contains(self) ? [.equals] : self == .hour || self == .any ? [.equals, .differs] : [.equals, .differs, .among, .notAmong]
     }
     /// What there is to choose from, with what it is called.
     var choices: [(value: String, title: String)]? {
@@ -183,7 +183,7 @@ private extension ConnectionFilter.Field {
         case .kind: Kind.allCases.map { ($0.rawValue, $0.title) }.sorted { $0.title < $1.title }
         case .list: [("tracker", "Trackers"), ("harmful", "Harmful sites"), ("phishing", "Phishing"), ("malware", "Malware")]
         case .to: [("internet", "The internet"), ("local", "The local network")]
-        case .encrypted: [("yes", "Yes"), ("no", "No")]
+        case .encrypted, .doh, .mismatch: [("yes", "Yes"), ("no", "No")]
         case .opener: [("in", "The other side"), ("out", "This Mac")]
         default: nil
         }
@@ -202,6 +202,7 @@ private extension ConnectionFilter.Field {
         case .sent, .received, .used: "10 MB"
         case .lasted: "8h"
         case .path: "/tmp"
+        case .ja4: "t13d1516h2_..."
         default: ""
         }
     }

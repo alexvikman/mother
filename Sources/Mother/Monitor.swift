@@ -209,8 +209,9 @@ final class Monitor {
     private var surroundings = { var s = Surroundings(); s.makers = { Makers.standard.name(of: $0) }; return s }(), usage = NetworkUsage()
     var devices: [Device] { hidesNames ? surroundings.devices.map { veil.cover($0) } : surroundings.devices }
     private let reader: NetworkReader?
-    private var sinceReading = 0.0, harmfulUntil = -Double.infinity
-    private var toldHarmful: Set<String> = []
+    private var sinceReading = 0.0, harmfulUntil = -Double.infinity, icmpUntil = -Double.infinity, rawUntil = -Double.infinity
+    private var sinceScanCheck = 0
+    private var toldHarmful: Set<String> = [], toldThreats: Set<String> = [], checkedInjection: Set<Int32> = []
     private(set) var route: Route?
     private var tracing: Task<Void, Never>?
     /// What is being explained. Without an explanation, it is being looked up.
@@ -652,6 +653,53 @@ final class Monitor {
             if toldHarmful.insert("\(flow.app) \(flow.destination)").inserted { tell([.harmful(flow, date: live.date)]) }
         }
         harmfulUntil = max(harmfulUntil, live.harmful.last?.time ?? harmfulUntil)
+        for (time, item) in live.icmpActivity.reversed() {
+            guard time > icmpUntil else { break }
+            if toldThreats.insert("icmp \(item.ip)").inserted { tell([.icmp(item, date: live.date)]) }
+        }
+        icmpUntil = max(icmpUntil, live.icmpActivity.last?.time ?? icmpUntil)
+        for (time, item) in live.rawProtocols.reversed() {
+            guard time > rawUntil else { break }
+            if toldThreats.insert("raw \(item.ip) \(item.proto)").inserted { tell([.rawProtocol(item, date: live.date)]) }
+        }
+        rawUntil = max(rawUntil, live.rawProtocols.last?.time ?? rawUntil)
+        for c in live.openConnections {
+            let f = c.flow
+            if f.isHostMismatch, toldThreats.insert("mismatch \(f.app) \(f.destination)").inserted {
+                tell([.hostMismatch(f, date: live.date)])
+            }
+            if let ja4 = f.ja4, !f.path.isEmpty, !SecurityCheck.dohNormalApps.contains(f.app.lowercased()) {
+                let parts = ja4.split(separator: "_")
+                if parts.count == 3 {
+                    // Track each program's cipher/extension TLS profile in Novelty (persisted in SQLite) with 1-day learning.
+                    let profile = "\(ja4.prefix(1))_\(parts[1])_\(parts[2])"
+                    let seen = Seen(.fingerprint, KnownPrograms.place(f.path), profile)
+                    if novelty.isNew(seen, at: live.date), toldThreats.insert("ja4 \(seen.scope) \(profile)").inserted {
+                        tell([.newFingerprint(f, ja4: ja4, date: live.date)])
+                    }
+                }
+            }
+            if f.pid > 0, !f.path.isEmpty, checkedInjection.insert(f.pid).inserted {
+                if checkedInjection.count > 2000 { checkedInjection.removeAll() }
+                Task { [weak self] in
+                    let facts = await ProgramDesk.shared.facts(f.path, f.pid)
+                    guard let self, !facts.injectedBy.isEmpty else { return }
+                    if toldThreats.insert("inject \(f.path) \(facts.injectedBy.joined(separator: ","))").inserted {
+                        tell([.injected(f.app, path: f.path, variables: facts.injectedBy, date: live.date)])
+                    }
+                }
+            }
+        }
+        sinceScanCheck += 1
+        if sinceScanCheck >= 5 {
+            sinceScanCheck = 0
+            let recent = live.watched.filter { live.clock - $0.openedAt <= 65 }
+            for scan in SecurityCheck.scans(in: recent) {
+                if toldThreats.insert("scan \(scan.kind.rawValue) \(scan.app) \(scan.target)").inserted {
+                    tell([.scan(scan, date: live.date)])
+                }
+            }
+        }
         for (ip, name) in capture?.takeNames() ?? [:] { surroundings.hear(name, for: ip) }
         for (ip, card) in capture?.takeCards() ?? [:] { surroundings.see(card, at: ip) }
         sinceReading += 1
@@ -792,13 +840,13 @@ final class Monitor {
     private func explain() {
         guard mayName() else { return }
         if tab == .health { return explainFinding() }
-        var app: String?, path = "", process = "", pid: Int32 = 0, one: Connection?
+        var app: String?, path = "", process = "", pid: Int32 = 0, one: Connection?, openPort: Listener?
         switch tab {
         case .activity: app = self.process
         case .privacy: app = measured
         case .graphs: if focus?.part == .app { app = focus?.name }
         case .sockets:
-            if let l = listeners.first(where: { $0.id == listener }) { app = l.app; path = l.path; process = l.process; pid = l.pid }
+            if let l = listeners.first(where: { $0.id == listener }) { openPort = l; app = l.app; path = l.path; process = l.process; pid = l.pid }
         case .overview, .details:
             if let group { if grouping == .app { app = group } } else { one = connection.flatMap { tracker.connection($0) ?? (subject?.id == $0 ? subject : nil) } }
         default: break
@@ -812,8 +860,12 @@ final class Monitor {
         explained = (app, nil, "")
         mode = .explain
         let hasNames = seesPackets, tracker = tracker, listeners = listeners, readers = packetReaders ?? [], other = one.flatMap { device(of: $0.flow) }
+        let callers = openPort.map { l in localLinks.filter { $0.serverPID == l.pid && $0.port == l.port } } ?? []
         func finish(_ facts: ProgramFacts?, _ signs: [Sign]) {
-            explained = (app, one.map { .of($0, facts: facts, signs: signs, hasNames: hasNames, device: other) } ?? .of(app, known, facts: facts, signs: signs), "")
+            let text: Explanation = if let one { .of(one, facts: facts, signs: signs, hasNames: hasNames, device: other) }
+                else if let openPort { .of(openPort, facts: facts, signs: signs, localCallers: callers) }
+                else { .of(app, known, facts: facts, signs: signs) }
+            explained = (app, text, "")
             isDirty = true
         }
         if isSimulated { return finish(nil, []) }
@@ -1268,7 +1320,8 @@ final class Monitor {
             setFilter(Self.measuring(app))
             showsHistory = true
             show(.overview)
-        case .rule, .listener, .interface: break
+        case .listener: explain()
+        case .rule, .interface: break
         case .share(let item): open(.process(item.name))
         case .finding: explainFinding()
         case .evidence(let item):

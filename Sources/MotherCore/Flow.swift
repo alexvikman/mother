@@ -132,11 +132,12 @@ public struct Flow: Sendable, Identifiable, Equatable {
 
     /// The same, with what was learned about it later.
     public init(listed: Listed? = nil, service: Service? = nil, id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
-                localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil) {
+                localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil, ja4: String? = nil) {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
                   localPort: localPort, country: country, owner: owner, path: path)
         self.security = security
         self.opener = opener
+        self.ja4 = ja4
         self.listed = listed
         self.service = service
     }

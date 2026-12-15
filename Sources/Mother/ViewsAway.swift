@@ -7,7 +7,7 @@ extension Monitor {
 
     func drawAway(_ report: Absence.Report) {
         let r = Rect(x: Self.margin, y: Self.headerHeight + 4, w: size.x - 2 * Self.margin, h: Self.holdHeight - 8)
-        let isSerious = report.alerts.contains { [.changed, .settings, .harmful, .unusual, .crowded, .packets, .protection].contains($0.kind) }
+        let isSerious = report.alerts.contains { [.changed, .settings, .harmful, .unusual, .crowded, .packets, .protection, .threat].contains($0.kind) }
         canvas.fill(r, Palette.raised, radius: 8)
         if isSerious { canvas.stroke(r, Palette.amber, alpha: 0.45, radius: 8) }
         let start = r.right - 12 - buttonWidth("Show") - 8 - buttonWidth("Dismiss")
@@ -36,7 +36,7 @@ extension Monitor {
                 drawRowBackground(row, selected: false)
                 hits.append((row, .alert(alert)))
                 canvas.text(Self.clock(alert.date), r.x + 20, y, Palette.tertiary)
-                canvas.text(canvas.fit(alert.title, r.w - 130), r.x + 110, y, [.changed, .settings, .harmful, .unusual, .crowded, .packets, .protection].contains(alert.kind) ? Palette.amber : Palette.primary)
+                canvas.text(canvas.fit(alert.title, r.w - 130), r.x + 110, y, [.changed, .settings, .harmful, .unusual, .crowded, .packets, .protection, .threat].contains(alert.kind) ? Palette.amber : Palette.primary)
                 y += Self.rowHeight
             }
             y += 16

@@ -103,7 +103,6 @@ public final class ProgramInspector {
     private static let riskyEntitlements = [
         ("com.apple.security.get-task-allow", "get-task-allow"),
         ("com.apple.security.cs.allow-dyld-environment-variables", "allow-dyld-environment-variables"),
-        ("com.apple.security.cs.disable-library-validation", "disable-library-validation"),
     ]
 
     static func codeInfo(_ path: String) -> (signature: Signature, identifier: String, isHardened: Bool, looseEntitlements: [String]) {

@@ -9,7 +9,7 @@ import os
 public struct ConnectionFilter: Sendable, Equatable {
     public enum Field: String, Sendable, CaseIterable {
         case any, process, path, host, port, localPort = "sport", remotePort = "dport", source = "src", proto, state, country, owner, pid, opener = "direction", list, kind, service
-        case to, encrypted, sent, received, used, lasted, day, hour
+        case to, encrypted, ja4, mismatch, doh, sent, received, used, lasted, day, hour
     }
     enum Pattern: Sendable {
         case text(String), regex(Expression)
@@ -257,7 +257,7 @@ public struct ConnectionFilter: Sendable, Equatable {
             let codes = Countries.find(value)
             return codes.isEmpty ? .failure(Problem(description: "There is no country called \(value)")) : .success(.countries(codes))
         case .to: return oneOf(["internet", "local"])
-        case .encrypted: return oneOf(["yes", "no"])
+        case .encrypted, .mismatch, .doh: return oneOf(["yes", "no"])
         case .opener: return oneOf(["in", "out"])
         case .kind:
             // Still being typed is fine, but something that can never be found is not.
@@ -410,6 +410,9 @@ public struct ConnectionFilter: Sendable, Equatable {
         case .to: !c.flow.ip.isEmpty && isYes(c.flow.isNearby, "local")
         // When it is not known, it is neither.
         case .encrypted: c.flow.isCleartext ? isYes(false, "yes") : c.flow.looksEncrypted && isYes(true, "yes")
+        case .ja4: c.flow.ja4.map(has) ?? false
+        case .mismatch: isYes(c.flow.isHostMismatch, "yes")
+        case .doh: isYes(SecurityCheck.isEncryptedDNS(c.flow), "yes")
         case .sent: number(c.stats.bytesOut)
         case .received: number(c.stats.bytesIn)
         case .used: number(c.stats.bytes)

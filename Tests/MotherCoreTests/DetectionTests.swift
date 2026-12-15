@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import MotherCapture
@@ -247,5 +248,97 @@ import Testing
         // Closing the client removes the link.
         _ = assembler.take([], removed: [2])
         #expect(assembler.localLinks.isEmpty)
+    }
+
+    // MARK: - Follow-up improvements #1–#6
+
+    @Test func deduplicatesVersionedPathsInSecurityCheck() {
+        var tracker = ConnectionTracker(step: 1)
+        tracker.date = 1_000_000
+        let v1 = Flow(id: 1, app: "tool", pid: 10, host: "api.example.com", ip: "9.9.9.9", path: "/Users/x/.local/share/tool/versions/2.1.0")
+        let v2 = Flow(id: 2, app: "tool", pid: 11, host: "api.example.com", ip: "9.9.9.9", path: "/Users/x/.local/share/tool/versions/2.1.1")
+        tracker.handle(.opened(v1))
+        tracker.date += 10
+        tracker.handle(.opened(v2))
+        let signs = SecurityCheck(tracker: tracker, listeners: [], startup: []) { path, _ in
+            ProgramFacts(path: path, signature: .adHoc)
+        }.run()
+        let unvouched = signs.filter { $0.title == "Runs from the hidden folder .local" }
+        #expect(unvouched.count == 1 && unvouched[0].path.hasSuffix("2.1.1"))
+    }
+
+    @Test func filtersByJa4MismatchAndDoh() throws {
+        var f1 = Flow(id: 1, app: "App", pid: 1, host: "dns.google", ip: "8.8.8.8", port: 443, path: "/Applications/App")
+        f1.apply(Identity(ja4: "t13d1516h2_8daaf6152771_e5627efa2ab1"))
+        var idMismatch = Identity(ja4: "t13d020200_111111111111_222222222222")
+        idMismatch.isHostMismatch = true
+        var f2 = Flow(id: 2, app: "Other", pid: 2, host: "fake.org", ip: "9.9.9.8", port: 443, path: "/Applications/Other")
+        f2.apply(idMismatch)
+
+        var tracker = ConnectionTracker(step: 1)
+        tracker.date = 1_000_000
+        tracker.handle(.opened(f1)); tracker.handle(.opened(f2))
+        let c1 = try #require(tracker.connection(1)), c2 = try #require(tracker.connection(2))
+
+        let byJa4 = ConnectionFilter("ja4:8daaf6152771")
+        #expect(byJa4.issue == nil && byJa4.matches(c1) && !byJa4.matches(c2))
+        #expect(byJa4.words.contains("TLS fingerprint"))
+
+        let byMismatch = ConnectionFilter("mismatch:yes")
+        #expect(byMismatch.issue == nil && !byMismatch.matches(c1) && byMismatch.matches(c2))
+
+        let byDoh = ConnectionFilter("doh:yes")
+        #expect(byDoh.issue == nil && byDoh.matches(c1) && !byDoh.matches(c2))
+        #expect(tracker.known(.ja4).contains("t13d1516h2_8daaf6152771_e5627efa2ab1"))
+    }
+
+    @Test func persistsJa4InArchiveAndLearnsFingerprintNovelty() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "history.sqlite").path
+        let symmetricKey = SymmetricKey(size: .bits256)
+        let key = KeyStore(find: { KeyStore.Found(key: symmetricKey, isCertain: true) }, make: { symmetricKey })
+
+        var tracker = ConnectionTracker(step: 1)
+        tracker.date = 1_700_000_000
+        var flow = Flow(id: 1, app: "App", pid: 7, host: "example.com", ip: "9.9.9.9", port: 443, path: "/Applications/App")
+        flow.apply(Identity(ja4: "t13d1516h2_8daaf6152771_e5627efa2ab1"))
+        tracker.handle(.opened(flow))
+        tracker.handle(.closed(1, .finished))
+        tracker.advance(ConnectionTracker.linger + 1)
+
+        let archive = Archive(path: file, keys: key, session: 1) { _ in .developer("Maker", notarized: true) }
+        archive.save(tracker, open: true)
+        #expect(archive.finish(seconds: 10))
+
+        let reader = try #require(try ArchiveReader(file, Sealer(symmetricKey)))
+        var restored: [Connection] = []
+        try reader.connections(from: 0, to: .greatestFiniteMagnitude, now: 1_700_000_100) { restored.append($0); return true }
+        #expect(restored.first?.flow.ja4 == "t13d1516h2_8daaf6152771_e5627efa2ab1")
+
+        // Novelty learns fingerprints on day 1 and alerts on day 2+.
+        var novelty = Novelty()
+        let fp1 = Seen(.fingerprint, "/Applications/App", "t_8daaf6152771_e5627efa2ab1")
+        let fp2 = Seen(.fingerprint, "/Applications/App", "t_aaaaaaaaaaaa_bbbbbbbbbbbb")
+        let first = novelty.isNew(fp1, at: 0)
+        let second = novelty.isNew(fp2, at: 3600)
+        #expect(!first && !second)
+        let fp3 = Seen(.fingerprint, "/Applications/App", "t_cccccccccccc_dddddddddddd")
+        let third = novelty.isNew(fp3, at: 90_000)
+        #expect(third)
+    }
+
+    @Test func explainsListenersWithLocalCallersAndThreatAlerts() throws {
+        var reading = SocketReading(id: 1)
+        reading.app = "mysqld"; reading.process = "mysqld"; reading.pid = 50; reading.path = "/opt/homebrew/bin/mysqld"
+        reading.localIP = "127.0.0.1"; reading.localPort = 3306; reading.state = .listen
+        let listener = try #require(Listener(reading))
+        let caller = LocalLink(clientApp: "php", clientProcess: "php", clientPID: 99, serverApp: "mysqld", serverProcess: "mysqld", serverPID: 50, port: 3306)
+        let explanation = Explanation.of(listener, facts: ProgramFacts(path: reading.path, signature: .adHoc), signs: [], localCallers: [caller])
+        #expect(explanation.parts.contains { $0.title == "The port" && $0.text.contains("php (pid 99)") })
+
+        let alert = Alert.injected("App", path: "/Applications/App", variables: ["DYLD_INSERT_LIBRARIES"], date: 100)
+        #expect(alert.kind == .threat && Explanation.of(alert).level == .serious)
     }
 }

@@ -52,7 +52,7 @@ extension ConnectionFilter {
         case .kind: return Kind.allCases.map { ($0.rawValue, $0.title.lowercased() == $0.rawValue ? "" : $0.title) }.sorted { $0.0 < $1.0 }
         case .list: return [("tracker", "Trackers"), ("harmful", "Harmful sites"), ("phishing", ""), ("malware", "")]
         case .to: return [("internet", ""), ("local", "The local network")]
-        case .encrypted: return plain(["yes", "no"])
+        case .encrypted, .mismatch, .doh: return plain(["yes", "no"])
         case .opener: return [("in", "The other side"), ("out", "This Mac")]
         case .country: return known(.country).map { ($0.lowercased(), Countries.name($0)) } + [("eu", "The European Union"), ("unknown", "")] + Countries.all
         case .day: return plain(["weekend", "weekday", "mon", "tue", "wed", "thu", "fri", "sat", "sun", "mon-fri"])
@@ -60,7 +60,7 @@ extension ConnectionFilter {
         case .sent, .received, .used: return plain([">1MB", ">10MB", ">100MB", ">1GB"])
         case .lasted: return plain([">10m", ">1h", ">8h"])
         case .any, .path, .source, .pid, .localPort: return []
-        case .process, .host, .port, .remotePort, .proto, .state, .owner, .service: return plain(known(field))
+        case .process, .host, .port, .remotePort, .proto, .state, .owner, .service, .ja4: return plain(known(field))
         }
     }
 
@@ -130,6 +130,7 @@ extension ConnectionTracker {
             case .country: counts[f.country, default: 0] += 1
             case .owner: counts[f.owner, default: 0] += 1
             case .service: counts[f.service?.name ?? "", default: 0] += 1
+            case .ja4: if let fp = f.ja4 { counts[fp, default: 0] += 1 }
             default: break
             }
         }

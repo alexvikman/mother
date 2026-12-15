@@ -54,7 +54,7 @@ public final class Inquiry {
     static let proposal = "propose_rule"
 
     static let filterHelp = "Words are searched for everywhere. Fields: process: host: (also an address such as 10.0.0.0/8) path: (of the program) port: sport: dport: src: proto: state: country: (code or name, eu for the whole union, unknown) list: (tracker, phishing, malware or harmful for the last two, when the user has turned lists on) kind: (what the destination is for: \(Kind.allCases.map(\.rawValue).joined(separator: ", "))) service: (who is at the other end, such as Datadog) owner: (who runs the network of the address) pid: direction: (in or out, who opened it, for TCP) "
-        + "to: (internet or local) encrypted: (yes or no) sent: received: used: (in one connection, such as >10MB) lasted: (such as >8h) day: (such as sat,sun or mon-fri) hour: (such as 22-6, when it was opened, local time). "
+        + "to: (internet or local) encrypted: (yes or no) ja4: (TLS/QUIC fingerprint) mismatch: (yes or no, SNI differs from DNS) doh: (yes or no, encrypted DNS) sent: received: used: (in one connection, such as >10MB) lasted: (such as >8h) day: (such as sat,sun or mon-fri) hour: (such as 22-6, when it was opened, local time). "
         + "Terms beside each other all have to match. or is between those where one is enough, ! or not leaves out, and parentheses hold together. Several values go as country:cn,ru, country in (cn, ru) or country not in (cn, ru). Numbers can be >1024, <1024 or 1-1024. Quotes hold spaces and /.../ is a regular expression. "
         + "Example: process:safari !country:us. Example: to:internet (country not in (eu, us, unknown) or encrypted:no)"
 

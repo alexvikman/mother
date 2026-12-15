@@ -62,8 +62,13 @@ extension Monitor {
         rows = list.map { .listener($0.id) }
         let open = list.filter { $0.reach != .thisMac }.count
         heading("Open ports", area.x, area.y, note: "\(open) open to the network unless a firewall stops it, \(list.count - open) only to this Mac\(seesSystem ? "" : ". Those of macOS itself need the helper")")
-        var users: [String: Int] = [:]
+        var users: [String: Int] = [:], localByPort: [String: [String]] = [:]
         for c in tracker.openConnections { users["\(c.flow.pid) \(c.flow.transport) \(c.flow.localPort)", default: 0] += 1 }
+        for link in localLinks {
+            let key = "\(link.serverPID) \(Transport.tcp) \(link.port)"
+            users[key, default: 0] += 1
+            if !(localByPort[key]?.contains(link.clientApp) ?? false) { localByPort[key, default: []].append(link.clientApp) }
+        }
         let columns = [Column(title: "Port", width: 50, right: true), Column(title: "Protocol", width: 120), Column(title: "App", width: 150),
                        Column(title: "Process", width: 170), Column(title: "PID", width: 50, right: true), Column(title: "Open to"),
                        Column(title: "In use", width: 50, right: true), Column(title: "Open for", width: 90, right: true)]
@@ -73,12 +78,15 @@ extension Monitor {
                  hit: { .listener(list[$0].id) }) { i in
             let l = list[i], isLocal = l.reach == .thisMac, main = isLocal ? Palette.secondary : Palette.primary
             let guess = AppProtocol(guessedFrom: l.port, l.transport)
+            let key = "\(l.pid) \(l.transport) \(l.port)"
+            let callers = localByPort[key] ?? []
+            let suffix = callers.isEmpty ? "" : " · " + callers.prefix(2).joined(separator: ", ") + (callers.count > 2 ? " +\(callers.count - 2)" : "")
             let reach: Cell = switch l.reach {
-            case .everyone: ("The network", Palette.primary)
-            case .thisMac: ("This Mac only", Palette.tertiary)
-            case .address(let ip): ("The network, on \(ip)", Palette.primary)
+            case .everyone: ("The network" + suffix, Palette.primary)
+            case .thisMac: ("This Mac only" + suffix, callers.isEmpty ? Palette.tertiary : Palette.secondary)
+            case .address(let ip): ("The network, on \(ip)" + suffix, Palette.primary)
             }
-            let count = users["\(l.pid) \(l.transport) \(l.port)"] ?? 0
+            let count = users[key] ?? 0
             // launchd keeps ports open for services that are not running.
             let process = l.pid == 1 ? SecurityCheck.remoteAccess[l.port] ?? "" : l.process == l.app ? "" : l.process
             return [("\(l.port)", main), (guess == .unknown ? l.transport.rawValue : "\(l.transport.rawValue) · \(guess.rawValue)", Palette.secondary),

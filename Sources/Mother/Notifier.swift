@@ -14,7 +14,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         init?(_ kind: Alert.Kind) {
             switch kind {
-            case .app, .changed, .port, .packets: self = .apps
+            case .app, .changed, .port, .packets, .threat: self = .apps
             case .device: self = .devices
             case .settings, .protection: self = .settings
             case .harmful: self = .harmful

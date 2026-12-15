@@ -215,8 +215,8 @@ public struct ConnectionTracker: Sendable {
     private(set) var resets: [(time: Double, flow: Flow)] = []
     private(set) var notices: [(time: Double, flow: Flow, notice: Notice)] = []
     private(set) var conflicts: [(time: Double, conflict: Conflict)] = []
-    private(set) var icmpActivity: [(time: Double, item: IcmpActivity)] = []
-    private(set) var rawProtocols: [(time: Double, item: RawProtocolActivity)] = []
+    public private(set) var icmpActivity: [(time: Double, item: IcmpActivity)] = []
+    public private(set) var rawProtocols: [(time: Double, item: RawProtocolActivity)] = []
     /// Connections to what is on a list of harmful names.
     public private(set) var harmful: [(time: Double, flow: Flow)] = []
     /// Lookups during the last hour that seem to carry data. Takes some work, so it is only done now and then.
