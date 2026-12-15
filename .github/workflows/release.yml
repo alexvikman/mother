@@ -3,9 +3,9 @@
 # checksums of all (SHA256SUMS) with a signature (SHA256SUMS.sig), and proof on GitHub of how they were built
 # (`gh attestation verify <file> -R alexvikman/mother`). Mother updates itself from here.
 #
-# What is built and what is signed are kept apart: the job that runs the code has no secrets and a token that can only
-# read. The key is a secret of the environment `release`, which needs the owner's approval each time, so that pushing a
-# tag is not enough. `scripts/release-key.sh` sets it up.
+# What is built and what is signed are kept apart: the jobs that run the code have no secrets, no shared build cache, and a
+# token that can only read. The key is a secret of the environment `release`, which needs the owner's approval each time, so
+# that pushing a tag is not enough. `scripts/release-key.sh` sets it up.
 name: Release
 
 on:
@@ -20,6 +20,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    name: Test
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Test
+        run: scripts/test.sh
+
   build:
     name: Build
     runs-on: xcode-27
@@ -48,9 +65,6 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      - name: Test
-        run: scripts/test.sh
-
       - name: Build Mother.app
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -70,7 +84,7 @@ jobs:
 
   release:
     name: Sign and publish
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release

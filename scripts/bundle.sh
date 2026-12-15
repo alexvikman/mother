@@ -3,8 +3,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release --locked --manifest-path Engine/Cargo.toml
-swift build -c release --product Mother
+RUST_LOG="$(mktemp)"
+trap 'rm -f "$RUST_LOG"' EXIT
+cargo build --release --locked --manifest-path Engine/Cargo.toml >"$RUST_LOG" 2>&1 &
+CARGO_PID=$!
+
+SWIFT_FLAGS=()
+if [ -n "${CI:-}" ]; then
+  SWIFT_FLAGS+=(--disable-index-store)
+fi
+
+SWIFT_STATUS=0
+swift build -c release --product Mother "${SWIFT_FLAGS[@]}" || SWIFT_STATUS=$?
+
+CARGO_STATUS=0
+wait "$CARGO_PID" || CARGO_STATUS=$?
+cat "$RUST_LOG"
+
+if [ "$CARGO_STATUS" -ne 0 ]; then exit "$CARGO_STATUS"; fi
+if [ "$SWIFT_STATUS" -ne 0 ]; then exit "$SWIFT_STATUS"; fi
+
 BIN="$(swift build -c release --show-bin-path)/Mother"
 APP="build/Mother.app"
 

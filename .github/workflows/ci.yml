@@ -7,6 +7,10 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "VERSION"
+      - "**.md"
+      - "LICENSE"
   pull_request:
 
 permissions:
@@ -17,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  mother:
-    name: Test and build
+  test:
+    name: Test
     # macOS 27 with Swift 6.4, as Mother is written with.
     runs-on: xcode-27
     timeout-minutes: 30
@@ -26,6 +30,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Keyed only on Cargo.lock so cache hits do not re-upload or accumulate stale incremental files.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Engine/target
+          key: cargo-dev-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}
+          restore-keys: |
+            cargo-dev-${{ runner.os }}-${{ runner.arch }}-
 
       # rustup comes with the runner.
       - name: Rust
@@ -47,6 +63,31 @@ jobs:
             sudo "$TEST" --exact "$NAME" --ignored --nocapture | tee "$RUNNER_TEMP/helper.txt"
             grep -q "1 passed" "$RUNNER_TEMP/helper.txt"
           done
+
+  build:
+    name: Build Mother.app
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Engine/target
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Build Mother.app
         run: |
