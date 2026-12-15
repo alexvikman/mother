@@ -10,7 +10,6 @@ final class SystemSockets: Sendable {
     /// What is told about each, in this order. `KEYS` in `sockets.rs` has to be the same.
     static let keys = ["provider", "processID", "uniqueProcessID", "processName", "startAbsoluteTime", "localAddress", "remoteAddress", "ifLoopback", "TCPState", "interface",
                        "rxBytes", "txBytes", "rxPackets", "txPackets", "txRetransmittedBytes", "rxOutOfOrderBytes", "rttAverage", "rttMinimum", "txWindow"]
-    private static let texts: Set = ["provider", "processName", "TCPState"], addresses: Set = ["localAddress", "remoteAddress"]
 
     private struct Inner {
         var connection: FileHandle?
@@ -90,8 +89,12 @@ final class SystemSockets: Sendable {
                 switch (words[0], words.count > 1 ? words[1] : "") {
                 case ("socket", let number):
                     guard let id = Self.id(number, run), var r = Self.reading(words.dropFirst(2), id) else { continue }
-                    let name = state.names.name(pid: r.pid, unique: r.unique, fallback: r.process)
-                    r.app = name.app; r.process = name.process; r.path = name.path
+                    if let existing = state.known[id], existing.pid == r.pid, existing.unique == r.unique {
+                        r.app = existing.app; r.process = existing.process; r.path = existing.path
+                    } else {
+                        let name = state.names.name(pid: r.pid, unique: r.unique, fallback: r.process)
+                        r.app = name.app; r.process = name.process; r.path = name.path
+                    }
                     state.known[id] = r
                 case ("gone", let number): if let id = Self.id(number, run), state.known[id] != nil { state.gone.append(id) }
                 case ("status", "watching"): state.isWatching = true
@@ -116,10 +119,64 @@ final class SystemSockets: Sendable {
 
     static func reading(_ values: ArraySlice<Substring>, _ id: UInt64) -> SocketReading? {
         guard values.count == keys.count else { return nil }
-        let about = NSMutableDictionary(capacity: keys.count)
-        for (key, value) in zip(keys, values) where !value.isEmpty {
-            about[key] = texts.contains(key) ? String(value) : addresses.contains(key) ? Data(hex: String(value)) : Int64(value).map { NSNumber(value: $0) } ?? Double(value).map { NSNumber(value: $0) }
+        let base = values.startIndex
+        let provider = values[base]
+        guard !provider.isEmpty else { return nil }
+        var r = SocketReading(id: id)
+        r.transport = provider.hasPrefix("UDP") ? .udp : .tcp
+        r.pid = Int32(values[base + 1]) ?? 0
+        r.unique = UInt64(values[base + 2]) ?? 0
+        r.process = String(values[base + 3])
+        r.started = UInt64(values[base + 4]) ?? 0
+        (r.localIP, r.localPort) = address(fromHex: values[base + 5])
+        (r.remoteIP, r.remotePort) = address(fromHex: values[base + 6])
+        let loopback = values[base + 7]
+        r.isLocal = loopback == "1" || r.remoteIP == "::1" || r.remoteIP.hasPrefix("127.")
+            || (!r.remoteIP.isEmpty && r.remoteIP == r.localIP)
+        if r.transport == .tcp, !values[base + 8].isEmpty {
+            r.state = SocketReading.TCPState(rawValue: String(values[base + 8]))
         }
-        return KernelStatistics.read(about, id)
+        r.interface = UInt32(values[base + 9]) ?? 0
+        r.bytesIn = Double(values[base + 10]) ?? 0
+        r.bytesOut = Double(values[base + 11]) ?? 0
+        r.packetsIn = Double(values[base + 12]) ?? 0
+        r.packetsOut = Double(values[base + 13]) ?? 0
+        r.resentBytes = Double(values[base + 14]) ?? 0
+        r.outOfOrderBytes = Double(values[base + 15]) ?? 0
+        let roundTrip = Double(values[base + 16]) ?? 0
+        let least = Double(values[base + 17]) ?? 0
+        r.roundTrip = roundTrip > 0 ? roundTrip * 1000 : nil
+        r.leastRoundTrip = least > 0 ? least * 1000 : nil
+        r.window = Double(values[base + 18]) ?? 0
+        r.time = KernelStatistics.now
+        return r
+    }
+
+    /// Decodes a hex-encoded `sockaddr` directly on the stack without allocating `Data` or `NSMutableDictionary`.
+    private static func address(fromHex hex: Substring) -> (ip: String, port: UInt16) {
+        let utf8 = hex.utf8
+        let byteCount = utf8.count / 2
+        guard utf8.count % 2 == 0, byteCount >= MemoryLayout<sockaddr_in>.size, byteCount <= 128 else { return ("", 0) }
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: c - 48
+            case 97...102: c - 87
+            case 65...70: c - 55
+            default: nil
+            }
+        }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: byteCount) { buf in
+            var i = utf8.startIndex, out = 0
+            while out < byteCount {
+                let hi = utf8[i]
+                utf8.formIndex(after: &i)
+                let lo = utf8[i]
+                utf8.formIndex(after: &i)
+                guard let h = nibble(hi), let l = nibble(lo) else { return ("", 0) }
+                buf[out] = (h << 4) | l
+                out += 1
+            }
+            return KernelStatistics.address(UnsafeRawBufferPointer(buf))
+        }
     }
 }

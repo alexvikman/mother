@@ -10,7 +10,8 @@ enum Glyphs {
     static let graph: UInt32 = 0xFFFE
 
     private static let index: [Character: Int] = Dictionary(uniqueKeysWithValues: all.enumerated().map { ($1, $0) })
-    private static let missing = number("?")
+    static let missing = number("?")
+    static let ellipsis = number("…")
 
     static func number(_ c: Character) -> Int {
         if let ascii = c.asciiValue, ascii >= 32, ascii < 127 { return Int(ascii) - 32 }

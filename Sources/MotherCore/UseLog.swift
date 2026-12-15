@@ -142,6 +142,21 @@ public struct UseLog: Sendable {
 
     /// Goes through what happened in stretches that are in order and do not overlap: which of them, the app, the kind, the place and how much.
     func visit(_ stretches: [Range<Int>], _ body: (Int, String, String, String, Measure) -> Void) {
+        guard let first = stretches.first?.lowerBound, let last = stretches.last?.upperBound, last > first else { return }
+        if last - first <= 100_000 {
+            var place = [Int](repeating: -1, count: last - first)
+            for (i, stretch) in stretches.enumerated() {
+                for step in stretch where step >= first && step < last { place[step - first] = i }
+            }
+            for line in lines {
+                let offset = Int(line.step) - first
+                guard offset >= 0, offset < place.count else { continue }
+                let i = place[offset]
+                guard i >= 0 else { continue }
+                body(i, names[0][Int(line.names.app)], names[1][Int(line.names.kind)], names[2][Int(line.names.place)], line.measure)
+            }
+            return
+        }
         for line in lines {
             let step = Int(line.step)
             guard let i = stretches.firstIndex(where: { $0.contains(step) }) else { continue }

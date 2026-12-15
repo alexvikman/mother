@@ -511,7 +511,11 @@ extension Monitor {
             y += step
         }
         let t = tracker
-        let open = Array(t.openConnections)
+        var openCount = 0, tcpCount = 0, udpCount = 0
+        for c in t.connections.values where c.isOpen {
+            openCount += 1
+            if c.flow.transport == .tcp { tcpCount += 1 } else { udpCount += 1 }
+        }
 
         section("Traffic")
         let half: Float = 40
@@ -523,8 +527,8 @@ extension Monitor {
         y += step + 14
 
         section("System")
-        item("Open connections", "\(open.count)")
-        item("TCP / UDP", "\(open.filter { $0.flow.transport == .tcp }.count) / \(open.filter { $0.flow.transport == .udp }.count)")
+        item("Open connections", "\(openCount)")
+        item("TCP / UDP", "\(tcpCount) / \(udpCount)")
         item("Packets per second", "\(Int(t.packetsPerSecond))")
         if isSimulated {
             item("Blocked", "\(t.blockedCount)", t.blockedCount > 0 ? Palette.red : Palette.primary)
@@ -533,7 +537,7 @@ extension Monitor {
         y += 14
 
         section("Health")
-        for finding in t.findings() where !finding.isOccasional || finding.severity != .good {
+        for finding in trackerFindings() where !finding.isOccasional || finding.severity != .good {
             item(finding.title, finding.verdict, finding.severity == .good ? Palette.secondary : color(finding.severity))
         }
         y += 14

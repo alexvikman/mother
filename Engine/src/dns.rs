@@ -1,6 +1,7 @@
 //! Questions about names, and their answers.
 
 use crate::{packet::{be16, be32}, tls::clean};
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, PartialEq)]
@@ -15,7 +16,7 @@ pub struct Message {
 
 /// Reads a name and moves past it. Follows references, but not forever.
 fn name(b: &[u8], at: &mut usize) -> Option<String> {
-    let (mut parts, mut position, mut jumps) = (vec![], *at, 0);
+    let (mut out, mut labels, mut position, mut jumps) = (String::with_capacity(64), 0usize, *at, 0usize);
     loop {
         let length = usize::from(*b.get(position)?);
         if length & 0xc0 == 0xc0 {
@@ -33,12 +34,16 @@ fn name(b: &[u8], at: &mut usize) -> Option<String> {
             if jumps == 0 {
                 *at = position + 1;
             }
-            return Some(parts.join("."));
+            return Some(out);
         }
-        if length > 63 || parts.len() > 127 {
+        if length > 63 || labels > 127 || out.len() + length + 1 > 256 {
             return None;
         }
-        parts.push(String::from_utf8_lossy(b.get(position + 1..position + 1 + length)?).into_owned());
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(&String::from_utf8_lossy(b.get(position + 1..position + 1 + length)?));
+        labels += 1;
         position += 1 + length;
     }
 }
@@ -135,19 +140,19 @@ pub fn announced(b: &[u8]) -> Vec<(String, IpAddr)> {
 }
 
 /// What the kind of question is called.
-pub fn kind_name(kind: u16) -> String {
+pub fn kind_name(kind: u16) -> Cow<'static, str> {
     match kind {
-        1 => "A".into(),
-        2 => "NS".into(),
-        5 => "CNAME".into(),
-        12 => "PTR".into(),
-        15 => "MX".into(),
-        16 => "TXT".into(),
-        28 => "AAAA".into(),
-        33 => "SRV".into(),
-        64 => "SVCB".into(),
-        65 => "HTTPS".into(),
-        other => format!("TYPE{other}"),
+        1 => Cow::Borrowed("A"),
+        2 => Cow::Borrowed("NS"),
+        5 => Cow::Borrowed("CNAME"),
+        12 => Cow::Borrowed("PTR"),
+        15 => Cow::Borrowed("MX"),
+        16 => Cow::Borrowed("TXT"),
+        28 => Cow::Borrowed("AAAA"),
+        33 => Cow::Borrowed("SRV"),
+        64 => Cow::Borrowed("SVCB"),
+        65 => Cow::Borrowed("HTTPS"),
+        other => Cow::Owned(format!("TYPE{other}")),
     }
 }
 

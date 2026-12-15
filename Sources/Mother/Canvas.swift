@@ -52,7 +52,18 @@ struct Canvas {
     // MARK: Text
 
     func width(_ text: String, _ face: Face = .body) -> Float {
-        text.reduce(0) { $0 + fonts[face.rawValue].advances[Glyphs.number($1)] }
+        let advances = fonts[face.rawValue].advances
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            let missing = Glyphs.missing
+            var total: Float = 0
+            for b in text.utf8 {
+                total += advances[(b >= 32 && b < 127) ? Int(b) - 32 : missing]
+            }
+            return total
+        }
+        var total: Float = 0
+        for c in text { total += advances[Glyphs.number(c)] }
+        return total
     }
 
     /// Returns the x position right after the text.
@@ -67,30 +78,82 @@ struct Canvas {
         }
         // The picture of a letter always starts on a whole pixel, or it gets blurred. The rest of the way is in which picture is chosen.
         let shifts = Float(GlyphAtlas.shifts), top = ((y - font.lift) * font.scale).rounded() / font.scale
+        let glyphCount = Glyphs.all.count, variant = UInt32(face.rawValue)
+        let scale = font.scale, invScale = 1 / scale, padding = font.padding, cell = font.cell, advances = font.advances
+        if string.utf8.allSatisfy({ $0 < 128 }) {
+            let missing = Glyphs.missing
+            for b in string.utf8 {
+                let glyph = (b >= 32 && b < 127) ? Int(b) - 32 : missing
+                if b != 32 {
+                    let parts = ((pen - padding) * scale * shifts).rounded(), left = (parts / shifts).rounded(.down)
+                    let shift = Int(parts - left * shifts)
+                    quad(Rect(x: left * invScale, y: top, w: cell.x, h: cell.y), color, 1,
+                         UInt32(glyph + shift * glyphCount), variant)
+                }
+                pen += advances[glyph]
+            }
+            return pen
+        }
         for character in string {
             let glyph = Glyphs.number(character)
             if character != " " {
-                let parts = ((pen - font.padding) * font.scale * shifts).rounded(), left = (parts / shifts).rounded(.down)
+                let parts = ((pen - padding) * scale * shifts).rounded(), left = (parts / shifts).rounded(.down)
                 let shift = Int(parts - left * shifts)
-                quad(Rect(x: left / font.scale, y: top, w: font.cell.x, h: font.cell.y), color, 1,
-                     UInt32(glyph + shift * Glyphs.all.count), UInt32(face.rawValue))
+                quad(Rect(x: left * invScale, y: top, w: cell.x, h: cell.y), color, 1,
+                     UInt32(glyph + shift * glyphCount), variant)
             }
-            pen += font.advances[glyph]
+            pen += advances[glyph]
         }
         return pen
     }
 
     /// Shortens to fit. Domains are cut from the front, as the end says the most about who owns them.
     func fit(_ text: String, _ room: Float, _ face: Face = .body, keepEnd: Bool = false) -> String {
-        guard width(text, face) > room else { return text }
         let advances = fonts[face.rawValue].advances
-        var used = advances[Glyphs.number("…")], count = 0
-        for character in keepEnd ? AnySequence(text.reversed()) : AnySequence(text) {
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            let missing = Glyphs.missing
+            let utf8 = text.utf8
+            var total: Float = 0
+            for b in utf8 { total += advances[(b >= 32 && b < 127) ? Int(b) - 32 : missing] }
+            guard total > room else { return text }
+            var used = advances[Glyphs.ellipsis]
+            if keepEnd {
+                var idx = utf8.endIndex
+                while idx > utf8.startIndex {
+                    let prev = utf8.index(before: idx)
+                    let b = utf8[prev]
+                    used += advances[(b >= 32 && b < 127) ? Int(b) - 32 : missing]
+                    if used > room { break }
+                    idx = prev
+                }
+                return "…" + String(decoding: utf8[idx...], as: UTF8.self)
+            } else {
+                var idx = utf8.startIndex
+                while idx < utf8.endIndex {
+                    let b = utf8[idx]
+                    used += advances[(b >= 32 && b < 127) ? Int(b) - 32 : missing]
+                    if used > room { break }
+                    idx = utf8.index(after: idx)
+                }
+                return String(decoding: utf8[..<idx], as: UTF8.self) + "…"
+            }
+        }
+        guard width(text, face) > room else { return text }
+        var used = advances[Glyphs.ellipsis], count = 0
+        if keepEnd {
+            for character in text.reversed() {
+                used += advances[Glyphs.number(character)]
+                if used > room { break }
+                count += 1
+            }
+            return "…" + text.suffix(count)
+        }
+        for character in text {
             used += advances[Glyphs.number(character)]
             if used > room { break }
             count += 1
         }
-        return keepEnd ? "…" + text.suffix(count) : text.prefix(count) + "…"
+        return text.prefix(count) + "…"
     }
 
     /// Splits between words so that each line fits.

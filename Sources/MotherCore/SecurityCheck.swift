@@ -239,6 +239,7 @@ public struct SecurityCheck {
         "dns.quad9.net", "dns9.quad9.net", "dns.nextdns.io", "doh.opendns.com", "dns.adguard-dns.com",
         "doh.cleanbrowsing.org", "dns.mullvad.net", "doh.mullvad.net", "dns.controld.com", "dns.alidns.com",
     ]
+    static let dohHostSuffixes: [String] = dohHosts.map { "." + $0 }
     static let dohIPs: Set<String> = [
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
         "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe",
@@ -253,10 +254,13 @@ public struct SecurityCheck {
     public static func isEncryptedDNS(_ flow: Flow) -> Bool {
         if flow.port == 853 { return true }
         guard flow.port == 443 else { return false }
-        if let host = flow.host?.lowercased() {
-            return dohHosts.contains(host) || dohHosts.contains(where: { host.hasSuffix("." + $0) })
+        if let rawHost = flow.host {
+            let host = rawHost.utf8.contains(where: { $0 >= 65 && $0 <= 90 }) ? rawHost.lowercased() : rawHost
+            if dohHosts.contains(host) { return true }
+            return dohHostSuffixes.contains { host.hasSuffix($0) }
         }
-        return dohIPs.contains(flow.ip.lowercased())
+        let ip = flow.ip.utf8.contains(where: { $0 >= 65 && $0 <= 90 }) ? flow.ip.lowercased() : flow.ip
+        return dohIPs.contains(ip)
     }
 
     /// A detected burst of port probing or local host discovery by one program.
@@ -267,36 +271,48 @@ public struct SecurityCheck {
 
     /// Detects vertical port scanning (>= 15 distinct ports on one host within 60 s) and horizontal local network scanning (>= 12 distinct local IPs within 60 s).
     public static func scans(in connections: [Connection], window: Double = 60) -> [Scan] {
+        guard connections.count >= 12 else { return [] }
         var found: [Scan] = []
         let byApp = Dictionary(grouping: connections) { $0.flow.path.isEmpty ? "?" + $0.flow.app : $0.flow.path }
-        for group in byApp.values {
+        for group in byApp.values where group.count >= 12 {
             let sorted = group.sorted { $0.openedAt < $1.openedAt }
-            guard sorted.count >= 12 else { continue }
             let app = sorted[0].flow.app, path = sorted[0].flow.path
-            // Vertical: many distinct destination ports to a single IP in a 60 s window.
+            // Vertical: many distinct destination ports to a single IP in a 60 s window (O(N) sliding window).
             var bestPort: (ip: String, count: Int)?
-            let byIP = Dictionary(grouping: sorted.filter { !$0.flow.ip.isEmpty && $0.flow.port > 0 }, by: \.flow.ip)
+            var byIP: [String: [Connection]] = [:]
+            for c in sorted where !c.flow.ip.isEmpty && c.flow.port > 0 {
+                byIP[c.flow.ip, default: []].append(c)
+            }
             for (ip, list) in byIP where list.count >= 15 {
                 var start = 0
+                var counts: [UInt16: Int] = [:]
                 for end in list.indices {
-                    while list[end].openedAt - list[start].openedAt > window { start += 1 }
-                    if end - start + 1 >= 15 {
-                        let ports = Set(list[start...end].map(\.flow.port)).count
-                        if ports >= 15, ports > (bestPort?.count ?? 0) { bestPort = (ip, ports) }
+                    counts[list[end].flow.port, default: 0] += 1
+                    while list[end].openedAt - list[start].openedAt > window {
+                        let old = list[start].flow.port
+                        if let n = counts[old] { counts[old] = n > 1 ? n - 1 : nil }
+                        start += 1
+                    }
+                    if counts.count >= 15, counts.count > (bestPort?.count ?? 0) {
+                        bestPort = (ip, counts.count)
                     }
                 }
             }
             if let bestPort { found.append(Scan(kind: .ports, app: app, path: path, target: bestPort.ip, count: bestPort.count)) }
-            // Horizontal: many distinct local/nearby IPs contacted within 60 s.
-            let local = sorted.filter { $0.flow.isNearby && !$0.flow.ip.isEmpty && $0.flow.port != 5353 && $0.flow.port != 1900 }
+            // Horizontal: many distinct local/nearby IPs contacted within 60 s (O(N) sliding window).
+            let local = sorted.filter { !$0.flow.ip.isEmpty && $0.flow.port != 5353 && $0.flow.port != 1900 && $0.flow.isNearby }
             var bestHost = 0
             if local.count >= 12 {
                 var start = 0
+                var counts: [String: Int] = [:]
                 for end in local.indices {
-                    while local[end].openedAt - local[start].openedAt > window { start += 1 }
-                    if end - start + 1 >= 12 {
-                        bestHost = max(bestHost, Set(local[start...end].map(\.flow.ip)).count)
+                    counts[local[end].flow.ip, default: 0] += 1
+                    while local[end].openedAt - local[start].openedAt > window {
+                        let old = local[start].flow.ip
+                        if let n = counts[old] { counts[old] = n > 1 ? n - 1 : nil }
+                        start += 1
                     }
+                    if counts.count > bestHost { bestHost = counts.count }
                 }
             }
             if bestHost >= 12 { found.append(Scan(kind: .hosts, app: app, path: path, target: "local network", count: bestHost)) }

@@ -1,5 +1,6 @@
 import Foundation
 import MotherCore
+import os
 import SystemConfiguration
 
 /// The real traffic on this Mac, as events. It can watch but not block.
@@ -35,7 +36,17 @@ public struct KernelCapture {
         countriesFrom = countries?.built
         ownersFrom = owners?.built
         leastLatency = countries == nil ? [:] : Distances.leastLatency()
-        annotator = Annotator { Place(country: countries?.country(of: $0) ?? "", owner: owners?.owner(of: $0) ?? "") }
+        let placeCache = OSAllocatedUnfairLock<[String: Place]>(initialState: [:])
+        annotator = Annotator { ip in
+            guard !ip.isEmpty else { return Place() }
+            if let cached = placeCache.withLock({ $0[ip] }) { return cached }
+            let place = Place(country: countries?.country(of: ip) ?? "", owner: owners?.owner(of: ip) ?? "")
+            placeCache.withLock { cache in
+                if cache.count >= 4096 { cache.removeAll(keepingCapacity: true) }
+                cache[ip] = place
+            }
+            return place
+        }
         statistics = try KernelStatistics()
     }
 

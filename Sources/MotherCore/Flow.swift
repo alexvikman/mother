@@ -73,7 +73,7 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public let id: UInt64
     public let app: String
     /// The name in lower case, kept because tables are sorted by it many times a second.
-    let appKey: String
+    public let appKey: String
     /// The program itself, which may be a helper of the app.
     public let process: String
     public let pid: Int32
@@ -173,15 +173,49 @@ public struct Flow: Sendable, Identifiable, Equatable {
     /// On the same network, rather than on the internet.
     public var isNearby: Bool { Self.isNearby(ip) }
     public static func isNearby(_ ip: String) -> Bool {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
-        if parts.count == 4 {
-            return switch (parts[0], parts[1]) {
+        var octet = 0, digits = 0, partCount = 0
+        var p0: UInt8 = 0, p1: UInt8 = 0
+        var hasColon = false, validV4 = true
+        var firstByte: UInt8 = 0, secondByte: UInt8 = 0, index = 0
+        for byte in ip.utf8 {
+            if index == 0 { firstByte = byte }
+            else if index == 1 { secondByte = byte }
+            index += 1
+            if byte == 58 { // ':'
+                hasColon = true
+                validV4 = false
+            } else if validV4 {
+                if byte == 46 { // '.'
+                    if digits > 0 {
+                        if partCount == 0 { p0 = UInt8(octet) }
+                        else if partCount == 1 { p1 = UInt8(octet) }
+                        partCount += 1
+                        if partCount >= 4 { validV4 = false }
+                        octet = 0; digits = 0
+                    }
+                } else if byte >= 48 && byte <= 57 {
+                    octet = octet * 10 + Int(byte - 48)
+                    digits += 1
+                    if octet > 255 { validV4 = false }
+                } else {
+                    validV4 = false
+                }
+            }
+        }
+        if validV4 && digits > 0 {
+            if partCount == 0 { p0 = UInt8(octet) }
+            else if partCount == 1 { p1 = UInt8(octet) }
+            partCount += 1
+        }
+        if validV4 && partCount == 4 {
+            return switch (p0, p1) {
             case (10, _), (192, 168), (169, 254), (172, 16...31), (100, 64...127), (224..., _): true
             default: false
             }
         }
-        let start = ip.lowercased().prefix(2)
-        return ip.contains(":") && ["fe", "fc", "fd", "ff"].contains(start)
+        guard hasColon, index >= 2 else { return false }
+        let a = firstByte | 0x20, b = secondByte | 0x20
+        return a == 0x66 && (b == 0x65 || b == 0x63 || b == 0x64 || b == 0x66)
     }
 
     public var address: String {

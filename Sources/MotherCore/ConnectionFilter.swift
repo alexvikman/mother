@@ -11,13 +11,36 @@ public struct ConnectionFilter: Sendable, Equatable {
         case any, process, path, host, port, localPort = "sport", remotePort = "dport", source = "src", proto, state, country, owner, pid, opener = "direction", list, kind, service
         case to, encrypted, ja4, mismatch, doh, sent, received, used, lasted, day, hour
     }
+    enum NetworkPrefix: Sendable {
+        case v4(UInt32, mask: UInt32)
+        case v6(UInt64, UInt64, maskHi: UInt64, maskLo: UInt64)
+
+        func matches(_ ip: String) -> Bool {
+            switch self {
+            case .v4(let net, let mask):
+                guard !ip.isEmpty, !ip.utf8.contains(58) else { return false }
+                var four = in_addr()
+                guard inet_pton(AF_INET, ip, &four) == 1 else { return false }
+                return (UInt32(bigEndian: four.s_addr) & mask) == net
+            case .v6(let hi, let lo, let mHi, let mLo):
+                guard ip.utf8.contains(58) else { return false }
+                var six = in6_addr()
+                guard inet_pton(AF_INET6, ip, &six) == 1 else { return false }
+                return withUnsafeBytes(of: &six) { raw in
+                    let aHi = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self))
+                    let aLo = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
+                    return (aHi & mHi) == hi && (aLo & mLo) == lo
+                }
+            }
+        }
+    }
     enum Pattern: Sendable {
         case text(String), regex(Expression)
         /// Two letters each. Empty for a country that is not known.
         case countries(Set<String>)
         case numbers(ClosedRange<Double>)
         /// Addresses that begin the same.
-        case network([UInt8], bits: Int)
+        case network(NetworkPrefix)
         /// Days are counted from Sunday, which is 0. Hours may go past midnight.
         case days(Set<Int>), hours(Int, Int)
     }
@@ -322,13 +345,24 @@ public struct ConnectionFilter: Sendable, Equatable {
     /// Such as 10.0.0.0/8 or 2606:4700::/32. Nil when it is something else.
     private static func network(_ value: String) -> Pattern? {
         let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, let bits = Int(parts[1]), let bytes = bytes(String(parts[0])), (0...bytes.count * 8).contains(bits) else { return nil }
-        return .network(bytes, bits: bits)
-    }
-    private static func bytes(_ address: String) -> [UInt8]? {
+        guard parts.count == 2, let bits = Int(parts[1]) else { return nil }
+        let address = String(parts[0])
         var four = in_addr(), six = in6_addr()
-        if inet_pton(AF_INET, address, &four) == 1 { return withUnsafeBytes(of: four) { Array($0) } }
-        if inet_pton(AF_INET6, address, &six) == 1 { return withUnsafeBytes(of: six) { Array($0) } }
+        if inet_pton(AF_INET, address, &four) == 1 {
+            guard (0...32).contains(bits) else { return nil }
+            let mask: UInt32 = bits == 0 ? 0 : ~UInt32(0) << (32 - bits)
+            return .network(.v4(UInt32(bigEndian: four.s_addr) & mask, mask: mask))
+        }
+        if inet_pton(AF_INET6, address, &six) == 1 {
+            guard (0...128).contains(bits) else { return nil }
+            let mHi: UInt64 = bits == 0 ? 0 : bits >= 64 ? ~UInt64(0) : ~UInt64(0) << (64 - bits)
+            let mLo: UInt64 = bits <= 64 ? 0 : bits == 128 ? ~UInt64(0) : ~UInt64(0) << (128 - bits)
+            return withUnsafeBytes(of: &six) { raw in
+                let hi = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)) & mHi
+                let lo = UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)) & mLo
+                return .network(.v6(hi, lo, maskHi: mHi, maskLo: mLo))
+            }
+        }
         return nil
     }
 
@@ -367,7 +401,7 @@ public struct ConnectionFilter: Sendable, Equatable {
     private static func matches(_ field: Field, _ pattern: Pattern, _ c: Connection) -> Bool {
         func has(_ text: String) -> Bool {
             switch pattern {
-            case .text(let value): text.lowercased().contains(value)
+            case .text(let value): containsLowercased(text, value)
             case .regex(let regex): regex.matches(text)
             default: false
             }
@@ -375,21 +409,25 @@ public struct ConnectionFilter: Sendable, Equatable {
         /// For codes, where part of a value means something else.
         func equals(_ text: String) -> Bool {
             switch pattern {
-            case .text(let value): text.lowercased() == value
-            case .countries(let codes): codes.contains(text.uppercased())
-            default: has(text)
+            case .text(let value): return equalsLowercased(text, value)
+            case .countries(let codes):
+                if text.utf8.allSatisfy({ $0 < 97 || $0 > 122 }) { return codes.contains(text) }
+                return codes.contains(text.uppercased())
+            default: return has(text)
             }
         }
         func number(_ value: @autoclosure () -> Double, _ text: @autoclosure () -> String = "") -> Bool { if case .numbers(let range) = pattern { range.contains(value()) } else { has(text()) } }
         func port(_ value: UInt16) -> Bool { number(Double(value), String(value)) }
         func hasHost() -> Bool {
-            if case .network(let start, let bits) = pattern { return bytes(c.flow.ip).map { begins($0, start, bits) } ?? false }
-            return has(c.flow.ip) || has(c.flow.host ?? "")
+            if case .network(let prefix) = pattern { return prefix.matches(c.flow.ip) }
+            if has(c.flow.ip) { return true }
+            if let host = c.flow.host { return has(host) }
+            return false
         }
         func hasProto() -> Bool { has(c.flow.proto.rawValue) || has(c.flow.transport.rawValue) }
         func isYes(_ yes: Bool, _ word: String) -> Bool { if case .text(let value) = pattern { (value == word) == yes } else { false } }
         return switch field {
-        case .process: has(c.flow.app) || has(c.flow.process)
+        case .process: has(c.flow.app) || (c.flow.process != c.flow.app && has(c.flow.process))
         case .path: has(c.flow.path)
         case .host: hasHost()
         case .port:
@@ -420,23 +458,70 @@ public struct ConnectionFilter: Sendable, Equatable {
         case .day: if case .days(let days) = pattern { days.contains(localTime(c.openedOn).day) } else { false }
         case .hour:
             if case .hours(let from, let to) = pattern { { hour in from < to ? hour >= from && hour < to : hour >= from || hour < to }(localTime(c.openedOn).hour) } else { false }
-        case .any: has(c.flow.app) || has(c.flow.process) || hasHost() || hasProto() || has(c.stateName)
+        case .any: has(c.flow.app) || (c.flow.process != c.flow.app && has(c.flow.process)) || hasHost() || hasProto() || has(c.stateName)
         }
     }
 
-    private static func begins(_ address: [UInt8], _ start: [UInt8], _ bits: Int) -> Bool {
-        guard address.count == start.count else { return false }
-        let whole = bits / 8, left = bits % 8
-        guard address.prefix(whole) == start.prefix(whole) else { return false }
-        return left == 0 || (address[whole] ^ start[whole]) >> (8 - left) == 0
+    /// Zero-allocation ASCII case-insensitive substring check (`needle` is already lowercased), with Unicode fallback.
+    private static func containsLowercased(_ haystack: String, _ needle: String) -> Bool {
+        if needle.isEmpty { return true }
+        let h = haystack.utf8, n = needle.utf8
+        if n.count > h.count {
+            if h.allSatisfy({ $0 < 128 }) && n.allSatisfy({ $0 < 128 }) { return false }
+            return haystack.lowercased().contains(needle)
+        }
+        guard h.allSatisfy({ $0 < 128 }) && n.allSatisfy({ $0 < 128 }) else {
+            return haystack.lowercased().contains(needle)
+        }
+        let result: Bool?? = h.withContiguousStorageIfAvailable { hBuf in
+            n.withContiguousStorageIfAvailable { nBuf in
+                let hCount = hBuf.count, nCount = nBuf.count
+                let first = nBuf[0]
+                let limit = hCount - nCount
+                var i = 0
+                while i <= limit {
+                    var b = hBuf[i]
+                    if b >= 65 && b <= 90 { b &+= 32 }
+                    if b == first {
+                        var j = 1
+                        while j < nCount {
+                            var hb = hBuf[i + j]
+                            if hb >= 65 && hb <= 90 { hb &+= 32 }
+                            if hb != nBuf[j] { break }
+                            j += 1
+                        }
+                        if j == nCount { return true }
+                    }
+                    i += 1
+                }
+                return false
+            }
+        }
+        return (result ?? nil) ?? haystack.lowercased().contains(needle)
+    }
+
+    /// Zero-allocation ASCII case-insensitive equality (`needle` is already lowercased), with Unicode fallback.
+    private static func equalsLowercased(_ text: String, _ needle: String) -> Bool {
+        let a = text.utf8, b = needle.utf8
+        guard a.allSatisfy({ $0 < 128 }) && b.allSatisfy({ $0 < 128 }) else {
+            return text.lowercased() == needle
+        }
+        guard a.count == b.count else { return false }
+        var ai = a.startIndex, bi = b.startIndex
+        while ai < a.endIndex {
+            var c = a[ai]
+            if c >= 65 && c <= 90 { c &+= 32 }
+            if c != b[bi] { return false }
+            a.formIndex(after: &ai); b.formIndex(after: &bi)
+        }
+        return true
     }
 
     /// The hour and the day of the week where the Mac is. Worked out without a calendar, as it may be asked for every line of a long history.
     private static func localTime(_ date: Double) -> (hour: Int, day: Int) {
-        let when = Date(timeIntervalSince1970: date.isFinite ? date : 0), hours = Int(((when.timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT(for: when))) / 3600).rounded(.down))
-        let day = Int((Double(hours) / 24).rounded(.down))
-        // The first day of 1970 was a Thursday.
-        return (hours - day * 24, ((day + 4) % 7 + 7) % 7)
+        var seconds = time_t(date.isFinite ? date.rounded(.down) : 0), parts = tm()
+        localtime_r(&seconds, &parts)
+        return (Int(parts.tm_hour), Int(parts.tm_wday))
     }
 }
 

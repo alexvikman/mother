@@ -2,6 +2,7 @@
 
 use crate::{dns, packet::{IpPacket, Packet, Transport, ip_packet, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 
 type Pair = (Transport, SocketAddr, SocketAddr);
@@ -58,7 +59,9 @@ struct Holder {
 
 /// The address of a network card, as it is usually written.
 fn card_name(card: [u8; 6]) -> String {
-    card.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    let mut s = String::with_capacity(17);
+    let _ = write!(s, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", card[0], card[1], card[2], card[3], card[4], card[5]);
+    s
 }
 
 /// Metadata extracted from a ClientHello alongside its server name.
@@ -565,8 +568,9 @@ impl Analysis {
         // In any order. What comes from somewhere else in the connection is too far away to fit.
         w.pieces.add(vec![(u64::from(p.sequence.wrapping_sub(w.sequence)), p.content.to_vec())]);
         let bytes = w.pieces.start();
-        let meta = ClientMeta { how: "tls", offers_newest: tls::offers_newest_in(&bytes).unwrap_or(false), ja4: tls::ja4_in(&bytes) };
-        self.finish(key, tls::client_hello(&bytes), &meta, &[], time);
+        let (hello, offers_newest, ja4) = tls::inspect_client_hello(&bytes);
+        let meta = ClientMeta { how: "tls", offers_newest, ja4 };
+        self.finish(key, hello, &meta, &[], time);
     }
 
     /// What the server chose. `key` goes from the app to the server.
@@ -609,8 +613,9 @@ impl Analysis {
         let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, pieces: Default::default() });
         w.pieces.add(pieces);
         let start = w.pieces.start();
-        let meta = ClientMeta { how: "quic", offers_newest: tls::offers_newest(&start).unwrap_or(false), ja4: tls::ja4_message(&start, true) };
-        self.finish(key, tls::client_hello_message(&start), &meta, quic::destination(p.content).unwrap_or_default(), time);
+        let (hello, offers_newest, ja4) = tls::inspect_client_hello_message(&start, true);
+        let meta = ClientMeta { how: "quic", offers_newest, ja4 };
+        self.finish(key, hello, &meta, quic::destination(p.content).unwrap_or_default(), time);
     }
 
     fn finish(&mut self, key: Pair, hello: tls::Hello, meta: &ClientMeta, called: &[u8], time: f64) {
@@ -669,8 +674,14 @@ impl Analysis {
             3 => "missing",
             _ => "failed",
         };
-        let addresses: Vec<_> = m.addresses.iter().map(ToString::to_string).collect();
-        self.answer(p.from, outcome, time - q.since, &q, &addresses.join(","));
+        let mut addresses = String::with_capacity(m.addresses.len() * 16);
+        for (i, addr) in m.addresses.iter().enumerate() {
+            if i > 0 {
+                addresses.push(',');
+            }
+            let _ = write!(addresses, "{addr}");
+        }
+        self.answer(p.from, outcome, time - q.since, &q, &addresses);
     }
 
     fn answer(&mut self, server: SocketAddr, outcome: &str, seconds: f64, q: &Question, addresses: &str) {

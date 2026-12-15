@@ -290,8 +290,12 @@ public struct ConnectionTracker: Sendable {
 
     /// Looks everything up again, as when a list has been fetched.
     private mutating func markListed() {
-        for id in connections.keys { mark(&connections[id]!.flow) }
-        for i in history.indices { mark(&history[i].flow) }
+        var i = connections.startIndex
+        while i != connections.endIndex {
+            mark(&connections.values[i].flow)
+            connections.formIndex(after: &i)
+        }
+        for j in history.indices { mark(&history[j].flow) }
         trimmed += 1
     }
 
@@ -385,10 +389,14 @@ public struct ConnectionTracker: Sendable {
 
     public mutating func advance(_ dt: Double) {
         clock += dt
-        let expired = connections.values.filter { $0.endedAt.map { clock - $0 > Self.linger } ?? false }
+        var expired: [Connection] = []
+        for item in connections.values where item.endedAt.map({ clock - $0 > Self.linger }) ?? false {
+            expired.append(item)
+        }
         if !expired.isEmpty {
             for item in expired { connections[item.id] = nil }
-            history += expired.sorted { $0.id < $1.id }
+            expired.sort { $0.id < $1.id }
+            history += expired
             archived += expired.count
             // Trimmed now and then instead of moving thousands of items every time.
             if history.count >= Self.historyLimit + 500 {
@@ -397,21 +405,29 @@ public struct ConnectionTracker: Sendable {
             }
         }
 
-        for name in processes.keys {
-            processes[name]!.open = 0
-            processes[name]!.rate = Usage()
+        // Mutate values in-place by index to avoid Copy-on-Write clones of the dictionary buffer.
+        var pi = processes.startIndex
+        while pi != processes.endIndex {
+            processes.values[pi].open = 0
+            processes.values[pi].rate = Usage()
+            processes.formIndex(after: &pi)
         }
         var sumIn = 0.0, sumOut = 0.0
         for item in connections.values where item.isOpen {
             sumIn += item.stats.rateIn
             sumOut += item.stats.rateOut
-            processes[item.flow.app]?.open += 1
-            processes[item.flow.app]?.rate += Usage(down: item.stats.rateIn, up: item.stats.rateOut)
+            if let index = processes.index(forKey: item.flow.app) {
+                processes.values[index].open += 1
+                processes.values[index].rate.down += item.stats.rateIn
+                processes.values[index].rate.up += item.stats.rateOut
+            }
         }
-        for name in processes.keys {
-            let rate = processes[name]!.rate
-            processes[name]!.peak.down = max(processes[name]!.peak.down, rate.down)
-            processes[name]!.peak.up = max(processes[name]!.peak.up, rate.up)
+        pi = processes.startIndex
+        while pi != processes.endIndex {
+            let rate = processes.values[pi].rate
+            if rate.down > processes.values[pi].peak.down { processes.values[pi].peak.down = rate.down }
+            if rate.up > processes.values[pi].peak.up { processes.values[pi].peak.up = rate.up }
+            processes.formIndex(after: &pi)
         }
         totalIn = sumIn
         totalOut = sumOut
@@ -425,14 +441,21 @@ public struct ConnectionTracker: Sendable {
 
         sinceHalf += dt
         if sinceHalf >= 0.45 {   // Steps are never exactly as long as asked for
-            for id in connections.keys where connections[id]!.isOpen {
-                connections[id]!.trend.append(Float(connections[id]!.stats.rate))
+            var ci = connections.startIndex
+            while ci != connections.endIndex {
+                if connections.values[ci].isOpen {
+                    let rate = Float(connections.values[ci].stats.rate)
+                    connections.values[ci].trend.append(rate)
+                }
+                connections.formIndex(after: &ci)
             }
-            for name in processes.keys {
-                let total = processes[name]!.total, before = processes[name]!.totalAtHalf
-                processes[name]!.trendIn.append(Float((total.down - before.down) / sinceHalf))
-                processes[name]!.trendOut.append(Float((total.up - before.up) / sinceHalf))
-                processes[name]!.totalAtHalf = total
+            var idx = processes.startIndex
+            while idx != processes.endIndex {
+                let total = processes.values[idx].total, before = processes.values[idx].totalAtHalf
+                processes.values[idx].trendIn.append(Float((total.down - before.down) / sinceHalf))
+                processes.values[idx].trendOut.append(Float((total.up - before.up) / sinceHalf))
+                processes.values[idx].totalAtHalf = total
+                processes.formIndex(after: &idx)
             }
             sinceHalf = 0
         }
@@ -450,6 +473,8 @@ public struct ConnectionTracker: Sendable {
             let oldest = clock - Self.windows.last!
             func trim<T>(_ list: inout [T], _ time: (T) -> Double) {
                 // The list is in order of time, so only the beginning has to be looked at.
+                guard !list.isEmpty else { return }
+                if list.count <= Self.mostEvents && time(list[0]) >= oldest { return }
                 let old = max(list.firstIndex { time($0) >= oldest } ?? list.count, list.count - Self.mostEvents)
                 if old > 0 { list.removeFirst(old) }
             }
@@ -478,16 +503,20 @@ public struct ConnectionTracker: Sendable {
         let second = Int(date) - 1
         guard second != recent.second else { return }
         var items: [(Flow, Measure)] = []
-        for (id, c) in connections {
+        var ci = connections.startIndex
+        while ci != connections.endIndex {
+            let c = connections.values[ci]
             let isClosed = if case .closed = c.status { true } else { false }
             var now = Measure(c.counted, opened: c.isNew ? 1 : 0, closed: isClosed ? 1 : 0, resent: c.resent)
-            guard now != c.noted else { continue }
-            connections[id]!.noted = now
-            now.used = Usage(down: now.used.down - c.noted.used.down, up: now.used.up - c.noted.used.up)
-            now.opened -= c.noted.opened; now.closed -= c.noted.closed; now.resent -= c.noted.resent
-            // Only of those that are in use, as it is not measured anew for the others.
-            if now.used.sum > 0, let latency = c.stats.roundTrip { now.latency = latency; now.measured = 1 }
-            items.append((c.flow, now))
+            if now != c.noted {
+                connections.values[ci].noted = now
+                now.used = Usage(down: now.used.down - c.noted.used.down, up: now.used.up - c.noted.used.up)
+                now.opened -= c.noted.opened; now.closed -= c.noted.closed; now.resent -= c.noted.resent
+                // Only of those that are in use, as it is not measured anew for the others.
+                if now.used.sum > 0, let latency = c.stats.roundTrip { now.latency = latency; now.measured = 1 }
+                items.append((c.flow, now))
+            }
+            connections.formIndex(after: &ci)
         }
         recent.add(items, at: second)
     }

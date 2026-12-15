@@ -74,6 +74,17 @@ public struct HostList: Sendable {
         return h ^ h >> 33
     }
 
+    /// FNV-1a over ASCII-lowercased bytes, avoiding allocations on lookup.
+    private static func numberLowercased(_ name: some Sequence<UInt8>, seed: UInt64 = 0xcbf2_9ce4_8422_2325) -> UInt64 {
+        var h = seed
+        for c in name {
+            let lower = (c >= 65 && c <= 90) ? c &+ 32 : c
+            h = (h ^ UInt64(lower)) &* 0x100_0000_01b3
+        }
+        h = (h ^ h >> 33) &* 0xff51_afd7_ed55_8ccd
+        return h ^ h >> 33
+    }
+
     private func contains(_ number: UInt64) -> Bool {
         data.withUnsafeBytes { bytes in
             var low = 0, high = count
@@ -88,12 +99,25 @@ public struct HostList: Sendable {
 
     /// With `parents`, also when the name belongs to one that is listed.
     public func contains(_ host: String, parents: Bool) -> Bool {
-        var rest = Array(host.lowercased().utf8)[...]
+        guard count > 0 else { return false }
+        let utf8 = host.utf8
+        if utf8.allSatisfy({ $0 < 128 }) {
+            var rest = utf8[utf8.startIndex..<utf8.endIndex]
+            while true {
+                if contains(Self.numberLowercased(rest)) { return true }
+                guard parents, let dot = rest.firstIndex(of: 46) else { return false }
+                rest = utf8[utf8.index(after: dot)..<utf8.endIndex]
+                // A list of names says nothing about all of .com.
+                guard rest.contains(46) else { return false }
+            }
+        }
+        let lower = host.lowercased()
+        let lowerUTF8 = lower.utf8
+        var rest = lowerUTF8[lowerUTF8.startIndex..<lowerUTF8.endIndex]
         while true {
             if contains(Self.number(rest)) { return true }
             guard parents, let dot = rest.firstIndex(of: 46) else { return false }
-            rest = rest[(dot + 1)...]
-            // A list of names says nothing about all of .com.
+            rest = lowerUTF8[lowerUTF8.index(after: dot)..<lowerUTF8.endIndex]
             guard rest.contains(46) else { return false }
         }
     }

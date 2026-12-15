@@ -7,9 +7,11 @@
 //! This never runs in the process that reads packets. What comes from here is written by the kernel, not by strangers.
 
 use crate::capture::{ready, say};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{self, Error, Write};
+use std::fmt::Write as _;
+use std::io::{self, BufWriter, Error, Write};
 use std::mem::transmute;
 use std::ptr::null;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -76,6 +78,10 @@ impl Block {
 struct Functions {
     /// `KEYS`, as the system writes them.
     keys: [Object; KEYS.len()],
+    cf_number: usize,
+    cf_boolean: usize,
+    cf_data: usize,
+    cf_string: usize,
     describe: Give,
     removed: Give,
     query: Give,
@@ -93,15 +99,15 @@ static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 struct News {
     next: u64,
     /// What was last said about each, as only changes are worth repeating.
-    said: BTreeMap<u64, String>,
+    said: HashMap<u64, String>,
     lines: Vec<String>,
     is_asking: bool,
 }
-static NEWS: Mutex<News> = Mutex::new(News { next: 0, said: BTreeMap::new(), lines: vec![], is_asking: false });
+static NEWS: OnceLock<Mutex<News>> = OnceLock::new();
 static ANSWERED: Condvar = Condvar::new();
 
 fn news() -> MutexGuard<'static, News> {
-    NEWS.lock().expect("nobody panics while holding it")
+    NEWS.get_or_init(|| Mutex::new(News::default())).lock().expect("nobody panics while holding it")
 }
 
 /// Connects with the rights that the process has now. They are not needed afterwards.
@@ -123,7 +129,12 @@ pub fn open() -> io::Result<()> {
         let all = [add(c"NStatManagerAddAllTCPWithFilter")?, add(c"NStatManagerAddAllUDPWithFilter")?];
         let keys = KEYS.map(|key| CFStringCreateWithCString(null(), CString::new(key).expect("no zeroes").as_ptr(), UTF8));
         let functions = Functions {
-            keys, describe: give(c"NStatSourceSetDescriptionBlock")?, removed: give(c"NStatSourceSetRemovedBlock")?,
+            keys,
+            cf_number: CFNumberGetTypeID(),
+            cf_boolean: CFBooleanGetTypeID(),
+            cf_data: CFDataGetTypeID(),
+            cf_string: CFStringGetTypeID(),
+            describe: give(c"NStatSourceSetDescriptionBlock")?, removed: give(c"NStatSourceSetRemovedBlock")?,
             query: give(c"NStatManagerQueryAllSourcesUpdate")?, manager: OnceLock::new(),
         };
         let functions = FUNCTIONS.get_or_init(|| functions);
@@ -174,11 +185,35 @@ extern "C" fn found(_: *const Block, source: Object, _: Object) {
     }
 }
 
+thread_local! {
+    static SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(256));
+}
+
 extern "C" fn described(block: *const Block, about: Object) {
     let functions = FUNCTIONS.get().expect("as above");
     // SAFETY: both are valid during the call, and the dictionary has texts as keys.
-    let (id, values) = unsafe { ((*block).id, functions.keys.map(|key| text(CFDictionaryGetValue(about, key)))) };
-    news().take(id, &values);
+    unsafe {
+        let id = (*block).id;
+        let loopback = is_loopback_value(CFDictionaryGetValue(about, functions.keys[LOOPBACK]), functions);
+        let has_remote = loopback && has_raw_address_value(CFDictionaryGetValue(about, functions.keys[REMOTE]), functions);
+        if has_remote {
+            let news = news();
+            if !news.said.contains_key(&id) {
+                return;
+            }
+        }
+        SCRATCH.with(|cell| {
+            let mut line = cell.borrow_mut();
+            line.clear();
+            for (i, &key) in functions.keys.iter().enumerate() {
+                if i > 0 {
+                    line.push('\t');
+                }
+                write_value(CFDictionaryGetValue(about, key), functions, &mut line);
+            }
+            news().take_line(id, has_remote, &line);
+        });
+    }
 }
 
 extern "C" fn gone(block: *const Block) {
@@ -188,16 +223,33 @@ extern "C" fn gone(block: *const Block) {
 }
 
 impl News {
+    #[cfg(test)]
     fn take(&mut self, id: u64, values: &[String; KEYS.len()]) {
-        // Mother does not show what programs on the Mac say to each other, but has to know if a port it has been told about is used for that.
-        if values[LOOPBACK] == "1" && has_address(&values[REMOTE]) && !self.said.contains_key(&id) {
+        let is_local_pair = values[LOOPBACK] == "1" && has_address(&values[REMOTE]);
+        if is_local_pair && !self.said.contains_key(&id) {
             return;
         }
         let line = values.join("\t");
-        if self.said.get(&id) != Some(&line) {
-            self.lines.push(format!("socket\t{id}\t{line}"));
-            self.said.insert(id, line);
+        self.take_line(id, is_local_pair, &line);
+    }
+
+    fn take_line(&mut self, id: u64, is_local_pair: bool, line: &str) {
+        // Mother does not show what programs on the Mac say to each other, but has to know if a port it has been told about is used for that.
+        if let Some(existing) = self.said.get_mut(&id) {
+            if existing == line {
+                return;
+            }
+            existing.clear();
+            existing.push_str(line);
+        } else {
+            if is_local_pair {
+                return;
+            }
+            self.said.insert(id, line.to_owned());
         }
+        let mut out = String::with_capacity(8 + 20 + line.len());
+        let _ = write!(out, "socket\t{id}\t{line}");
+        self.lines.push(out);
     }
 
     fn end(&mut self, id: u64) {
@@ -208,58 +260,116 @@ impl News {
 }
 
 /// Whether the address in a `sockaddr`, written as hex, is anything but zeroes.
+#[cfg(test)]
 fn has_address(hex: &str) -> bool {
     let part = if hex.get(2..4) == Some("1e") { hex.get(16..48) } else { hex.get(8..16) };
     part.is_some_and(|p| p.bytes().any(|b| b != b'0'))
 }
 
-/// A value in one word. Empty when it is missing or of another kind than any we know.
-unsafe fn text(value: Object) -> String {
+unsafe fn is_loopback_value(value: Object, f: &Functions) -> bool {
     if value.is_null() {
-        return String::new();
+        return false;
+    }
+    // SAFETY: valid CF object checked by type ID before reading.
+    unsafe {
+        let kind = CFGetTypeID(value);
+        if kind == f.cf_boolean {
+            CFBooleanGetValue(value) != 0
+        } else if kind == f.cf_number {
+            let mut number = 0i64;
+            CFNumberGetValue(value, 4, (&raw mut number).cast());
+            number == 1
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn has_raw_address_value(value: Object, f: &Functions) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    // SAFETY: valid CF object checked to be CFData before reading bytes.
+    unsafe {
+        if CFGetTypeID(value) != f.cf_data {
+            return false;
+        }
+        let length = CFDataGetLength(value).clamp(0, 128) as usize;
+        let ptr = CFDataGetBytePtr(value);
+        if ptr.is_null() {
+            return false;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, length);
+        let part = if bytes.get(1) == Some(&0x1e) { bytes.get(8..24) } else { bytes.get(4..8) };
+        part.is_some_and(|p| p.iter().any(|&b| b != 0))
+    }
+}
+
+/// Appends a value in one word into `out`. Writes nothing when missing or of another kind than any we know.
+unsafe fn write_value(value: Object, f: &Functions, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if value.is_null() {
+        return;
     }
     // SAFETY: the caller has a valid object, which is only read as what it says that it is.
     unsafe {
         let kind = CFGetTypeID(value);
-        if kind == CFNumberGetTypeID() {
+        if kind == f.cf_number {
             const SIGNED: isize = 4;
             const DOUBLE: isize = 13;
             if CFNumberIsFloatType(value) != 0 {
                 let mut number = 0f64;
                 CFNumberGetValue(value, DOUBLE, (&raw mut number).cast());
-                return number.to_string();
+                let _ = write!(out, "{number}");
+                return;
             }
             let mut number = 0i64;
             CFNumberGetValue(value, SIGNED, (&raw mut number).cast());
-            return number.to_string();
+            let _ = write!(out, "{number}");
+            return;
         }
-        if kind == CFBooleanGetTypeID() {
-            return u8::from(CFBooleanGetValue(value) != 0).to_string();
+        if kind == f.cf_boolean {
+            out.push(if CFBooleanGetValue(value) != 0 { '1' } else { '0' });
+            return;
         }
-        if kind == CFDataGetTypeID() {
+        if kind == f.cf_data {
             // No address is longer.
             let length = CFDataGetLength(value).clamp(0, 128) as usize;
             let bytes = CFDataGetBytePtr(value);
-            return if bytes.is_null() { String::new() } else { crate::identity::hex(std::slice::from_raw_parts(bytes, length)) };
+            if !bytes.is_null() {
+                out.reserve(length * 2);
+                for &b in std::slice::from_raw_parts(bytes, length) {
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0xf) as usize] as char);
+                }
+            }
+            return;
         }
         let mut letters = [0 as c_char; 256];
-        if kind == CFStringGetTypeID() && CFStringGetCString(value, letters.as_mut_ptr(), letters.len() as isize, UTF8) != 0 {
+        if kind == f.cf_string && CFStringGetCString(value, letters.as_mut_ptr(), letters.len() as isize, UTF8) != 0 {
             // Programs choose their own names.
-            return CStr::from_ptr(letters.as_ptr()).to_string_lossy().chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+            for c in CStr::from_ptr(letters.as_ptr()).to_string_lossy().chars() {
+                out.push(if c.is_control() { '?' } else { c });
+            }
         }
-        String::new()
     }
 }
 
 /// Tells what there is and then what changes, until Mother hangs up.
 pub fn run() -> io::Result<()> {
     say("watching")?;
+    let mut lines = Vec::new();
     loop {
-        let lines = std::mem::take(&mut news().lines);
+        std::mem::swap(&mut lines, &mut news().lines);
         if !lines.is_empty() {
-            let mut out = io::stdout();
-            out.write_all((lines.join("\n") + "\n").as_bytes())?;
+            let stdout = io::stdout();
+            let mut out = BufWriter::new(stdout.lock());
+            for line in &lines {
+                out.write_all(line.as_bytes())?;
+                out.write_all(b"\n")?;
+            }
             out.flush()?;
+            lines.clear();
         }
         ready(&[], Some(STEP))?;
         ask();

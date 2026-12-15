@@ -159,8 +159,12 @@ final class Monitor {
     var knowsOwners: Bool { isSimulated || capture?.ownersFrom != nil }
     var knowsCountries: Bool { isSimulated || capture?.countriesFrom != nil }
     private var simulator: TrafficSimulator?
-    private var live: ConnectionTracker { didSet { if hidesNames { covered = nil } } }
-    private var snapshot: ConnectionTracker? { didSet { covered = nil } }
+    private var live: ConnectionTracker { didSet { if hidesNames { covered = nil }; if snapshot == nil { trackerRevision &+= 1 } } }
+    private var snapshot: ConnectionTracker? { didSet { covered = nil; trackerRevision &+= 1 } }
+    /// Monotonic counter bumped whenever the displayed tracker changes; avoids recomputing sorted lists and health findings on scroll/hover.
+    private var trackerRevision: UInt64 = 0
+    private var cachedList: (revision: UInt64, sortKey: SortKey, descending: Bool, showsHistory: Bool, filter: ConnectionFilter, items: [Connection])?
+    private var cachedFindings: (revision: UInt64, window: Double, items: [Finding])?
     /// Shows made-up names instead of real ones, for when others are looking. Only changes what is shown.
     private(set) var hidesNames = false
     var onHidesNames: ((Bool) -> Void)?
@@ -668,7 +672,7 @@ final class Monitor {
             if f.isHostMismatch, toldThreats.insert("mismatch \(f.app) \(f.destination)").inserted {
                 tell([.hostMismatch(f, date: live.date)])
             }
-            if let ja4 = f.ja4, !f.path.isEmpty, !SecurityCheck.dohNormalApps.contains(f.app.lowercased()) {
+            if let ja4 = f.ja4, !f.path.isEmpty, !SecurityCheck.dohNormalApps.contains(f.appKey) {
                 let parts = ja4.split(separator: "_")
                 if parts.count == 3 {
                     // Track each program's cipher/extension TLS profile in Novelty (persisted in SQLite) with 1-day learning.
@@ -1194,11 +1198,28 @@ final class Monitor {
 
     // MARK: - Groups and history
 
-    /// The connections to show, in order.
+    /// The connections to show, in order. Cached across scroll/hover frames until tracker state or view options change.
     func listed(where filter: ConnectionFilter) -> [Connection] {
-        showsHistory
+        if let cached = cachedList,
+           cached.revision == trackerRevision, cached.sortKey == sortKey, cached.descending == sortDescending,
+           cached.showsHistory == showsHistory, cached.filter == filter {
+            return cached.items
+        }
+        let items = showsHistory
             ? tracker.sortedWithHistory(by: sortKey, descending: sortDescending, where: filter, cache: &historyCache)
             : tracker.sorted(by: sortKey, descending: sortDescending, where: filter)
+        cachedList = (trackerRevision, sortKey, sortDescending, showsHistory, filter, items)
+        return items
+    }
+
+    /// Cached tracker health findings for the current revision and window.
+    func trackerFindings(window: Double = 300) -> [Finding] {
+        if let cached = cachedFindings, cached.revision == trackerRevision, cached.window == window {
+            return cached.items
+        }
+        let items = tracker.findings(window: window)
+        cachedFindings = (trackerRevision, window, items)
+        return items
     }
 
     /// What a connection is folded under.
@@ -1457,7 +1478,7 @@ final class Monitor {
 
     /// What the tracker finds, and the interfaces.
     func findings(window: Double = 300) -> [Finding] {
-        tracker.findings(window: window) + (isSimulated ? [] : [interfaces.finding] + (protection.map { [$0.finding] } ?? [])) + (Alert.finding(alerts, time: Self.clock).map { [$0] } ?? [])
+        trackerFindings(window: window) + (isSimulated ? [] : [interfaces.finding] + (protection.map { [$0.finding] } ?? [])) + (Alert.finding(alerts, time: Self.clock).map { [$0] } ?? [])
     }
 
     /// In hours and minutes, with the day when it was not today.
@@ -1508,6 +1529,7 @@ final class Monitor {
         closePanel()
         hidesNames = hides
         (covered, shownPast) = (nil, nil)
+        trackerRevision &+= 1
         filterText = ""
         filter = ConnectionFilter()
         input = ""

@@ -3,10 +3,50 @@ extension ConnectionTracker {
     /// Leaves out what the source cannot know, instead of calling it healthy.
     public func findings(window: Double = 300) -> [Finding] {
         let since = clock - window, name = window < 120 ? "\(Int(window)) s" : window < 3600 ? "\(Int(window / 60)) min" : "\(Int(window / 3600)) h"
-        let common = [handshakeFinding(since, name), qualityFinding, crowdingFinding(since, name), cleartextFinding]
-        guard seesPackets else { return common + [scanFinding(since, name), dohFinding(since, name), listFinding(since, name)].compactMap { $0 } }
-        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding, refusalFinding(since, name), passwordFinding(since, name), webFinding(since, name), guessFinding(since, name), undeliveredFinding(since, name),
-                         conflictFinding(since, name)] + [tunnelFinding(since, name), smuggleFinding, icmpFinding(since, name), dohFinding(since, name), sniMismatchFinding(since, name), scanFinding(since, name), listFinding(since, name)].compactMap { $0 }
+        // Single pass over live connections and non-restored history instead of repeatedly materializing `watched` and scanning `openConnections`.
+        var poor: [Connection] = [], stalled: [Connection] = [], sent = 0.0, resent = 0.0
+        var cleartext: [Connection] = [], weak: [Connection] = [], trackers: [Connection] = []
+        var recentWatched: [Connection] = [], dohFound: [Connection] = [], sniMismatched: [Connection] = []
+        for c in connections.values {
+            if c.isOpen {
+                if c.stats.isLossy { poor.append(c) }
+                sent += c.stats.bytesOut; resent += c.stats.resentBytes
+                if c.isStalled(at: clock) { stalled.append(c) }
+                if c.flow.isCleartext { cleartext.append(c) }
+                if seesPackets && c.flow.weakness != nil { weak.append(c) }
+                if c.flow.listed == .tracker { trackers.append(c) }
+            }
+            if c.openedAt >= since {
+                recentWatched.append(c)
+                if SecurityCheck.isEncryptedDNS(c.flow) && !SecurityCheck.dohNormalApps.contains(c.flow.appKey) { dohFound.append(c) }
+                if seesPackets && c.flow.isHostMismatch { sniMismatched.append(c) }
+            }
+        }
+        for c in history where !c.isRestored {
+            if c.openedAt >= since {
+                recentWatched.append(c)
+                if SecurityCheck.isEncryptedDNS(c.flow) && !SecurityCheck.dohNormalApps.contains(c.flow.appKey) { dohFound.append(c) }
+                if seesPackets && c.flow.isHostMismatch { sniMismatched.append(c) }
+            }
+        }
+        let common = [handshakeFinding(since, name), qualityFinding(poor: poor, stalled: stalled, sent: sent, resent: resent), crowdingFinding(since, name), cleartextFinding(cleartext)]
+        guard seesPackets else {
+            return common + [scanFinding(recentWatched, name), dohFinding(dohFound, name), listFinding(since, name, trackers: trackers)].compactMap { $0 }
+        }
+        // Single pass over notices instead of five separate scans.
+        var refusals: [(Flow, Refusal)] = [], passwords: [(Flow, String)] = [], webErrors: [(Flow, Int)] = []
+        var undelivered: [(Flow, Undelivered)] = [], tunnelTries: [(flow: Flow, isAnswered: Bool)] = []
+        for item in notices where item.time >= since {
+            switch item.notice {
+            case .refused(let why): refusals.append((item.flow, why))
+            case .password(let how): passwords.append((item.flow, how))
+            case .webError(let code): webErrors.append((item.flow, code))
+            case .undelivered(let why): undelivered.append((item.flow, why))
+            case .tunnel(let isAnswered): tunnelTries.append((item.flow, isAnswered))
+            }
+        }
+        return common + [resetFinding(since, name), dnsFinding(since, name), weakFinding(weak), refusalFinding(refusals, name), passwordFinding(passwords, name), webFinding(webErrors, name), guessFinding(since, name), undeliveredFinding(undelivered, name),
+                         conflictFinding(since, name)] + [tunnelFinding(tunnelTries, name), smuggleFinding, icmpFinding(since, name), dohFinding(dohFound, name), sniMismatchFinding(sniMismatched, name), scanFinding(recentWatched, name), listFinding(since, name, trackers: trackers)].compactMap { $0 }
     }
 
     private func handshakeFinding(_ since: Double, _ window: String) -> Finding {
@@ -27,10 +67,8 @@ extension ConnectionTracker {
                 evidence: grouped(resets.map { ($0.flow, "Reset") }))
     }
 
-    private var qualityFinding: Finding {
-        let poor = openConnections.filter(\.stats.isLossy).sorted { $0.stats.resentBytes > $1.stats.resentBytes }
-        let sent = openConnections.reduce(0) { $0 + $1.stats.bytesOut }, resent = openConnections.reduce(0) { $0 + $1.stats.resentBytes }
-        let stalled = openConnections.filter { $0.isStalled(at: clock) }
+    private func qualityFinding(poor: [Connection], stalled: [Connection], sent: Double, resent: Double) -> Finding {
+        let poor = poor.sorted { $0.stats.resentBytes > $1.stats.resentBytes }
         return Finding(title: "Flow quality", severity: poor.isEmpty && stalled.isEmpty ? .good : .warning, verdict: !stalled.isEmpty ? "Stalled" : poor.isEmpty ? "Good" : "Lossy",
                        summary: String(format: "%.1f%% of what was sent had to be sent again", sent > 0 ? resent / sent * 100 : 0)
                            + (stalled.isEmpty ? "" : ", \(Self.count(stalled.count, "connection")) \(stalled.count == 1 ? "waits" : "wait") for a receiver that is full"), window: "open now",
@@ -59,25 +97,20 @@ extension ConnectionTracker {
                        evidence: failed.map { .init(app: $0.answer.app, subject: $0.answer.host, detail: $0.answer.outcome.rawValue, filter: "") })
     }
 
-    private var cleartextFinding: Finding {
-        let open = openConnections.filter { $0.flow.isCleartext }
+    private func cleartextFinding(_ open: [Connection]) -> Finding {
         return Finding(title: "Unencrypted", severity: open.isEmpty ? .good : .warning, verdict: open.isEmpty ? "None" : "In use",
                        summary: "\(Self.count(open.count, "connection")) without encryption", window: "open now",
                        evidence: grouped(open.map { ($0.flow, $0.flow.proto.rawValue) }))
     }
 
-    private var weakFinding: Finding {
-        let weak = openConnections.filter { $0.flow.weakness != nil }
+    private func weakFinding(_ weak: [Connection]) -> Finding {
         return Finding(title: "Old encryption", severity: weak.isEmpty ? .good : .warning, verdict: weak.isEmpty ? "None" : "In use",
                        summary: "\(Self.count(weak.count, "connection")) with encryption that is no longer safe", window: "open now",
                        evidence: grouped(weak.map { ($0.flow, $0.flow.weakness!) }))
     }
 
     /// An app that does not trust a certificate is worth a look, as someone in between may be showing their own. A server that says no now and then is not.
-    private func refusalFinding(_ since: Double, _ window: String) -> Finding {
-        let failed = notices.compactMap { item -> (Flow, Refusal)? in
-            if item.time >= since, case .refused(let why) = item.notice { (item.flow, why) } else { nil }
-        }
+    private func refusalFinding(_ failed: [(Flow, Refusal)], _ window: String) -> Finding {
         let distrusted = failed.count { $0.1.isDistrust && $0.1.opener == .here }, isGood = distrusted == 0 && failed.count < 10
         return Finding(title: "Failed encryption", severity: isGood ? .good : .warning, verdict: failed.isEmpty ? "None" : isGood ? "A few" : distrusted > 0 ? "Not trusted" : "Seen",
                        summary: failed.isEmpty ? "No encrypted connections have been refused" : "\(Self.count(failed.count, "connection")) refused"
@@ -86,20 +119,14 @@ extension ConnectionTracker {
     }
 
     /// Passwords that anyone along the way could have read.
-    private func passwordFinding(_ since: Double, _ window: String) -> Finding {
-        let sent = notices.compactMap { item -> (Flow, String)? in
-            if item.time >= since, case .password(let how) = item.notice { (item.flow, how) } else { nil }
-        }
+    private func passwordFinding(_ sent: [(Flow, String)], _ window: String) -> Finding {
         return Finding(title: "Passwords", severity: sent.isEmpty ? .good : sent.contains { !$0.0.isNearby } ? .bad : .warning, verdict: sent.isEmpty ? "Safe" : "Exposed",
                        summary: sent.isEmpty ? "None seen without encryption" : "\(Self.count(Set(sent.map(\.0.id)).count, "connection")) sent one without encryption", window: window,
                        evidence: grouped(sent), isOccasional: true)
     }
 
     /// Only what is sent without encryption can be read, so this is far from all.
-    private func webFinding(_ since: Double, _ window: String) -> Finding {
-        let errors = notices.compactMap { item -> (Flow, Int)? in
-            if item.time >= since, case .webError(let code) = item.notice { (item.flow, code) } else { nil }
-        }
+    private func webFinding(_ errors: [(Flow, Int)], _ window: String) -> Finding {
         let broken = errors.count { $0.1 >= 500 }, refused = errors.count - broken
         // A page that is missing now and then is nothing to worry about.
         let isGood = broken == 0 && refused < 10
@@ -110,10 +137,7 @@ extension ConnectionTracker {
     private static let webErrors = [400: "Bad request", 401: "Not signed in", 403: "Forbidden", 404: "Not found", 429: "Too many requests", 500: "Server error", 502: "Bad gateway", 503: "Unavailable", 504: "Gateway timeout"]
 
     /// A port where nobody listens is part of everyday life. The rest should not happen.
-    private func undeliveredFinding(_ since: Double, _ window: String) -> Finding {
-        let lost = notices.compactMap { item -> (Flow, Undelivered)? in
-            if item.time >= since, case .undelivered(let why) = item.notice { (item.flow, why) } else { nil }
-        }
+    private func undeliveredFinding(_ lost: [(Flow, Undelivered)], _ window: String) -> Finding {
         let connections = Set(lost.map(\.0.id)).count, isGood = connections < 10 && !lost.contains { $0.1 != .port }
         return Finding(title: "Undelivered", severity: isGood ? .good : .warning, verdict: lost.isEmpty ? "None" : isGood ? "A few" : "Seen",
                        summary: lost.isEmpty ? "The network has not turned anything away" : "The network turned away what \(Self.count(connections, "connection")) sent", window: window,
@@ -121,10 +145,7 @@ extension ConnectionTracker {
     }
 
     /// Nil when no tunnel has been opened, which is most of the time.
-    private func tunnelFinding(_ since: Double, _ window: String) -> Finding? {
-        let tries = notices.compactMap { item -> (flow: Flow, isAnswered: Bool)? in
-            if item.time >= since, case .tunnel(let isAnswered) = item.notice { (item.flow, isAnswered) } else { nil }
-        }
+    private func tunnelFinding(_ tries: [(flow: Flow, isAnswered: Bool)], _ window: String) -> Finding? {
         guard !tries.isEmpty else { return nil }
         let failed = tries.filter { !$0.isAnswered }
         // It may have been answered since.
@@ -136,8 +157,8 @@ extension ConnectionTracker {
     }
 
     /// Nil when nothing that has been contacted is on a list, or when there are no lists.
-    private func listFinding(_ since: Double, _ window: String) -> Finding? {
-        let harmful = harmful.filter { $0.time >= since }, trackers = openConnections.filter { $0.flow.listed == .tracker }
+    private func listFinding(_ since: Double, _ window: String, trackers: [Connection]) -> Finding? {
+        let harmful = harmful.filter { $0.time >= since }
         guard !harmful.isEmpty || !trackers.isEmpty else { return nil }
         func words(_ n: Int, _ what: String) -> String { "\(Self.count(n, "connection")) to \(what)" }
         return Finding(title: "Known names", severity: harmful.isEmpty ? .good : .bad, verdict: harmful.isEmpty ? "Trackers" : "Harmful",
@@ -206,8 +227,7 @@ extension ConnectionTracker {
     }
 
     /// Nil when only browsers or system DNS use encrypted DNS.
-    private func dohFinding(_ since: Double, _ window: String) -> Finding? {
-        let found = watched.filter { $0.openedAt >= since && SecurityCheck.isEncryptedDNS($0.flow) && !SecurityCheck.dohNormalApps.contains($0.flow.app.lowercased()) }
+    private func dohFinding(_ found: [Connection], _ window: String) -> Finding? {
         guard !found.isEmpty else { return nil }
         return Finding(title: "DNS bypass", severity: .warning, verdict: "Encrypted",
                        summary: "\(Self.count(Set(found.map(\.flow.app)).count, "app")) bypassed macOS DNS with DoH or DoT", window: window,
@@ -215,8 +235,7 @@ extension ConnectionTracker {
     }
 
     /// Nil when TLS server names match DNS lookups.
-    private func sniMismatchFinding(_ since: Double, _ window: String) -> Finding? {
-        let found = watched.filter { $0.openedAt >= since && $0.flow.isHostMismatch }
+    private func sniMismatchFinding(_ found: [Connection], _ window: String) -> Finding? {
         guard !found.isEmpty else { return nil }
         return Finding(title: "Name mismatch", severity: .warning, verdict: "Seen",
                        summary: "\(Self.count(found.count, "connection")) asked for a name that differed from DNS", window: window,
@@ -224,8 +243,8 @@ extension ConnectionTracker {
     }
 
     /// Nil when no program has probed many ports or local hosts.
-    private func scanFinding(_ since: Double, _ window: String) -> Finding? {
-        let found = SecurityCheck.scans(in: watched.filter { $0.openedAt >= since })
+    private func scanFinding(_ recent: [Connection], _ window: String) -> Finding? {
+        let found = SecurityCheck.scans(in: recent)
         guard !found.isEmpty else { return nil }
         return Finding(title: "Network scanning", severity: .warning, verdict: "Detected",
                        summary: "\(Self.count(found.count, "scan")) seen on the network", window: window,

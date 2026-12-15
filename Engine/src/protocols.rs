@@ -132,17 +132,24 @@ pub fn mqtt_connect(b: &[u8]) -> Option<bool> {
 
 pub const HTTP_METHODS: [&[u8; 4]; 7] = [b"GET ", b"POST", b"HEAD", b"PUT ", b"DELE", b"PATC", b"OPTI"];
 
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 /// Whether a web request has a password in it: in the header made for that, or in a form.
 pub fn http_has_password(b: &[u8]) -> bool {
     let end = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(b.len());
-    let has = |line: &[u8]| {
-        let line = line[..line.len().min(40)].to_ascii_lowercase();
-        line.starts_with(b"authorization: basic ") || line.starts_with(b"proxy-authorization: basic ")
-    };
-    if b[..end].split(|&c| c == b'\n').any(has) {
+    if b[..end].split(|&c| c == b'\n').any(|line| {
+        starts_with_ignore_ascii_case(line, b"authorization: basic ")
+            || starts_with_ignore_ascii_case(line, b"proxy-authorization: basic ")
+    }) {
         return true;
     }
-    let body = b.get(end + 4..).unwrap_or(&[]).to_ascii_lowercase();
+    let Some(raw_body) = b.get(end + 4..) else { return false };
+    if raw_body.is_empty() {
+        return false;
+    }
+    let body = raw_body.to_ascii_lowercase();
     const FIELDS: [&[u8]; 4] = [b"password", b"passwd", b"pwd", b"pass"];
     let form = body.split(|&c| c == b'&').any(|part| FIELDS.iter().any(|f| part.strip_prefix(*f).is_some_and(|v| v.len() > 1 && v[0] == b'=')));
     let json = [b"\"password\":".as_slice(), b"\"passwd\":", b"\"pwd\":"].iter().any(|f| body.windows(f.len()).any(|w| w == *f));
@@ -166,6 +173,9 @@ pub enum Line {
 
 /// What an app says to a server for files or mail. Nothing can be read once the connection is encrypted.
 pub fn text_line(port: u16, b: &[u8]) -> Line {
+    if !matches!(port, 21 | 25 | 110 | 143 | 587) || b.is_empty() {
+        return Line::Other;
+    }
     let text = b[..b.len().min(64)].to_ascii_uppercase();
     let second = text.split(|&c| c == b' ').nth(1).unwrap_or(&[]);
     match port {

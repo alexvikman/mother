@@ -33,7 +33,27 @@ fn handshake(b: &[u8]) -> Option<(Vec<u8>, bool)> {
     }
 }
 
+/// Finds the name, TLS 1.3 support, and JA4 fingerprint in a ClientHello sent over TCP, extracting TLS records only once.
+pub fn inspect_client_hello(records: &[u8]) -> (Hello, bool, Option<String>) {
+    match handshake(records) {
+        Some((message, true)) => inspect_client_hello_message(&message, false),
+        Some((message, false)) if !message.is_empty() => inspect_client_hello_message(&message, false),
+        None => (Hello::Partial, false, None),
+        _ => (Hello::Other, false, None),
+    }
+}
+
+/// Finds the name, TLS 1.3 support, and JA4 fingerprint in a ClientHello message, skipping metadata on partial/invalid messages.
+pub fn inspect_client_hello_message(m: &[u8], is_quic: bool) -> (Hello, bool, Option<String>) {
+    let hello = client_hello_message(m);
+    match hello {
+        Hello::Server(_) => (hello, offers_newest(m).unwrap_or(false), ja4_message(m, is_quic)),
+        other => (other, false, None),
+    }
+}
+
 /// Finds the name in a ClientHello sent over TCP.
+#[cfg(test)]
 pub fn client_hello(records: &[u8]) -> Hello {
     match handshake(records) {
         Some((message, true)) => client_hello_message(&message),
@@ -103,6 +123,7 @@ pub fn offers_newest(message: &[u8]) -> Option<bool> {
 }
 
 /// The same, from TCP.
+#[cfg(test)]
 pub fn offers_newest_in(records: &[u8]) -> Option<bool> {
     offers_newest(&handshake(records)?.0)
 }
@@ -126,9 +147,9 @@ pub fn ja4_message(m: &[u8], is_quic: bool) -> Option<String> {
     let at = at + 1 + usize::from(*m.get(at)?);
 
     let mut has_sni = false;
-    let mut alpn = String::from("00");
-    let mut exts: Vec<u16> = vec![];
-    let mut sigs: Vec<u16> = vec![];
+    let mut alpn = *b"00";
+    let mut exts: Vec<u16> = Vec::with_capacity(16);
+    let mut sigs: Vec<u16> = Vec::with_capacity(16);
     let mut total_exts = 0usize;
     let _ = extensions(m, at, |kind, body| {
         if is_grease(kind) {
@@ -184,21 +205,34 @@ pub fn ja4_message(m: &[u8], is_quic: bool) -> Option<String> {
         0x0300 => "s3",
         _ => "00",
     };
-    let part_a = format!("{}{}{}{:02}{:02}{}", if is_quic { 'q' } else { 't' }, ver, if has_sni { 'd' } else { 'i' }, ciphers.len().min(99), total_exts.min(99), alpn);
+    let alpn_str = std::str::from_utf8(&alpn).unwrap_or("00");
+    let mut scratch = String::with_capacity(ciphers.len().max(exts.len() + sigs.len()) * 5 + 1);
     ciphers.sort_unstable();
-    let part_b = if ciphers.is_empty() { "000000000000".into() } else { ja4_hash(&hex_list(&ciphers)) };
+    let part_b = if ciphers.is_empty() {
+        *b"000000000000"
+    } else {
+        push_hex_list(&ciphers, &mut scratch);
+        ja4_hash(scratch.as_bytes())
+    };
     exts.sort_unstable();
     let part_c = if exts.is_empty() && sigs.is_empty() {
-        "000000000000".into()
-    } else if sigs.is_empty() {
-        ja4_hash(&hex_list(&exts))
+        *b"000000000000"
     } else {
-        ja4_hash(&format!("{}_{}", hex_list(&exts), hex_list(&sigs)))
+        scratch.clear();
+        push_hex_list(&exts, &mut scratch);
+        if !sigs.is_empty() {
+            scratch.push('_');
+            push_hex_list(&sigs, &mut scratch);
+        }
+        ja4_hash(scratch.as_bytes())
     };
-    Some(format!("{part_a}_{part_b}_{part_c}"))
+    let part_b_str = std::str::from_utf8(&part_b).unwrap_or("000000000000");
+    let part_c_str = std::str::from_utf8(&part_c).unwrap_or("000000000000");
+    Some(format!("{}{}{}{:02}{:02}{}_{}_{}", if is_quic { 'q' } else { 't' }, ver, if has_sni { 'd' } else { 'i' }, ciphers.len().min(99), total_exts.min(99), alpn_str, part_b_str, part_c_str))
 }
 
 /// The same, from TCP TLS records.
+#[cfg(test)]
 pub fn ja4_in(records: &[u8]) -> Option<String> {
     ja4_message(&handshake(records)?.0, false)
 }
@@ -207,22 +241,41 @@ fn is_grease(v: u16) -> bool {
     (v & 0x0f0f) == 0x0a0a && (v >> 8) == (v & 0xff)
 }
 
-fn ja4_alpn(first: &[u8]) -> String {
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn ja4_alpn(first: &[u8]) -> [u8; 2] {
     let (a, b) = (first[0], first[first.len() - 1]);
     if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
-        format!("{}{}", a as char, b as char)
+        [a, b]
     } else {
-        format!("{:x}{:x}", a >> 4, b & 0x0f)
+        [HEX[(a >> 4) as usize], HEX[(b & 0x0f) as usize]]
     }
 }
 
-fn hex_list(values: &[u16]) -> String {
-    values.iter().map(|v| format!("{v:04x}")).collect::<Vec<_>>().join(",")
+fn push_hex_list(values: &[u16], out: &mut String) {
+    for (i, &v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let buf = [
+            HEX[((v >> 12) & 0xf) as usize],
+            HEX[((v >> 8) & 0xf) as usize],
+            HEX[((v >> 4) & 0xf) as usize],
+            HEX[(v & 0xf) as usize],
+        ];
+        // SAFETY: HEX only contains ASCII bytes.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+    }
 }
 
-fn ja4_hash(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+fn ja4_hash(bytes: &[u8]) -> [u8; 12] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 12];
+    for i in 0..6 {
+        out[i * 2] = HEX[(digest[i] >> 4) as usize];
+        out[i * 2 + 1] = HEX[(digest[i] & 0xf) as usize];
+    }
+    out
 }
 
 /// What the server chose.

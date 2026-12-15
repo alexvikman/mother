@@ -8,7 +8,7 @@ use crate::{analysis::Analysis, filter, identity::{self, Want}, sandbox, sockets
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, c_int, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Error, Write};
+use std::io::{self, BufWriter, Error, Write};
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -134,6 +134,7 @@ struct Source {
     device: OwnedFd,
     interface: String,
     link: usize,
+    buf_len: usize,
 }
 
 fn attach(device: &OwnedFd, interface: &str) -> io::Result<()> {
@@ -159,33 +160,39 @@ fn prepare(device: OwnedFd, interface: String) -> Option<Source> {
     let mut program = libc::bpf_program { bf_len: instructions.len() as u32, bf_insns: instructions.as_mut_ptr() };
     control(&device, BIOCSETF, &mut program).ok()?;
     control(&device, BIOCIMMEDIATE, &mut 1u32).ok()?;
-    Some(Source { device, interface, link })
+    let mut size = BUFFER;
+    let _ = control(&device, BIOCGBLEN, &mut size);
+    Some(Source { device, interface, link, buf_len: size as usize })
 }
 
 fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
     let start = Instant::now();
     let mut analysis = Analysis::default();
     let mut buffer = vec![0u8; BUFFER as usize];
-    let (mut names, mut checked) = (None, f64::NEG_INFINITY);
+    let (mut sources_changed, mut checked) = (true, f64::NEG_INFINITY);
     // Kinds of networks we cannot read. Trying again would only use up the spares.
     let mut unknown: Vec<String> = vec![];
+    let mut devices: Vec<RawFd> = Vec::with_capacity(sources.len() + SPARES);
+    let mut gone: Vec<usize> = Vec::new();
     loop {
         let now = start.elapsed().as_secs_f64();
         if now - checked >= 2.0 {
             checked = now;
             analysis.clean_up(now);
-            analysis.set_own(addresses().into_iter().map(|(_, address)| address).collect());
-            let (cards, networks) = network();
-            analysis.set_network(cards, networks);
-            let present = interfaces();
-            for name in &present {
+            let snap = interface_snapshot();
+            analysis.set_own(snap.own);
+            analysis.set_network(snap.cards, snap.networks);
+            for name in &snap.interfaces {
                 if unknown.contains(name) || sources.iter().any(|s| s.interface == *name) {
                     continue;
                 }
                 let Some(device) = spares.pop() else { break };
                 if attach(&device, name).is_ok() {
                     match prepare(device, name.clone()) {
-                        Some(source) => sources.push(source),
+                        Some(source) => {
+                            sources.push(source);
+                            sources_changed = true;
+                        }
                         None => unknown.push(name.clone()),
                     }
                 } else {
@@ -193,19 +200,23 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
                 }
             }
         }
-        let current = sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>().join(",");
-        if names.as_ref() != Some(&current) {
+        if sources_changed {
+            sources_changed = false;
+            let current = sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>().join(",");
             say(&format!("reading\t{current}"))?;
-            names = Some(current);
+            devices.clear();
+            devices.extend(sources.iter().map(|s| s.device.as_raw_fd()));
         }
 
-        let devices: Vec<RawFd> = sources.iter().map(|s| s.device.as_raw_fd()).collect();
         let active = ready(&devices, Some(Duration::from_secs(2)))?;
-        let mut gone = vec![];
-        for (i, source) in sources.iter().enumerate().filter(|(i, _)| active.contains(&devices[*i])) {
-            let mut size = BUFFER;
-            let _ = control(&source.device, BIOCGBLEN, &mut size);
-            buffer.resize(size as usize, 0); // The kernel insists on exactly its own size
+        gone.clear();
+        for (i, source) in sources.iter().enumerate() {
+            if !active.contains(&devices[i]) {
+                continue;
+            }
+            if buffer.len() != source.buf_len {
+                buffer.resize(source.buf_len, 0); // The kernel insists on exactly its own size
+            }
             // SAFETY: the buffer is as long as we say.
             let length = unsafe { libc::read(devices[i], buffer.as_mut_ptr().cast::<c_void>(), buffer.len()) };
             if length < 0 {
@@ -228,15 +239,21 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
             });
         }
         // A VPN that is turned off takes its interface with it. The device can be used again.
-        for i in gone.into_iter().rev() {
-            spares.push(sources.remove(i).device);
+        if !gone.is_empty() {
+            for &i in gone.iter().rev() {
+                spares.push(sources.remove(i).device);
+            }
+            sources_changed = true;
         }
         if !analysis.lines.is_empty() {
-            let mut text = analysis.lines.join("\n");
-            text.push('\n');
+            let stdout = io::stdout();
+            let mut out = BufWriter::new(stdout.lock());
+            for line in &analysis.lines {
+                out.write_all(line.as_bytes())?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
             analysis.lines.clear();
-            io::stdout().write_all(text.as_bytes())?;
-            io::stdout().flush()?;
         }
     }
 }
@@ -291,67 +308,30 @@ pub fn say(status: &str) -> io::Result<()> {
     out.flush()
 }
 
-/// Those that are up, have an address and lead somewhere else than to this computer.
-pub fn interfaces() -> Vec<String> {
-    let names: BTreeSet<String> = addresses().into_iter().map(|(name, _)| name).collect();
-    // Apple's own links between devices. They never carry names.
-    names.into_iter().filter(|n| !["awdl", "llw", "nan", "anpi"].iter().any(|p| n.starts_with(p))).collect()
+struct InterfaceSnapshot {
+    own: HashSet<IpAddr>,
+    cards: HashSet<[u8; 6]>,
+    networks: Vec<(u32, u32)>,
+    interfaces: Vec<String>,
 }
 
-/// Every address of this computer that others can use, with the interface it belongs to.
-pub fn addresses() -> Vec<(String, IpAddr)> {
-    let mut found = vec![];
+/// Reads own addresses, cards, IPv4 networks, and attachable interfaces in a single `getifaddrs` syscall.
+fn interface_snapshot() -> InterfaceSnapshot {
+    let (mut own, mut cards, mut networks, mut names) = (HashSet::new(), HashSet::new(), vec![], BTreeSet::new());
     let mut list = std::ptr::null_mut();
     // SAFETY: the list is valid until it is freed, and is read before that. The family tells which kind of address it is.
     unsafe {
         if libc::getifaddrs(&mut list) != 0 {
-            return found;
+            return InterfaceSnapshot { own, cards, networks, interfaces: vec![] };
         }
         let mut item = list;
         while let Some(i) = item.as_ref() {
             item = i.ifa_next;
             let flags = i.ifa_flags as c_int;
-            if flags & libc::IFF_UP == 0 || flags & libc::IFF_LOOPBACK != 0 || i.ifa_addr.is_null() {
+            if i.ifa_addr.is_null() || flags & libc::IFF_LOOPBACK != 0 {
                 continue;
             }
-            let address: IpAddr = match c_int::from((*i.ifa_addr).sa_family) {
-                libc::AF_INET => {
-                    let a = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
-                    Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into()
-                }
-                libc::AF_INET6 => {
-                    let mut a = i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned().sin6_addr.s6_addr;
-                    // The kernel keeps the interface number inside link-local addresses. Packets do not have it.
-                    if a[0] == 0xfe && a[1] & 0xc0 == 0x80 {
-                        a[2] = 0;
-                        a[3] = 0;
-                    }
-                    Ipv6Addr::from(a).into()
-                }
-                _ => continue,
-            };
-            found.push((CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned(), address));
-        }
-        libc::freeifaddrs(list);
-    }
-    found
-}
-
-/// The network cards of this computer, and the IPv4 networks it is on.
-pub fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
-    let (mut cards, mut networks) = (HashSet::new(), vec![]);
-    let mut list = std::ptr::null_mut();
-    // SAFETY: as in `addresses`. An address of a card says how long its name is, and the number comes after it.
-    unsafe {
-        if libc::getifaddrs(&mut list) != 0 {
-            return (cards, networks);
-        }
-        let mut item = list;
-        while let Some(i) = item.as_ref() {
-            item = i.ifa_next;
-            if i.ifa_addr.is_null() || i.ifa_flags as c_int & libc::IFF_LOOPBACK != 0 {
-                continue;
-            }
+            let is_up = flags & libc::IFF_UP != 0;
             match c_int::from((*i.ifa_addr).sa_family) {
                 libc::AF_LINK => {
                     let link = i.ifa_addr.cast::<libc::sockaddr_dl>();
@@ -360,16 +340,56 @@ pub fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
                         cards.insert(i.ifa_addr.cast::<u8>().add(at).cast::<[u8; 6]>().read_unaligned());
                     }
                 }
-                libc::AF_INET if !i.ifa_netmask.is_null() => {
-                    let number = |a: *mut libc::sockaddr| u32::from_be(a.cast::<libc::sockaddr_in>().read_unaligned().sin_addr.s_addr);
-                    networks.push((number(i.ifa_addr), number(i.ifa_netmask)));
+                libc::AF_INET => {
+                    if !i.ifa_netmask.is_null() {
+                        let number = |a: *mut libc::sockaddr| u32::from_be(a.cast::<libc::sockaddr_in>().read_unaligned().sin_addr.s_addr);
+                        networks.push((number(i.ifa_addr), number(i.ifa_netmask)));
+                    }
+                    if is_up {
+                        let a = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                        own.insert(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into());
+                        let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
+                        if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
+                            names.insert(name.into_owned());
+                        }
+                    }
+                }
+                libc::AF_INET6 if is_up => {
+                    let mut a = i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned().sin6_addr.s6_addr;
+                    // The kernel keeps the interface number inside link-local addresses. Packets do not have it.
+                    if a[0] == 0xfe && a[1] & 0xc0 == 0x80 {
+                        a[2] = 0;
+                        a[3] = 0;
+                    }
+                    own.insert(Ipv6Addr::from(a).into());
+                    let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
+                    if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
+                        names.insert(name.into_owned());
+                    }
                 }
                 _ => {}
             }
         }
         libc::freeifaddrs(list);
     }
-    (cards, networks)
+    InterfaceSnapshot { own, cards, networks, interfaces: names.into_iter().collect() }
+}
+
+/// Those that are up, have an address and lead somewhere else than to this computer.
+pub fn interfaces() -> Vec<String> {
+    interface_snapshot().interfaces
+}
+
+/// The network cards of this computer, and the IPv4 networks it is on.
+#[cfg(test)]
+pub fn network() -> (HashSet<[u8; 6]>, Vec<(u32, u32)>) {
+    let snap = interface_snapshot();
+    (snap.cards, snap.networks)
+}
+
+#[cfg(test)]
+pub fn addresses() -> HashSet<IpAddr> {
+    interface_snapshot().own
 }
 
 #[cfg(test)]

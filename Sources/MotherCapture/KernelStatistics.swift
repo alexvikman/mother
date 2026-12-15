@@ -134,60 +134,87 @@ public final class KernelStatistics: Sendable {
         return r
     }
 
+    private struct Keys: @unchecked Sendable {
+        let provider = "provider" as NSString
+        let processID = "processID" as NSString
+        let uniqueProcessID = "uniqueProcessID" as NSString
+        let startAbsoluteTime = "startAbsoluteTime" as NSString
+        let processName = "processName" as NSString
+        let localAddress = "localAddress" as NSString
+        let remoteAddress = "remoteAddress" as NSString
+        let ifLoopback = "ifLoopback" as NSString
+        let tcpState = "TCPState" as NSString
+        let rxBytes = "rxBytes" as NSString
+        let txBytes = "txBytes" as NSString
+        let rxPackets = "rxPackets" as NSString
+        let txPackets = "txPackets" as NSString
+        let txRetransmittedBytes = "txRetransmittedBytes" as NSString
+        let rxOutOfOrderBytes = "rxOutOfOrderBytes" as NSString
+        let rttAverage = "rttAverage" as NSString
+        let rttMinimum = "rttMinimum" as NSString
+        let durationAbsoluteTime = "durationAbsoluteTime" as NSString
+        let txWindow = "txWindow" as NSString
+        let interface = "interface" as NSString
+    }
+    private static let keys = Keys()
+
     /// With the name that the kernel has for the process, which is short.
     static func read(_ d: NSDictionary, _ id: UInt64) -> SocketReading? {
-        func number(_ key: String) -> Double { (d[key] as? NSNumber)?.doubleValue ?? 0 }
-        guard let provider = d["provider"] as? String else { return nil }
+        let k = keys
+        func number(_ key: NSString) -> Double { (d.object(forKey: key) as? NSNumber)?.doubleValue ?? 0 }
+        guard let provider = d.object(forKey: k.provider) as? String else { return nil }
         var r = SocketReading(id: id)
         r.transport = provider.hasPrefix("UDP") ? .udp : .tcp
-        r.pid = (d["processID"] as? NSNumber)?.int32Value ?? 0
-        r.unique = (d["uniqueProcessID"] as? NSNumber)?.uint64Value ?? 0
-        r.started = (d["startAbsoluteTime"] as? NSNumber)?.uint64Value ?? 0
-        r.process = d["processName"] as? String ?? ""
-        (r.localIP, r.localPort) = address(d["localAddress"] as? Data)
-        (r.remoteIP, r.remotePort) = address(d["remoteAddress"] as? Data)
-        r.isLocal = (d["ifLoopback"] as? Bool) == true || r.remoteIP == "::1" || r.remoteIP.hasPrefix("127.")
+        r.pid = (d.object(forKey: k.processID) as? NSNumber)?.int32Value ?? 0
+        r.unique = (d.object(forKey: k.uniqueProcessID) as? NSNumber)?.uint64Value ?? 0
+        r.started = (d.object(forKey: k.startAbsoluteTime) as? NSNumber)?.uint64Value ?? 0
+        r.process = d.object(forKey: k.processName) as? String ?? ""
+        (r.localIP, r.localPort) = address(d.object(forKey: k.localAddress) as? Data)
+        (r.remoteIP, r.remotePort) = address(d.object(forKey: k.remoteAddress) as? Data)
+        r.isLocal = (d.object(forKey: k.ifLoopback) as? Bool) == true || r.remoteIP == "::1" || r.remoteIP.hasPrefix("127.")
             || (!r.remoteIP.isEmpty && r.remoteIP == r.localIP)
-        if r.transport == .tcp { r.state = (d["TCPState"] as? String).flatMap(SocketReading.TCPState.init) }
-        r.bytesIn = number("rxBytes"); r.bytesOut = number("txBytes")
-        r.packetsIn = number("rxPackets"); r.packetsOut = number("txPackets")
-        r.resentBytes = number("txRetransmittedBytes")
-        r.outOfOrderBytes = number("rxOutOfOrderBytes")
-        let roundTrip = number("rttAverage"), least = number("rttMinimum")
+        if r.transport == .tcp { r.state = (d.object(forKey: k.tcpState) as? String).flatMap(SocketReading.TCPState.init) }
+        r.bytesIn = number(k.rxBytes); r.bytesOut = number(k.txBytes)
+        r.packetsIn = number(k.rxPackets); r.packetsOut = number(k.txPackets)
+        r.resentBytes = number(k.txRetransmittedBytes)
+        r.outOfOrderBytes = number(k.rxOutOfOrderBytes)
+        let roundTrip = number(k.rttAverage), least = number(k.rttMinimum)
         r.roundTrip = roundTrip > 0 ? roundTrip * 1000 : nil
         r.leastRoundTrip = least > 0 ? least * 1000 : nil
-        r.age = number("durationAbsoluteTime") * secondsPerTick
+        r.age = number(k.durationAbsoluteTime) * secondsPerTick
         r.time = now
-        r.window = number("txWindow")
-        r.interface = (d["interface"] as? NSNumber)?.uint32Value ?? 0
+        r.window = number(k.txWindow)
+        r.interface = (d.object(forKey: k.interface) as? NSNumber)?.uint32Value ?? 0
         return r
     }
 
     /// Empty when the socket is not tied to an address.
-    private static func address(_ data: Data?) -> (ip: String, port: UInt16) {
+    static func address(_ data: Data?) -> (ip: String, port: UInt16) {
         guard let data, data.count >= MemoryLayout<sockaddr_in>.size else { return ("", 0) }
-        return data.withUnsafeBytes { raw in
-            var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            switch Int32(raw.loadUnaligned(as: sockaddr.self).sa_family) {
-            case AF_INET:
-                let a = raw.loadUnaligned(as: sockaddr_in.self)
-                var ip = a.sin_addr
-                guard ip.s_addr != 0 else { return ("", UInt16(bigEndian: a.sin_port)) }
-                inet_ntop(AF_INET, &ip, &text, socklen_t(text.count))
-                return (string(text), UInt16(bigEndian: a.sin_port))
-            case AF_INET6 where raw.count >= MemoryLayout<sockaddr_in6>.size:
-                let a = raw.loadUnaligned(as: sockaddr_in6.self)
-                var ip = a.sin6_addr
-                guard withUnsafeBytes(of: ip, { $0.contains { $0 != 0 } }) else { return ("", UInt16(bigEndian: a.sin6_port)) }
-                inet_ntop(AF_INET6, &ip, &text, socklen_t(text.count))
-                let full = string(text)
-                return (full.hasPrefix("::ffff:") && full.contains(".") ? String(full.dropFirst(7)) : full, UInt16(bigEndian: a.sin6_port))
-            default: return ("", 0)
-            }
-        }
+        return data.withUnsafeBytes { address($0) }
     }
 
-    private static func string(_ text: [CChar]) -> String {
-        String(decoding: text.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    static func address(_ raw: UnsafeRawBufferPointer) -> (ip: String, port: UInt16) {
+        guard raw.count >= MemoryLayout<sockaddr_in>.size else { return ("", 0) }
+        switch Int32(raw.loadUnaligned(as: sockaddr.self).sa_family) {
+        case AF_INET:
+            let a = raw.loadUnaligned(as: sockaddr_in.self)
+            var ip = a.sin_addr
+            guard ip.s_addr != 0 else { return ("", UInt16(bigEndian: a.sin_port)) }
+            return withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET6_ADDRSTRLEN)) { buf in
+                guard inet_ntop(AF_INET, &ip, buf.baseAddress, socklen_t(buf.count)) != nil else { return ("", UInt16(bigEndian: a.sin_port)) }
+                return (String(cString: buf.baseAddress!), UInt16(bigEndian: a.sin_port))
+            }
+        case AF_INET6 where raw.count >= MemoryLayout<sockaddr_in6>.size:
+            let a = raw.loadUnaligned(as: sockaddr_in6.self)
+            var ip = a.sin6_addr
+            guard withUnsafeBytes(of: ip, { $0.contains { $0 != 0 } }) else { return ("", UInt16(bigEndian: a.sin6_port)) }
+            return withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET6_ADDRSTRLEN)) { buf in
+                guard inet_ntop(AF_INET6, &ip, buf.baseAddress, socklen_t(buf.count)) != nil else { return ("", UInt16(bigEndian: a.sin6_port)) }
+                let full = String(cString: buf.baseAddress!)
+                return (full.hasPrefix("::ffff:") && full.contains(".") ? String(full.dropFirst(7)) : full, UInt16(bigEndian: a.sin6_port))
+            }
+        default: return ("", 0)
+        }
     }
 }

@@ -29,12 +29,20 @@ fn number(b: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 fn expand(secret: &Hkdf<Sha256>, label: &str, out: &mut [u8]) -> Option<()> {
-    let label = format!("tls13 {label}");
-    let mut info = (out.len() as u16).to_be_bytes().to_vec();
-    info.push(label.len() as u8);
-    info.extend(label.as_bytes());
-    info.push(0);
-    secret.expand(&info, out).ok()
+    let prefix = b"tls13 ";
+    let full_len = prefix.len() + label.len();
+    if full_len + 4 > 32 {
+        return None;
+    }
+    let mut info = [0u8; 32];
+    let len_bytes = (out.len() as u16).to_be_bytes();
+    info[0] = len_bytes[0];
+    info[1] = len_bytes[1];
+    info[2] = full_len as u8;
+    info[3..3 + prefix.len()].copy_from_slice(prefix);
+    info[3 + prefix.len()..3 + full_len].copy_from_slice(label.as_bytes());
+    info[3 + full_len] = 0;
+    secret.expand(&info[..4 + full_len], out).ok()
 }
 
 /// Pieces of the hello in one datagram, with where they belong. `None` if it is something else. `asked` is missing for the

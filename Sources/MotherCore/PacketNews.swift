@@ -179,7 +179,7 @@ public enum PacketNews: Sendable, Equatable {
     case failed(String)
 
     public init?(line: String) {
-        let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { return nil }
         switch parts[0] {
         case "status":
@@ -188,7 +188,7 @@ public enum PacketNews: Sendable, Equatable {
                 guard parts.count == 3, let version = Int(parts[2]) else { return nil }
                 self = .version(version)
             case "reading": self = .reading(parts.count > 2 ? parts[2].split(separator: ",").map(String.init) : [])
-            case "failed": self = .failed(parts.count > 2 ? parts[2] : "Unknown error")
+            case "failed": self = .failed(parts.count > 2 ? String(parts[2]) : "Unknown error")
             default: return nil
             }
         case "dns":
@@ -199,33 +199,33 @@ public enum PacketNews: Sendable, Equatable {
             case "timeout": .timeout
             default: .serverFailure
             }
-            self = .dns(DNSAnswer(host: parts[5], kind: parts[4], outcome: outcome, latency: milliseconds, server: parts[1],
+            self = .dns(DNSAnswer(host: String(parts[5]), kind: String(parts[4]), outcome: outcome, latency: milliseconds, server: String(parts[1]),
                                   addresses: parts[6].split(separator: ",").map(String.init)))
         case "conflict":
             guard parts.count == 3 else { return nil }
-            self = .conflict(Conflict(ip: parts[1], devices: parts[2].split(separator: ",").map(String.init)))
+            self = .conflict(Conflict(ip: String(parts[1]), devices: parts[2].split(separator: ",").map(String.init)))
         case "device":
             guard parts.count == 3 else { return nil }
-            self = .device(ip: parts[1], name: parts[2])
+            self = .device(ip: String(parts[1]), name: String(parts[2]))
         case "card":
             guard parts.count == 3 else { return nil }
-            self = .card(ip: parts[1], card: parts[2])
+            self = .card(ip: String(parts[1]), card: String(parts[2]))
         case "icmp":
             guard parts.count == 5, let packets = Int(parts[2]), let bytes = Int(parts[3]), let maxPayload = Int(parts[4]) else { return nil }
-            self = .icmp(IcmpActivity(ip: parts[1], packets: packets, bytes: bytes, maxPayload: maxPayload))
+            self = .icmp(IcmpActivity(ip: String(parts[1]), packets: packets, bytes: bytes, maxPayload: maxPayload))
         case "rawproto":
             guard parts.count == 5, let proto = Int(parts[2]), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
-            self = .rawProtocol(RawProtocolActivity(ip: parts[1], proto: proto, packets: packets, bytes: bytes))
+            self = .rawProtocol(RawProtocolActivity(ip: String(parts[1]), proto: proto, packets: packets, bytes: bytes))
         default:
             guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
-            let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, parts[2], local, parts[4], remote)
+            let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, String(parts[2]), local, String(parts[4]), remote)
             switch parts[0] {
             case "reset": self = .reset(ends)
             case "peer": self = .peer(ends)
             case "name":
                 guard parts.count == 8 else { return nil }
                 let proto: AppProtocol = switch parts[7] { case "quic": .quic; case "http": .http; default: remote == 443 ? .https : .tls }
-                self = .name(ends, parts[6], proto)
+                self = .name(ends, String(parts[6]), proto)
             case "secure":
                 guard parts.count == 10, let version = UInt16(parts[6], radix: 16), let cipher = UInt16(parts[7], radix: 16), let group = UInt16(parts[8], radix: 16) else { return nil }
                 var flaws: Security.Flaws = []
@@ -233,32 +233,32 @@ public enum PacketNews: Sendable, Equatable {
                 if parts[9].contains("compressed") { flaws.insert(.compressed) }
                 self = .secure(ends, Security(version: version, cipher: cipher, group: group, flaws: flaws))
             case "alert":
-                guard parts.count == 8, let code = UInt8(parts[6]), ["here", "there"].contains(parts[7]) else { return nil }
+                guard parts.count == 8, let code = UInt8(parts[6]), parts[7] == "here" || parts[7] == "there" else { return nil }
                 self = .refused(ends, Refusal(code: Int(code), by: parts[7] == "here" ? .here : .there))
             case "opened":
-                guard parts.count == 7, ["in", "out"].contains(parts[6]) else { return nil }
+                guard parts.count == 7, parts[6] == "in" || parts[6] == "out" else { return nil }
                 self = .opened(ends, parts[6] == "in" ? .there : .here)
             case "hidden": self = .hidden(ends)
             case "ja4":
                 guard parts.count == 7, !parts[6].isEmpty else { return nil }
-                self = .ja4(ends, parts[6])
+                self = .ja4(ends, String(parts[6]))
             case "speaks":
-                guard parts.count == 7, let proto = Self.protocols[parts[6]] else { return nil }
+                guard parts.count == 7, let proto = Self.protocols[String(parts[6])] else { return nil }
                 self = .speaks(ends, proto)
             case "shell":
                 guard parts.count == 8 else { return nil }
-                self = .shell(ends, Shell(cipher: parts[6], weak: parts[7].split(separator: ",").map(String.init)))
+                self = .shell(ends, Shell(cipher: String(parts[6]), weak: parts[7].split(separator: ",").map(String.init)))
             case "password":
                 guard parts.count == 7 else { return nil }
-                self = .noticed(ends, .password(parts[6]))
+                self = .noticed(ends, .password(String(parts[6])))
             case "weberror":
                 guard parts.count == 7, let code = Int(parts[6]) else { return nil }
                 self = .noticed(ends, .webError(code))
             case "undelivered":
-                guard parts.count == 7, let reason = Undelivered(rawValue: parts[6]) else { return nil }
+                guard parts.count == 7, let reason = Undelivered(rawValue: String(parts[6])) else { return nil }
                 self = .noticed(ends, .undelivered(reason))
             case "tunnel":
-                guard parts.count == 8, let proto = Self.protocols[parts[6]] else { return nil }
+                guard parts.count == 8, let proto = Self.protocols[String(parts[6])] else { return nil }
                 self = .tunnel(ends, proto, isAnswered: parts[7] == "ok")
             default: return nil
             }
@@ -317,12 +317,20 @@ public struct Annotator: Sendable {
         }
         for event in events { take(event, time, &result) }
         // News is slightly late or early at most.
+        var expiredFlows: [(Endpoints, UInt64)] = []
         for (key, known) in flows where known.endedAt.map({ time - $0 > 10 }) ?? false {
-            flows[key] = nil
-            if ends[known.id] == key { ends[known.id] = nil }
+            expiredFlows.append((key, known.id))
         }
-        early = early.filter { time - $0.value.time < 10 }
-        strangers = strangers.filter { time - $0.value.time < 3 }
+        for (key, id) in expiredFlows {
+            flows[key] = nil
+            if ends[id] == key { ends[id] = nil }
+        }
+        if !early.isEmpty, early.values.contains(where: { time - $0.time >= 10 }) {
+            early = early.filter { time - $0.value.time < 10 }
+        }
+        if !strangers.isEmpty, strangers.values.contains(where: { time - $0.time >= 3 }) {
+            strangers = strangers.filter { time - $0.value.time < 3 }
+        }
         return result
     }
 

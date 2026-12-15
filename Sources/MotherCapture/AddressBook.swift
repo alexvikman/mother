@@ -29,23 +29,31 @@ public final class AddressBook: Sendable {
         let file = data.startIndex == 0 ? data : Data(data)
         let marker = Data([0xab, 0xcd, 0xef]) + Data("MaxMind.com".utf8)
         guard let found = file.range(of: marker, options: .backwards, in: max(0, file.count - 128 * 1024)..<file.count) else { return nil }
-        var reader = Reader(file: file, base: found.upperBound)
-        guard case .map(let about)? = reader.value(at: found.upperBound),
+        let metadata: [String: Reader.Value]? = file.withUnsafeBytes { raw in
+            var reader = Reader(file: raw, base: found.upperBound)
+            if case .map(let about)? = reader.value(at: found.upperBound) { return about }
+            return nil
+        }
+        guard let about = metadata,
               case .number(2)? = about["binary_format_major_version"], case .number(let nodes)? = about["node_count"],
               case .number(let bits)? = about["record_size"], [24, 28, 32].contains(bits),
               case .number(let version)? = about["ip_version"],
               nodes > 0, nodes <= file.count / (bits / 4) else { return nil }
+        let size = bits / 4
         self.file = file
         self.nodes = nodes
-        nodeSize = bits / 4
+        nodeSize = size
         isForIPv6 = version == 6
         if case .number(let seconds)? = about["build_epoch"] { built = Date(timeIntervalSince1970: Double(seconds)) } else { built = .distantPast }
 
-        var node = 0
-        if version == 6 {
-            for _ in 0..<96 where node < nodes { node = Self.next(file, node, 0, nodeSize) }
+        let startNode: Int = file.withUnsafeBytes { raw in
+            var node = 0
+            if version == 6 {
+                for _ in 0..<96 where node < nodes { node = Self.next(raw, node, 0, size) }
+            }
+            return node
         }
-        start = node
+        start = startNode
     }
 
     /// Two letters, such as SE. Nil when it is not known, as for addresses on a local network.
@@ -72,42 +80,65 @@ public final class AddressBook: Sendable {
     }
 
     private func record(of address: String) -> [String: Reader.Value]? {
+        guard !address.isEmpty else { return nil }
         var four = in_addr(), six = in6_addr()
-        let bytes: [UInt8]
-        var node: Int
-        if inet_pton(AF_INET, address, &four) == 1 {
-            bytes = withUnsafeBytes(of: &four) { Array($0) }
-            node = start
+        let isV6: Bool
+        if !address.utf8.contains(58) {
+            guard inet_pton(AF_INET, address, &four) == 1 else { return nil }
+            isV6 = false
         } else if isForIPv6, inet_pton(AF_INET6, address, &six) == 1 {
-            bytes = withUnsafeBytes(of: &six) { Array($0) }
-            node = 0
+            isV6 = true
         } else {
             return nil
         }
-        for byte in bytes {
-            for shift in stride(from: 7, through: 0, by: -1) {
-                guard node < nodes else { break }
-                node = Self.next(file, node, Int(byte >> UInt8(shift)) & 1, nodeSize)
+        return file.withUnsafeBytes { raw in
+            var node = isV6 ? 0 : start
+            if isV6 {
+                withUnsafeBytes(of: &six) { addr in
+                    for byte in addr {
+                        var shift: UInt8 = 8
+                        while shift > 0 && node < nodes {
+                            shift -= 1
+                            node = Self.next(raw, node, Int(byte >> shift) & 1, nodeSize)
+                        }
+                        if node >= nodes { break }
+                    }
+                }
+            } else {
+                withUnsafeBytes(of: &four) { addr in
+                    for byte in addr {
+                        var shift: UInt8 = 8
+                        while shift > 0 && node < nodes {
+                            shift -= 1
+                            node = Self.next(raw, node, Int(byte >> shift) & 1, nodeSize)
+                        }
+                        if node >= nodes { break }
+                    }
+                }
             }
+            guard node > nodes else { return nil }
+            let data = nodes * nodeSize + 16
+            var reader = Reader(file: raw, base: data)
+            guard case .map(let record)? = reader.value(at: data + node - nodes - 16) else { return nil }
+            return record
         }
-        guard node > nodes else { return nil }
-        let data = nodes * nodeSize + 16
-        var reader = Reader(file: file, base: data)
-        guard case .map(let record)? = reader.value(at: data + node - nodes - 16) else { return nil }
-        return record
     }
 
-    private static func next(_ file: Data, _ node: Int, _ bit: Int, _ size: Int) -> Int {
+    private static func next(_ file: UnsafeRawBufferPointer, _ node: Int, _ bit: Int, _ size: Int) -> Int {
         let at = node * size
         guard at + size <= file.count else { return .max / 2 }
-        func byte(_ i: Int) -> Int { Int(file[at + i]) }
         switch size {
-        case 6: return byte(bit * 3) << 16 | byte(bit * 3 + 1) << 8 | byte(bit * 3 + 2)
+        case 6:
+            let base = at + bit * 3
+            return Int(file[base]) << 16 | Int(file[base + 1]) << 8 | Int(file[base + 2])
         case 7:
+            let base = at + bit * 4
             // The middle byte has the highest four bits of both.
-            let high = bit == 0 ? byte(3) >> 4 : byte(3) & 15
-            return high << 24 | byte(bit * 4) << 16 | byte(bit * 4 + 1) << 8 | byte(bit * 4 + 2)
-        default: return byte(bit * 4) << 24 | byte(bit * 4 + 1) << 16 | byte(bit * 4 + 2) << 8 | byte(bit * 4 + 3)
+            let high = bit == 0 ? Int(file[at + 3]) >> 4 : Int(file[at + 3]) & 15
+            return high << 24 | Int(file[base]) << 16 | Int(file[base + 1]) << 8 | Int(file[base + 2])
+        default:
+            let base = at + bit * 4
+            return Int(file[base]) << 24 | Int(file[base + 1]) << 16 | Int(file[base + 2]) << 8 | Int(file[base + 3])
         }
     }
 
@@ -115,29 +146,32 @@ public final class AddressBook: Sendable {
     private struct Reader {
         indirect enum Value { case text(String), number(Int), map([String: Value]), other }
 
-        let file: Data
+        let file: UnsafeRawBufferPointer
         /// What pointers count from.
         let base: Int
         private(set) var at = 0
         /// Pointers could go in circles, and maps could claim to be endless.
         private var left = 2000
 
-        init(file: Data, base: Int) { self.file = file; self.base = base }
+        init(file: UnsafeRawBufferPointer, base: Int) { self.file = file; self.base = base }
 
         mutating func value(at place: Int) -> Value? {
             at = place
             return read(depth: 0)
         }
 
-        private mutating func take(_ count: Int) -> Data? {
-            guard count >= 0, at >= 0, at < file.count, count <= file.count - at else { return nil }
+        private mutating func take(_ count: Int) -> UnsafeRawBufferPointer? {
+            guard count >= 0, at >= 0, at <= file.count, count <= file.count - at else { return nil }
             defer { at += count }
-            return file[at..<at + count]
+            return UnsafeRawBufferPointer(rebasing: file[at..<at + count])
         }
 
         private mutating func number(_ count: Int) -> Int? {
-            guard count <= 7 else { return nil }
-            return take(count)?.reduce(0) { $0 << 8 | Int($1) }
+            guard count <= 7, count >= 0, at >= 0, count <= file.count - at else { return nil }
+            var result = 0
+            for i in at..<(at + count) { result = (result << 8) | Int(file[i]) }
+            at += count
+            return result
         }
 
         private mutating func read(depth: Int) -> Value? {

@@ -144,18 +144,22 @@ public final class PacketEngine: Sendable {
             guard state.run == run else { return (nil, nil) }
             if data.isEmpty { return (.failed("The helper stopped."), nil) }
             state.rest.append(data)
-            while let end = state.rest.firstIndex(of: 10) {
-                let line = String(decoding: state.rest[state.rest.startIndex..<end], as: UTF8.self)
-                state.rest.removeSubrange(state.rest.startIndex...end)
+            var start = state.rest.startIndex
+            while let end = state.rest[start...].firstIndex(of: 10) {
+                let line = String(decoding: state.rest[start..<end], as: UTF8.self)
+                start = end + 1
                 if line.hasPrefix("status\tquestion\t") { question = String(line.dropFirst(16)); continue }
-                if line == "status\tstranger" { return (.stranger, nil) }
+                if line == "status\tstranger" { state.rest = Data(); return (.stranger, nil) }
                 switch PacketNews(line: line) {
-                case .version(let version): if version != Helper.version { return (.outdated, nil) }
+                case .version(let version): if version != Helper.version { state.rest = Data(); return (.outdated, nil) }
                 case .reading(let interfaces): state.state = .reading(interfaces)
-                case .failed(let reason): return (.failed("Packets cannot be read: \(reason)"), nil)
+                case .failed(let reason): state.rest = Data(); return (.failed("Packets cannot be read: \(reason)"), nil)
                 case let news?: if state.news.count < Self.mostNews { state.news.append(news) }
                 case nil: break
                 }
+            }
+            if start > state.rest.startIndex {
+                state.rest = start == state.rest.endIndex ? Data() : Data(state.rest[start...])
             }
             return (nil, question)
         }

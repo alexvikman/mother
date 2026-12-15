@@ -25,6 +25,7 @@ final class Renderer {
     let queue: MTLCommandQueue
     var fonts: [FontMetrics] { atlases.map(\.metrics) }
     private var atlases: [GlyphAtlas]
+    private var atlasTextures: [MTLTexture] = []
     private var scale: Float
     private let pipeline: MTLRenderPipelineState, library: MTLLibrary, outputFormat: MTLPixelFormat
     private var rain: (pipeline: MTLRenderPipelineState, letters: GlyphAtlas, count: Int)?
@@ -80,6 +81,7 @@ final class Renderer {
         let signs = (0xFF66...0xFF9D).map { Character(UnicodeScalar($0)!) } + Array("0123456789:.=*+-<>")
         let newRain = theme == .matrix ? (try whole("rainFragment"), GlyphAtlas(device: device, font: .monospacedSystemFont(ofSize: 13 * points, weight: .regular), scale: points, characters: signs, shifts: 1), signs.count) : nil
         atlases = Face.allCases.map { GlyphAtlas(device: device, font: theme.font($0, scale: points), scale: points, theme: theme) }
+        atlasTextures = atlases.map(\.texture)
         (tube, rain, picture, scale) = (newTube, newRain, nil, Float(points))
     }
 
@@ -135,7 +137,7 @@ final class Renderer {
             encoder.setVertexBuffer(buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            encoder.setFragmentTextures(atlases.map(\.texture), range: 0..<atlases.count)
+            encoder.setFragmentTextures(atlasTextures, range: 0..<atlasTextures.count)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
         }
         encoder.endEncoding()
