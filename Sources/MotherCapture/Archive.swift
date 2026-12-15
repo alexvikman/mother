@@ -181,12 +181,14 @@ public final class Archive: @unchecked Sendable {
     }
 
     /// What has been seen on the networks, and how much each has been used. The last part is whole each time, not what has been added.
-    public func save(_ seen: [Seen], _ networks: [NetworkUsage.Network], at now: Double) {
-        guard days > 0, !seen.isEmpty || !networks.isEmpty else { return }
+    public func save(_ seen: [Seen], forgotten: [Seen] = [], _ networks: [NetworkUsage.Network], at now: Double) {
+        guard days > 0, !seen.isEmpty || !networks.isEmpty || !forgotten.isEmpty else { return }
         queue.async { self.attempt {
             if self.database == nil { try self.open() }
             guard let database = self.database, let sealer = self.sealer else { return }
             try database.together {
+                // First, as it may have come back since.
+                for item in forgotten { try database.run("DELETE FROM seen WHERE mark = ?", [.data(sealer.mark([item.kind.rawValue, item.scope, item.value], "seen"))]) }
                 for item in seen {
                     let fields = [item.kind.rawValue, item.scope, item.value]
                     try database.run("INSERT INTO seen VALUES(?, ?, ?, ?) ON CONFLICT(mark) DO UPDATE SET last = excluded.last",

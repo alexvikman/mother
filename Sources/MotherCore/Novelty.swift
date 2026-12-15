@@ -47,6 +47,8 @@ public struct Novelty: Sendable {
     private var since: [Scope: Double] = [:], counts: [Scope: Int] = [:]
     /// What has been seen since it was last saved.
     public private(set) var unsaved: [Seen] = []
+    /// What is no longer so, and should not be remembered the next time either.
+    private var forgotten: [Seen] = []
 
     /// Someone on the network can make up as many devices as they like.
     static let mostInScope = 1000
@@ -55,8 +57,10 @@ public struct Novelty: Sendable {
 
     public init() {}
 
-    /// From earlier times, with when each was first seen, in seconds since 1970.
+    /// From earlier times, with when each was first seen, in seconds since 1970. What has been seen while waiting for this is judged again, or
+    /// what changed while Mother was closed would be taken for old.
     public mutating func restore(_ past: [(seen: Seen, first: Double)]) {
+        known = [:]; counts = [:]; unsaved = []; forgotten = []
         for (item, first) in past {
             let scope = Scope(kind: item.kind, name: item.scope)
             since[scope] = min(since[scope] ?? .infinity, first)
@@ -85,9 +89,24 @@ public struct Novelty: Sendable {
         return !item.value.isEmpty && date - start >= Self.patience(item.kind)
     }
 
-    /// Whether it has been known for long enough to tell what is new there.
-    public func isSettled(_ kind: Seen.Kind, _ scope: String, at date: Double) -> Bool {
-        since[Scope(kind: kind, name: scope)].map { date - $0 >= Self.patience(kind) } ?? false
+    /// When a place that has not been known for long came into sight. Nil when it is known well enough to tell what is new there, or not at all.
+    public func start(_ kind: Seen.Kind, _ scope: String, at date: Double) -> Double? {
+        since[Scope(kind: kind, name: scope)].flatMap { date - $0 < Self.patience(kind) ? $0 : nil }
+    }
+
+    /// For what is either so or not. All else in the place is forgotten, so that it is new again if it comes back.
+    public mutating func keep(only values: Set<String>, _ kind: Seen.Kind, _ scope: String) {
+        for item in known.keys where item.kind == kind && item.scope == scope && !item.value.isEmpty && !values.contains(item.value) {
+            known[item] = nil
+            counts[Scope(kind: kind, name: scope), default: 1] -= 1
+            unsaved.removeAll { $0 == item }
+            forgotten.append(item)
+        }
+    }
+
+    public mutating func takeForgotten() -> [Seen] {
+        defer { forgotten.removeAll() }
+        return forgotten
     }
 
     public mutating func takeUnsaved() -> [Seen] {

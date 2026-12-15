@@ -132,11 +132,11 @@ import Testing
         var n = Novelty()
         n.begin(.port, "", at: 0)
         // Mother has been used for long when the helper starts to tell about them.
-        #expect(!n.isSettled(.port, Seen.system, at: 10 * day))
+        #expect(n.start(.port, Seen.system, at: 10 * day) == nil)
         n.begin(.port, Seen.system, at: 10 * day)
         let first = n.isNew(system, at: 10 * day)
         #expect(!first)
-        #expect(!n.isSettled(.port, Seen.system, at: 10.5 * day) && n.isSettled(.port, Seen.system, at: 11 * day))
+        #expect(n.start(.port, Seen.system, at: 10.5 * day) == 10 * day && n.start(.port, Seen.system, at: 11 * day) == nil)
         let later = n.isNew(Seen(.port, Seen.system, "launchd\t22"), at: 12 * day)
         #expect(later, "Remote Login was turned on")
     }

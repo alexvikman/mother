@@ -412,7 +412,7 @@ final class Monitor {
 
     private func saveNews() {
         guard let archive, hasRecalled, archive.days > 0 else { return }
-        archive.save(novelty.takeUnsaved(), usage.takeChanged(), at: live.date)
+        archive.save(novelty.takeUnsaved(), forgotten: novelty.takeForgotten(), usage.takeChanged(), at: live.date)
     }
 
     private func recallWatchlist() {
@@ -529,6 +529,7 @@ final class Monitor {
         hasRecalled = true
         knownPrograms = KnownPrograms(memory.programs, now: live.date)
         novelty.restore(memory.seen)
+        sinceProtection = 60
         usage.restore(memory.networks)
     }
 
@@ -599,12 +600,13 @@ final class Monitor {
         for (path, flow) in unjudged where knownPrograms != nil {
             unjudged[path] = nil
             guard !knownPrograms!.isKnown(path) else { continue }
-            // Those of the system came into sight later than the others, and had used the network long before.
-            let isLate = capture?.systemPrograms.contains(path) == true && !novelty.isSettled(.port, Seen.system, at: live.date)
+            let systemCame = novelty.start(.port, Seen.system, at: live.date)
             Task { [weak self] in
                 // Checking the signature takes a moment.
-                let signature = await ProgramDesk.shared.facts(path, flow.pid).signature
-                guard let self, knownPrograms?.isNew(path, flow.app, signature, at: live.date) == true, !isLate else { return }
+                let facts = await ProgramDesk.shared.facts(path, flow.pid), signature = facts.signature
+                guard let self, knownPrograms?.isNew(path, flow.app, signature, at: live.date) == true else { return }
+                // Those of the system came into sight later than the others. What was running by then is not new.
+                if let systemCame, let started = facts.startedOn, started < systemCame, facts.user != NSUserName() { return }
                 tell([.newApp(flow.app, path: path, signature: signature, destination: flow.destination, date: live.date)])
             }
         }
@@ -639,6 +641,7 @@ final class Monitor {
                 guard let self else { return }
                 protection = found
                 novelty.begin(.protection, "", at: live.date)
+                novelty.keep(only: Set(found.marks.map(\.seen.value)), .protection, "")
                 tell(found.marks.filter { self.novelty.isNew($0.seen, at: self.live.date) }.map { $0.alert(self.live.date) })
             }
         }

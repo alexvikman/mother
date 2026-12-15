@@ -20,8 +20,9 @@ public struct PacketReader: Sendable, Equatable {
     /// Only an administrator can put something where the helper is.
     public var isMother: Bool { path == SecurityCheck.helper.program }
     public var mark: Seen? { isMother ? nil : Seen(.packets, "", path.isEmpty ? process : path) }
-    /// Parts of macOS ask for an address or look for other devices like this. The tools that come with it are for whoever runs them.
-    public func isWorthTelling(_ signature: Signature) -> Bool { signature != .apple || path.hasPrefix("/usr/sbin/") || path.hasPrefix("/usr/bin/") }
+    /// Parts of macOS ask for an address or look for other devices like this. The tools that come with it are for whoever runs them, and so are
+    /// shells and interpreters, wherever they lie.
+    public func isWorthTelling(_ signature: Signature) -> Bool { signature != .apple || SecurityCheck.kind(of: path) != .other || path.hasPrefix("/usr/sbin/") || path.hasPrefix("/usr/bin/") }
     public var places: String {
         switch interfaces.count { case 0: "none yet"; case 1, 2: interfaces.joined(separator: " and "); default: "\(interfaces[0]) and \(interfaces.count - 1) more" }
     }
@@ -76,10 +77,10 @@ public struct Protection: Sendable, Equatable {
         }
         if !arguments.isEmpty {
             // Known words only, as macOS ignores the others unless the protection is lowered.
-            add("arguments", isSystemProtected && startup != .permissive ? .low : .medium, "The kernel was started with special settings", String(arguments.prefix(200)), "They can turn protections off. They are also used for finding faults, such as -v, which only shows more text when the Mac starts.")
+            add("arguments \(arguments)", isSystemProtected && startup != .permissive ? .low : .medium, "The kernel was started with special settings", String(arguments.prefix(200)), "They can turn protections off. They are also used for finding faults, such as -v, which only shows more text when the Mac starts.")
         }
         for item in extensions {
-            add("extension \(item.name)", .medium, "An extension from someone else runs in the kernel", "\(item.name), \(item.path)", "It can see and change everything on the Mac, also what Mother is told. Drivers, disk tools and virtual machines from before 2020 work like this. Remove the app it belongs to if you do not use it.")
+            add("extension \(item.name) \(item.path)", .medium, "An extension from someone else runs in the kernel", "\(item.name), \(item.path)", "It can see and change everything on the Mac, also what Mother is told. Drivers, disk tools and virtual machines from before 2020 work like this. Remove the app it belongs to if you do not use it.")
         }
         if extensions.isEmpty, allowsExtensions {
             add("allowed", .low, "Extensions from others are allowed in the kernel", "None is loaded. Startup security: \(startup?.rawValue ?? "lowered")", "An app that brings one still needs your yes and a restart. \(restart) Choose Full Security there if you no longer use an app that needs it.")

@@ -68,10 +68,29 @@ import Testing
         n.begin(mark.kind, mark.scope, at: 0)
         let first = n.isNew(mark, at: 90_000), again = n.isNew(mark, at: 90_001)
         #expect(first && !again)
-        #expect(reader("/usr/sbin/tcpdump").isWorthTelling(.apple) && !reader("/usr/libexec/configd").isWorthTelling(.apple) && reader("/a/one").isWorthTelling(.adHoc))
+        #expect(reader("/usr/sbin/tcpdump").isWorthTelling(.apple) && reader("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9").isWorthTelling(.apple) && !reader("/usr/libexec/configd").isWorthTelling(.apple) && reader("/a/one").isWorthTelling(.adHoc))
         var veil = Veil()
         let hidden = veil.cover(reader("/Users/alexander/one"))
         #expect(hidden.path.isEmpty && hidden.app != "one" && hidden.process != "one")
+    }
+}
+
+@Suite struct NoveltyMemoryTests {
+    /// What is saved is read a moment after Mother has started, and by then it has already looked around.
+    @Test func whatChangedWhileMotherWasClosedIsNew() {
+        let off = Seen(.protection, "", "system"), old = Seen(.protection, "", "allowed")
+        var n = Novelty()
+        n.begin(.protection, "", at: 100_000)
+        let early = [off, old].filter { n.isNew($0, at: 100_000) }
+        n.restore([(Seen(.protection, "", ""), 0), (old, 0)])
+        let late = [off, old].filter { n.isNew($0, at: 100_001) }
+        #expect(early.isEmpty && late == [off])
+        // Nothing from before, so it is still the first day.
+        var first = Novelty()
+        _ = first.isNew(off, at: 100_000)
+        first.restore([])
+        let new = first.isNew(off, at: 100_001)
+        #expect(!new)
     }
 }
 
@@ -112,10 +131,19 @@ import Testing
         #expect(p.signs.count == 3 && p.signs.allSatisfy { $0.level == .medium } && Set(p.marks.map(\.seen)).count == 3)
         #expect(Explanation.of(p.finding, p.finding.evidence.first) != nil)
         #expect(SecurityCheck(tracker: ConnectionTracker(), listeners: [], startup: [], protection: p) { _, _ in ProgramFacts() }.run().count == 3)
+        // Other settings than before are new.
+        var other = p
+        other.arguments = "-v amfi=1"
+        #expect(Set(other.marks.map(\.seen)).subtracting(p.marks.map(\.seen)).count == 1)
         // Turned off one day, after a long time with everything on.
         var n = Novelty()
         n.begin(.protection, "", at: 0)
         let new = p.marks.filter { n.isNew($0.seen, at: 86_400) }.map { $0.alert(86_400) }
         #expect(new.count == 3 && new.allSatisfy { $0.kind == .protection })
+        // Turned on, and off again.
+        n.keep(only: [], .protection, "")
+        #expect(n.unsaved.allSatisfy { $0.value.isEmpty } && n.takeForgotten().count == 3 && n.takeForgotten().isEmpty)
+        let again = p.marks.filter { n.isNew($0.seen, at: 90_000) }
+        #expect(again.count == 3)
     }
 }

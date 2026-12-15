@@ -558,14 +558,14 @@ import Testing
     @Test func remembersWhatHasBeenSeenAndUsed() async throws {
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let first = archive(session: Int64((now - 90_000) * 1000))
-        first.save([Seen(.device, "Router=secret-router", "Secret phone")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 100, up: 20)], last: now)], at: now - 90_000)
+        first.save([Seen(.device, "Router=secret-router", "Secret phone"), Seen(.protection, "", "system")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 100, up: 20)], last: now)], at: now - 90_000)
         first.finish()
         let raw = try String(decoding: Data(contentsOf: URL(filePath: path)), as: UTF8.self) + ((try? String(decoding: Data(contentsOf: URL(filePath: path + "-wal")), as: UTF8.self)) ?? "")
         for word in ["secret-router", "Secret phone", "Secret home"] { #expect(!raw.contains(word)) }
 
         let second = archive(session: Int64(now * 1000))
         // The whole of the day each time, so saving it again does not add to it.
-        second.save([Seen(.device, "Router=secret-router", "New one")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 150, up: 20)], last: now)], at: now + 1)
+        second.save([Seen(.device, "Router=secret-router", "New one")], forgotten: [Seen(.protection, "", "system")], [.init(id: "secret-router", title: "Wi-Fi", name: "Secret home", limit: 5e9, told: "2026-12 80", days: [Self.day(now): Usage(down: 150, up: 20)], last: now)], at: now + 1)
         let memory = await withCheckedContinuation { c in second.recall { c.resume(returning: $0) } }
         // What this run has seen itself is not old.
         #expect(memory.seen.map(\.seen.value) == ["Secret phone"])

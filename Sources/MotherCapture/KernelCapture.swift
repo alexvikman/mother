@@ -11,8 +11,6 @@ public struct KernelCapture {
     private let engine: PacketEngine
     private let system = SystemSockets()
     private var merge = SocketMerge()
-    /// Programs with sockets that only the helper can see.
-    public private(set) var systemPrograms: Set<String> = []
     private var access = PacketAccess(), lookedAtAccess = -Double.infinity
     /// Programs that read or send packets straight through the network card, also those that have stopped. Nil when the kernel does not say.
     public var packetReaders: [PacketReader]? { access.all }
@@ -47,7 +45,6 @@ public struct KernelCapture {
         // The helper is asked when it is known to let this Mother in.
         if case .reading = engine.state { system.start(now) } else { system.stop() }
         let sockets = merge.take(statistics.poll(), system.poll(now), time: now)
-        for r in sockets.readings where r.isSystem && !r.path.isEmpty && systemPrograms.count < 5000 { systemPrograms.insert(r.path) }
         if now - lookedAtAccess > 0.9 {
             lookedAtAccess = now
             access.look(Date().timeIntervalSince1970)
