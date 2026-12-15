@@ -26,7 +26,9 @@ public final class ProgramInspector {
         f.user = process.user
         let procBytes = Self.procArgs(of: pid)
         f.script = procBytes.map { Self.script(of: path, in: $0) } ?? ""
-        f.injectedBy = procBytes.map { Self.injectedVariables(in: $0) } ?? []
+        let parentPath = process.parent > 0 ? ProcessNames.path(of: process.parent) : nil
+        let rawInjected = procBytes.map { Self.injectedVariables(in: $0) } ?? []
+        f.injectedBy = Self.isSelfElectronHelper(path: path, parentPath: parentPath, variables: rawInjected) ? [] : rawInjected
         var next = process.parent
         while next > 0, f.ancestors.count < 8, let p = Self.process(next) {
             f.ancestors.append(next == 1 ? "launchd" : ProcessNames.path(of: next).map(ProcessNames.program) ?? p.name)
@@ -199,6 +201,20 @@ public final class ProgramInspector {
             if name.hasPrefix("DYLD_") || injectionVariables.contains(name) { found.insert(name) }
         }
         return found.sorted()
+    }
+
+    /// Electron apps routinely spawn their own bundled Helper with `ELECTRON_RUN_AS_NODE` for background workers.
+    /// Only exempt that when the direct parent is inside the same outer `.app` bundle and no other injection variable is set.
+    static func isSelfElectronHelper(path: String, parentPath: String?, variables: [String]) -> Bool {
+        guard variables == ["ELECTRON_RUN_AS_NODE"], let parentPath,
+              let bundle = outerAppBundle(of: path), bundle == outerAppBundle(of: parentPath),
+              path.contains(".app/Contents/Frameworks/") else { return false }
+        return true
+    }
+
+    private static func outerAppBundle(of path: String) -> String? {
+        guard let range = path.range(of: ".app/") else { return nil }
+        return String(path[..<range.upperBound])
     }
 
     /// The count of arguments, the program, zeroes, and then the arguments with a zero after each.

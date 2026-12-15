@@ -67,6 +67,15 @@ import Testing
         let injected = ProgramInspector.injectedVariables(in: buf)
         #expect(injected == ["DYLD_INSERT_LIBRARIES", "NODE_OPTIONS"])
 
+        // Electron app spawning its own bundled Helper with only ELECTRON_RUN_AS_NODE is normal,
+        // while an external parent or extra variables must still be flagged.
+        let helper = "/Applications/Example.app/Contents/Frameworks/Example Helper.app/Contents/MacOS/Example Helper"
+        let mainApp = "/Applications/Example.app/Contents/MacOS/Example"
+        #expect(ProgramInspector.isSelfElectronHelper(path: helper, parentPath: mainApp, variables: ["ELECTRON_RUN_AS_NODE"]))
+        #expect(!ProgramInspector.isSelfElectronHelper(path: helper, parentPath: "/bin/zsh", variables: ["ELECTRON_RUN_AS_NODE"]))
+        #expect(!ProgramInspector.isSelfElectronHelper(path: helper, parentPath: mainApp, variables: ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS"]))
+        #expect(!ProgramInspector.isSelfElectronHelper(path: mainApp, parentPath: mainApp, variables: ["ELECTRON_RUN_AS_NODE"]))
+
         var tracker = ConnectionTracker(step: 1)
         tracker.date = 1_000_000
         tracker.handle(.opened(Flow(id: 1, app: "TrustedApp", pid: 42, host: "api.example.com", ip: "9.9.9.9", path: "/Applications/TrustedApp")))
