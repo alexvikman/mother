@@ -280,7 +280,7 @@ This keeps out programs that go through your files. It does not stop malware tha
 
 ## Ask an AI assistant about the traffic
 
-Mother has an MCP server, so that Claude, Codex and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of any other program. **Settings** has the commands ready to copy, with the path to your copy of Mother. Start a new session with the assistant afterwards.
+Mother has an MCP server, so that Claude, Codex, Antigravity and other AI assistants can look at the traffic and answer questions such as "do you see any sign of a back door?" or "what does Dropbox talk to?". You add it yourself if you want it: Mother never changes the settings of any other program. **Settings** has the commands ready to copy, with the path to your copy of Mother. Start a new session with the assistant afterwards.
 
 ### Claude
 
@@ -310,6 +310,18 @@ Codex in the terminal, the ChatGPT app and the extension for editors share the s
 [mcp_servers.mother]
 command = "/path/to/Mother.app/Contents/MacOS/Mother"
 args = ["--mcp"]
+```
+
+### Antigravity
+
+```bash
+agy mcp add mother -- /Applications/Mother.app/Contents/MacOS/Mother --mcp
+```
+
+The Antigravity app, IDE and CLI share the same settings. Without the `agy` command, add this under `mcpServers` in `~/.gemini/config/mcp_config.json` (or open it from **Plugins → Installed → MCP Servers** in the app), with the full path:
+
+```json
+"mother": { "command": "/path/to/Mother.app/Contents/MacOS/Mother", "args": ["--mcp"] }
 ```
 
 ### Others
@@ -347,7 +359,7 @@ There are also questions ready to ask, which Claude Code shows as commands such 
 
 **An assistant can look and suggest, but not change anything.** When it suggests a rule, Mother asks you in its window. Mother writes the question from what the rule does, and tells what it would have done so far. Only names of apps and sites come from the assistant, in quotation marks, so that it cannot say one thing and do another. It is asked one at a time, and after three times no Mother takes no more suggestions in that session. Assistants cannot change or take away rules, trace routes or change settings.
 
-**Mother asks before anyone gets to know anything.** The first time that a program asks, a question with its name and who signed it comes up in Mother's window, and nothing is given out until you have allowed it. A yes lasts until the program that asked has ended, such as one session of Claude Code or Codex, and is not saved. The next session has to ask again. Settings shows those that are running, when they last asked, and lets you take a yes back.
+**Mother asks before anyone gets to know anything.** The first time that a program asks, a question with its name and who signed it comes up in Mother's window, and nothing is given out until you have allowed it. A yes lasts until the program that asked has ended, such as one session of Claude Code, Codex or Antigravity, and is not saved. The next session has to ask again. Settings shows those that are running, when they last asked, and lets you take a yes back.
 
 Only programs with a developer's signature and the hardened runtime can be let in. Scripts run by Python, Node or a shell are not, as anyone can change them, and neither is a program that was started with one of the known settings that make it run code from elsewhere. Questions and answers are encrypted with Mother's key on their way between its own processes, so that no other program can listen in or answer in Mother's place.
 

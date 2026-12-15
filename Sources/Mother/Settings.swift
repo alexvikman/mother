@@ -300,10 +300,29 @@ m.keyStatus = "For URLhaus and ThreatFox."
 
     /// Those with a command that adds an MCP server. Others are told how in the README.
     enum Assistant: CaseIterable {
-        case claude, codex
-        var name: String { self == .claude ? "Claude Code" : "Codex" }
+        case claude, codex, antigravity
+        var name: String {
+            switch self {
+            case .claude: "Claude Code"
+            case .codex: "Codex"
+            case .antigravity: "Antigravity"
+            }
+        }
         /// Claude Code does not replace one that is there already, such as a copy of Mother that has been moved.
-        var start: String { self == .claude ? "claude mcp remove --scope user mother >/dev/null 2>&1; claude mcp add --scope user mother" : "codex mcp add mother" }
+        var start: String {
+            switch self {
+            case .claude: "claude mcp remove --scope user mother >/dev/null 2>&1; claude mcp add --scope user mother"
+            case .codex: "codex mcp add mother"
+            case .antigravity: "agy mcp add mother"
+            }
+        }
+        var note: String {
+            switch self {
+            case .claude: "Run the command in Terminal. Mother never adds itself to other programs."
+            case .codex: "Also for the ChatGPT app, which uses the same settings."
+            case .antigravity: "Also for the Antigravity app and IDE, which share the same settings."
+            }
+        }
     }
     static func command(_ assistant: Assistant) -> String {
         let path = Bundle.main.executablePath ?? "/Applications/Mother.app/Contents/MacOS/Mother"
@@ -496,7 +515,7 @@ struct SettingsView: View {
                     Button(model.copied == assistant ? "Copied" : "Copy Command") { model.copyCommand(assistant) }
                 } label: {
                     Text("Add Mother to \(assistant.name)")
-                    Text(assistant == .claude ? "Run the command in Terminal. Mother never adds itself to other programs." : "Also for the ChatGPT app, which uses the same settings.")
+                    Text(assistant.note)
                 }
             }
         } header: { Text("AI assistants") } footer: {
