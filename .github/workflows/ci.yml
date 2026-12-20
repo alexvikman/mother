@@ -195,11 +195,12 @@ jobs:
         env:
           MOTHER_NIGHTLY_COMMIT: ${{ github.sha }}
         run: |
+          short="${MOTHER_NIGHTLY_COMMIT::7}"
           scripts/update-addresses.sh
           scripts/bundle.sh
           codesign --verify --deep --strict build/Mother.app
           mkdir dist
-          ditto -c -k --keepParent build/Mother.app dist/Mother-nightly.zip
+          ditto -c -k --keepParent build/Mother.app "dist/Mother-nightly-${short}.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.gate.outputs.publish == 'true'
@@ -242,7 +243,7 @@ jobs:
           build_date="$(date -u +%Y-%m-%d)"
           before="$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)"
           {
-            echo "Automatic nightly build of \`main\` at \`$short\` ($build_date, run $RUN_NUMBER). Replaced on every push to \`main\`."
+            echo "Automatic nightly build of \`main\` at \`$short\` ($build_date, run $RUN_NUMBER). Published as an immutable pre-release on every push to \`main\`."
             echo
             if [ -n "$before" ]; then
               echo "## Changes since $before"
@@ -254,7 +255,7 @@ jobs:
             echo
             echo "## Install"
             echo
-            echo "1. Download \`Mother-nightly.zip\`, unzip it, and move \`Mother.app\` to \`/Applications\`."
+            echo "1. Download \`Mother-nightly-${short}.zip\`, unzip it, and move \`Mother.app\` to \`/Applications\`."
             echo "2. Nightly builds are ad-hoc signed: on first launch, open **System Settings → Privacy & Security** and choose **Open Anyway**."
             echo "3. Already have Mother? Open **Settings → General → Updates** and switch **Release channel** to **Nightly** (or back to **Stable** at any time)."
             echo
@@ -262,7 +263,7 @@ jobs:
             echo
             echo "\`\`\`bash"
             echo "shasum -a 256 -c --ignore-missing SHA256SUMS"
-            echo "gh attestation verify Mother-nightly.zip -R $GITHUB_REPOSITORY"
+            echo "gh attestation verify Mother-nightly-${short}.zip -R $GITHUB_REPOSITORY"
             echo "\`\`\`"
           } > dist/RELEASE_NOTES.md
           cat dist/RELEASE_NOTES.md
@@ -286,7 +287,7 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS
 
-      - name: Publish rolling nightly pre-release
+      - name: Publish immutable nightly pre-release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -294,26 +295,34 @@ jobs:
         run: |
           short="${SHA::7}"
           build_date="$(date -u +%Y-%m-%d)"
-          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            if gh api "repos/${GH_REPO}/git/refs/tags/nightly" >/dev/null 2>&1; then
-              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
-            else
-              gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/nightly" -f sha="$SHA" >/dev/null
-            fi
-            gh release upload nightly --repo "$GH_REPO" --clobber dist/*
-            gh release edit nightly \
-              --repo "$GH_REPO" \
-              --tag nightly \
-              --target "$SHA" \
-              --draft=false \
-              --prerelease \
-              --title "Nightly ${build_date} (${short})" \
-              --notes-file dist/RELEASE_NOTES.md
-          else
-            gh release create nightly dist/* \
-              --repo "$GH_REPO" \
-              --target "$SHA" \
-              --prerelease \
-              --title "Nightly ${build_date} (${short})" \
-              --notes-file dist/RELEASE_NOTES.md
-          fi
+          tag_stamp="$(date -u +%Y%m%d-%H%M%S)"
+          tag="nightly-${tag_stamp}-${short}"
+          gh release create "$tag" dist/* \
+            --repo "$GH_REPO" \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly ${build_date} (${short})" \
+            --notes-file dist/RELEASE_NOTES.md
+
+          # Prune any legacy single `nightly` pre-release once a versioned nightly is published.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true and .tag_name == "nightly") | "\(.id)\t\(.tag_name)"' \
+            | while IFS=$'\t' read -r rel_id old_tag; do
+                [ -n "$rel_id" ] || continue
+                echo "Pruning legacy nightly release ${old_tag} (id ${rel_id})..."
+                gh api -X DELETE "repos/${GH_REPO}/releases/${rel_id}" || true
+                gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${old_tag}" || true
+              done
+
+          # Keep the newly published nightly plus 1 previous nightly so in-flight downloads do not 404.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true and (.tag_name | startswith("nightly-"))) | "\(.tag_name)\t\(.id)"' \
+            | LC_ALL=C sort -r \
+            | awk -v current="$tag" '$1 != current' \
+            | tail -n +2 \
+            | while IFS=$'\t' read -r old_tag rel_id; do
+                [ -n "$rel_id" ] || continue
+                echo "Pruning old nightly release ${old_tag} (id ${rel_id})..."
+                gh api -X DELETE "repos/${GH_REPO}/releases/${rel_id}" || true
+                gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${old_tag}" || true
+              done

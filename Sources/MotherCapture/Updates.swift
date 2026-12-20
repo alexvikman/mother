@@ -39,15 +39,21 @@ public enum Updates {
 
     public struct Release: Sendable, Equatable {
         public let version: String
-        /// Release tag on GitHub (`v0.2.0` or `nightly`).
+        /// Release tag on GitHub (`v0.2.0` or `nightly-20261220-125530-a1b2c3d`).
         public let tag: String
-        /// Short 7-char commit SHA for rolling nightly builds; nil for stable releases.
+        /// Short 7-char commit SHA for nightly builds; nil for stable releases.
         public let nightlyCommit: String?
         /// What has changed, in Markdown.
         public let notes: String
         let checksum: String
         public var isNightly: Bool { nightlyCommit != nil }
-        var archiveName: String { isNightly ? "Mother-nightly.zip" : Updates.archive(version) }
+        var archiveName: String {
+            if let nightlyCommit {
+                tag == "nightly" ? "Mother-nightly.zip" : Updates.nightlyArchive(nightlyCommit)
+            } else {
+                Updates.archive(version)
+            }
+        }
 
         public init(version: String, notes: String, checksum: String, tag: String? = nil, nightlyCommit: String? = nil) {
             self.version = version
@@ -82,6 +88,7 @@ public enum Updates {
     }
 
     static func archive(_ version: String) -> String { "Mother-\(version).zip" }
+    static func nightlyArchive(_ commit: String) -> String { "Mother-nightly-\(commit).zip" }
     private static func file(_ name: String, tag: String) -> URL {
         URL(string: "https://github.com/\(repository)/releases/download/\(tag)/\(name)")!
     }
@@ -94,6 +101,22 @@ public enum Updates {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.count >= 7, s.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }) else { return nil }
         return String(s.prefix(7)).lowercased()
+    }
+
+    /// Parses an immutable nightly tag (`nightly-YYYYMMDD-HHMMSS-<sha>`) or legacy `nightly` tag into
+    /// a deterministic lexicographical sort key and 7-char lowercase commit SHA.
+    static func nightlyTag(_ tag: String, targetCommitish: String?) -> (order: String, commit: String)? {
+        if tag == "nightly" {
+            guard let commit = shortSHA(targetCommitish) else { return nil }
+            return ("0", commit)
+        }
+        guard tag.hasPrefix("nightly-") else { return nil }
+        let parts = tag.dropFirst("nightly-".count).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 8, parts[0].utf8.allSatisfy({ (48...57).contains($0) }),
+              parts[1].count == 6, parts[1].utf8.allSatisfy({ (48...57).contains($0) }),
+              let commit = shortSHA(String(parts[2])) else { return nil }
+        return ("1-\(parts[0])-\(parts[1])", commit)
     }
 
     // MARK: - Looking
@@ -124,11 +147,20 @@ public enum Updates {
             guard let newestStable, runningNightly != nil || isNewer(newestStable, than: current) else { return nil }
             chosen = (newestStable, "v\(newestStable)", nil, archive(newestStable), namespace, keys)
         case .nightly:
-            // Always track the rolling `nightly` release regardless of `published_at`; only fall back
-            // to the latest stable release if no published `nightly` release exists at all.
-            if let nightlyEntry = entries.first(where: { $0.draft != true && $0.tag_name == "nightly" }) {
-                guard let avail = shortSHA(nightlyEntry.target_commitish), avail != runningNightly else { return nil }
-                chosen = ("nightly-\(avail)", "nightly", avail, "Mother-nightly.zip", nightlyNamespace, nightlyKeys)
+            // Always track the newest published nightly pre-release (ordered deterministically by tag
+            // timestamp, never by `published_at`); only fall back to the latest stable release if no
+            // published nightly release exists at all.
+            let nightlyEntries = entries.filter { $0.draft != true && ($0.tag_name == "nightly" || $0.tag_name.hasPrefix("nightly-")) }
+            if !nightlyEntries.isEmpty {
+                let newestNightly = nightlyEntries
+                    .compactMap { entry -> (tag: String, order: String, commit: String)? in
+                        guard let parsed = nightlyTag(entry.tag_name, targetCommitish: entry.target_commitish) else { return nil }
+                        return (entry.tag_name, parsed.order, parsed.commit)
+                    }
+                    .max(by: { $0.order < $1.order })
+                guard let newestNightly, newestNightly.commit != runningNightly else { return nil }
+                let zipName = newestNightly.tag == "nightly" ? "Mother-nightly.zip" : nightlyArchive(newestNightly.commit)
+                chosen = ("nightly-\(newestNightly.commit)", newestNightly.tag, newestNightly.commit, zipName, nightlyNamespace, nightlyKeys)
             } else if let newestStable, isNewer(newestStable, than: current) {
                 guard !keys.isEmpty else {
                     throw Problem("This copy of Mother was built without a key to check releases with, so it cannot be updated from here.")
