@@ -34,6 +34,14 @@ enum Preferences {
         get { UserDefaults.standard.object(forKey: "LooksForUpdates") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "LooksForUpdates") }
     }
+    /// Release channel: Stable (`vX.Y.Z`) or rolling Nightly builds from `main`.
+    static var updateChannel: Updates.Channel {
+        get {
+            if let saved = UserDefaults.standard.string(forKey: "UpdateChannel").flatMap(Updates.Channel.init(rawValue:)) { return saved }
+            return Updates.nightlyCommit != nil ? .nightly : .stable
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "UpdateChannel") }
+    }
     /// Which lists of trackers and harmful sites to fetch, by their id.
     static var lists: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: "Lists") ?? []) }
@@ -87,6 +95,7 @@ final class SettingsModel: ObservableObject {
     @Published var version = ""
     @Published var updates = ""
     @Published var looksForUpdates = true
+    @Published var updateChannel = Updates.Channel.stable
     @Published var hasUpdate = false
     @Published var canLook = false
     @Published var topics: Set<Notifier.Topic> = Set(Notifier.Topic.allCases)
@@ -155,9 +164,10 @@ m.keyStatus = "For URLhaus and ThreatFox."
             set(\.helper, words)
         }
         if let updater {
-            set(\.version, Updates.current ?? "")
+            set(\.version, Updates.currentLabel ?? Updates.current ?? "")
             set(\.updates, updater.status)
             set(\.looksForUpdates, Preferences.looksForUpdates)
+            set(\.updateChannel, Preferences.updateChannel)
             if case .found = updater.state { set(\.hasUpdate, true) } else { set(\.hasUpdate, false) }
             switch updater.state { case .looking, .installing: set(\.canLook, false); default: set(\.canLook, Updater.canLook) }
         }
@@ -217,6 +227,12 @@ m.keyStatus = "For URLhaus and ThreatFox."
     func wear(_ theme: Theme) { onTheme?(theme); refresh() }
     func stayOpen(_ on: Bool) { Preferences.staysOpen = on; refresh() }
     func lookForUpdates(_ on: Bool) { Preferences.looksForUpdates = on; refresh() }
+    func chooseChannel(_ channel: Updates.Channel) {
+        guard channel != updateChannel else { return }
+        if isSample { updateChannel = channel; return }
+        updater?.switchChannel(to: channel) { [weak self] in self?.refresh() }
+        refresh()
+    }
     func notify(_ topic: Notifier.Topic, _ on: Bool) { topic.isOn = on; refresh() }
     func tellOfAbsence(_ on: Bool) { Preferences.tellsOfAbsence = on; refresh() }
     func showRules() { onRules?() }
@@ -384,6 +400,14 @@ struct SettingsView: View {
                 } label: {
                     Text("Mother \(model.version)")
                     Text(model.updates)
+                }
+                Picker(selection: Binding { model.updateChannel } set: { model.chooseChannel($0) }) {
+                    ForEach(Updates.Channel.allCases, id: \.self) { Text($0.title).tag($0) }
+                } label: {
+                    Text("Release channel")
+                    Text(model.updateChannel == .nightly
+                        ? "Automatic builds from main, signed with a separate nightly key. Switch back to Stable any time."
+                        : "Signed releases reviewed and approved before publishing.")
                 }
                 Toggle(isOn: Binding { model.looksForUpdates } set: { model.lookForUpdates($0) }) {
                     Text("Check for updates")

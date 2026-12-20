@@ -44,6 +44,15 @@ VERSION="$(cat VERSION)"
 ID=io.github.alexvikman.mother
 # Tells builds of the same version apart.
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+NIGHTLY_PLIST=""
+if [ -n "${MOTHER_NIGHTLY_COMMIT:-}" ]; then
+  NIGHTLY_SHORT="$(printf '%s' "$MOTHER_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+  if ! printf '%s' "$NIGHTLY_SHORT" | grep -qxE '[0-9a-f]{7}'; then
+    echo "MOTHER_NIGHTLY_COMMIT must be a hex commit SHA, got: $MOTHER_NIGHTLY_COMMIT" >&2
+    exit 1
+  fi
+  NIGHTLY_PLIST="  <key>MotherNightlyCommit</key><string>$NIGHTLY_SHORT</string>"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,7 +63,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$BUILD</string>
-  <key>CFBundleDevelopmentRegion</key><string>en</string>
+${NIGHTLY_PLIST:+$NIGHTLY_PLIST
+}  <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHumanReadableCopyright</key><string>$(sed -n 's/^Copyright (c)/Copyright ©/p' LICENSE). MIT License.</string>

@@ -19,20 +19,24 @@ final class Updater {
 
     init(window: @escaping () -> NSWindow?, isBusy: @escaping () -> String?) { self.window = window; self.isBusy = isBusy }
 
-    static var canLook: Bool { Updates.canCheck && Updates.current != nil }
+    static var canLook: Bool { Updates.canCheck(for: Preferences.updateChannel) && Updates.current != nil }
 
     /// A version that the user has not said no to.
     var waiting: String? { if case .found(let release) = state, release.version != Preferences.skippedVersion { release.version } else { nil } }
 
     /// What the settings say.
     var status: String {
-        if !Updates.canCheck { return "This copy was built without a key to check new versions with." }
+        if !Updates.canCheck(for: Preferences.updateChannel) {
+            return Preferences.updateChannel == .nightly
+                ? "This copy was built without a nightly signing key."
+                : "This copy was built without a key to check new versions with."
+        }
         if Updates.current == nil { return "Only Mother.app can be updated." }
         if let problem { return problem }
         return switch state {
         case .idle: Preferences.lastLook.map(Self.when) ?? "Not checked yet."
         case .looking: "Checking for updates…"
-        case .latest: "This is the latest version. " + (Preferences.lastLook.map(Self.when) ?? "")
+        case .latest: "This is the latest \(Preferences.updateChannel.title.lowercased()) version. " + (Preferences.lastLook.map(Self.when) ?? "")
         case .found(let release): "Mother \(release.version) is available."
         case .installing(let version): "Installing Mother \(version)…"
         }
@@ -43,7 +47,7 @@ final class Updater {
     /// The version that has just been installed, the first time it starts.
     static func justInstalled() -> String? {
         defer { Preferences.installingVersion = nil }
-        return Preferences.installingVersion.flatMap { $0 == Updates.current ? $0 : nil }
+        return Preferences.installingVersion.flatMap { $0 == Updates.currentLabel ? $0 : nil }
     }
 
     // MARK: - Looking
@@ -66,19 +70,32 @@ final class Updater {
     func look(then: (() -> Void)? = nil) {
         guard Self.canLook, let current = Updates.current else { return }
         switch state { case .looking, .installing: return; default: break }
-        let before = state
+        let before = state, channel = Preferences.updateChannel
         change(.looking)
         work = Task {
             do {
-                let release = try await Updates.look(current: current)
+                let release = try await Updates.look(current: current, currentNightlyCommit: Updates.nightlyCommit, channel: channel)
+                guard !Task.isCancelled, Preferences.updateChannel == channel else { return }
                 Preferences.lastLook = Date()
                 change(release.map(State.found) ?? .latest)
             } catch {
+                guard !Task.isCancelled, Preferences.updateChannel == channel else { return }
                 // What was found before is still there.
                 change(before == .latest ? .idle : before, error.localizedDescription)
             }
             then?()
         }
+    }
+
+    /// Switches between Stable and Nightly channels and checks immediately.
+    func switchChannel(to channel: Updates.Channel, then: (() -> Void)? = nil) {
+        if case .installing = state { return }
+        Preferences.updateChannel = channel
+        Preferences.skippedVersion = nil
+        work?.cancel()
+        work = nil
+        change(.idle)
+        if Self.canLook { look(then: then) } else { then?() }
     }
 
     private func change(_ new: State, _ reason: String? = nil) {
@@ -94,7 +111,7 @@ final class Updater {
             guard let self else { return }
             if let problem { tell("Mother could not check for updates", problem) }
             else if case .found = state { offer() }
-            else { tell("Mother is up to date", "Mother \(Updates.current ?? "") is the latest version.") }
+            else { tell("Mother is up to date", "Mother \(Updates.currentLabel ?? "") is the latest \(Preferences.updateChannel.title.lowercased()) version.") }
         }
     }
 
@@ -111,10 +128,10 @@ final class Updater {
     /// Asks whether to install what was found.
     func offer() {
         guard case .found(let release) = state, let window = window() else { return }
-        let obstacle = Updates.obstacle(Bundle.main.bundleURL), alert = Self.question(release, current: Updates.current ?? "", obstacle: obstacle)
+        let obstacle = Updates.obstacle(Bundle.main.bundleURL), alert = Self.question(release, current: Updates.currentLabel ?? "", obstacle: obstacle)
         alert.beginSheetModal(for: window) { [weak self] answer in
             switch answer {
-            case .alertFirstButtonReturn: if obstacle == nil { self?.install(release) } else { NSWorkspace.shared.open(Updates.page(release.version)) }
+            case .alertFirstButtonReturn: if obstacle == nil { self?.install(release) } else { NSWorkspace.shared.open(Updates.page(release)) }
             case .alertThirdButtonReturn: Preferences.skippedVersion = release.version; self?.onChange?()
             default: break
             }
@@ -124,8 +141,10 @@ final class Updater {
     static func question(_ release: Updates.Release, current: String, obstacle: String?) -> NSAlert {
         let alert = NSAlert(), notes = plain(release.notes)
         alert.messageText = "Mother \(release.version) is available"
-        alert.informativeText = "You have Mother \(current)." + (notes.isEmpty ? "" : "\n\n\(notes)") + "\n\n"
-            + (obstacle ?? "Mother opens again by itself. If the helper is new too, macOS asks for an administrator’s password. Without the helper, macOS asks if the new version may use the key “Mother history”: choose Always Allow.")
+        let helperNote = release.isNightly
+            ? "Mother opens again by itself. Nightly builds use a separate signing key, so macOS may ask for an administrator’s password to reconnect the helper."
+            : "Mother opens again by itself. If the helper is new too, macOS asks for an administrator’s password. Without the helper, macOS asks if the new version may use the key “Mother history”: choose Always Allow."
+        alert.informativeText = "You have Mother \(current)." + (notes.isEmpty ? "" : "\n\n\(notes)") + "\n\n" + (obstacle ?? helperNote)
         alert.addButton(withTitle: obstacle == nil ? "Install" : "Show Release")
         alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
         alert.addButton(withTitle: "Skip This Version")

@@ -172,8 +172,8 @@ jobs:
           (cd dist && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS && cat SHA256SUMS)
           ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n mother-release dist/SHA256SUMS
           rm -f "$RUNNER_TEMP/key"
-          # With the keys that this very version trusts, or it could never be updated from.
-          grep -oE '"ssh-ed25519 [A-Za-z0-9+/=]+[^"]*"' Sources/MotherCapture/Updates.swift | tr -d '"' | sed 's/^/mother-release /' > "$RUNNER_TEMP/signers"
+          # With the release keys that this very version trusts, or it could never be updated from.
+          awk '/static let keys: \[String\]/,/^[[:space:]]*\]/' Sources/MotherCapture/Updates.swift | grep -oE '"ssh-ed25519 [A-Za-z0-9+/=]+[^"]*"' | tr -d '"' | sed 's/^/mother-release /' > "$RUNNER_TEMP/signers"
           ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I mother-release -n mother-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
           ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I mother-release -n mother-fingerprint -s dist/FINGERPRINT.sig < dist/FINGERPRINT
 

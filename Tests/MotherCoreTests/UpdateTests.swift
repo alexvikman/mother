@@ -35,12 +35,13 @@ import Testing
         }
 
         /// A small app that can be told from others by what is in it.
-        func app(_ place: String, version: String, says: String, identifier: String = "local.mother.test", needs: String = "15.0") throws -> URL {
+        func app(_ place: String, version: String, says: String, identifier: String = "local.mother.test", needs: String = "15.0", nightlyCommit: String? = nil) throws -> URL {
             let app = folder.appending(path: "\(place)/Mother.app"), program = app.appending(path: "Contents/MacOS/Mother")
             try FileManager.default.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
             try "#!/bin/sh\necho \(says)\n".write(to: program, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
-            let facts = ["CFBundleExecutable": "Mother", "CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version, "LSMinimumSystemVersion": needs]
+            var facts = ["CFBundleExecutable": "Mother", "CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version, "LSMinimumSystemVersion": needs]
+            if let nightlyCommit { facts["MotherNightlyCommit"] = nightlyCommit }
             try PropertyListSerialization.data(fromPropertyList: facts, format: .xml, options: 0).write(to: app.appending(path: "Contents/Info.plist"))
             try #require(try run("/usr/bin/codesign", ["--force", "--sign", "-", app.path]) == 0)
             return app
@@ -93,7 +94,10 @@ import Testing
     }
 
     @Test func builtInKeysCanBeRead() {
+        #expect(!Updates.keys.isEmpty && !Updates.nightlyKeys.isEmpty)
         for key in Updates.keys { #expect(SSHSignature.key(line: key) != nil, "\(key)") }
+        for key in Updates.nightlyKeys { #expect(SSHSignature.key(line: key) != nil, "\(key)") }
+        #expect(Set(Updates.keys).isDisjoint(with: Set(Updates.nightlyKeys)), "Stable and nightly signing keys must stay separate")
     }
 
     @Test func findsTheNewestRelease() async throws {
@@ -168,5 +172,63 @@ import Testing
         #expect(wait(403, ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "900"]) == "a minute", "The clocks may differ")
         #expect(wait(429, ["retry-after": "120"]) == "2 minutes")
         #expect(wait(403, ["x-ratelimit-remaining": "12"]) == nil && wait(403, [:]) == nil && wait(200, ["retry-after": "120"]) == nil)
+    }
+
+    @Test func findsNightlyAndSwitchesChannels() async throws {
+        let shop = try Workshop(), stableKey = try shop.key("stable"), nightlyKey = try shop.key("nightly")
+        let stableFiles = ["Mother-0.10.0.zip": Data("stable-app".utf8), "RELEASE_NOTES.md": Data("- Stable".utf8)]
+        let stableSums = Self.sums(stableFiles), stableSig = try shop.sign(stableSums, with: "stable", for: Updates.namespace)
+        let nightlyFiles = ["Mother-nightly.zip": Data("nightly-app".utf8), "RELEASE_NOTES.md": Data("- Nightly".utf8)]
+        let nightlySums = Self.sums(nightlyFiles), nightlySig = try shop.sign(nightlySums, with: "nightly", for: Updates.nightlyNamespace)
+
+        let feed = #"[{"tag_name":"v0.10.0","draft":false,"prerelease":false},{"tag_name":"nightly","target_commitish":"a1b2c3d4e5f60708090a0b0c0d0e0f1011121314","draft":false,"prerelease":true}]"#
+        let fetch: Updates.Fetch = { url, _, progress in
+            if url.host() == "api.github.com" { return Data(feed.utf8) }
+            let isNightlyURL = url.path.contains("/releases/download/nightly/")
+            let map = isNightlyURL
+                ? nightlyFiles.merging(["SHA256SUMS": nightlySums, "SHA256SUMS.sig": nightlySig]) { $1 }
+                : stableFiles.merging(["SHA256SUMS": stableSums, "SHA256SUMS.sig": stableSig]) { $1 }
+            guard let data = map[url.lastPathComponent] else { throw Updates.Problem("missing \(url.lastPathComponent)") }
+            progress(1)
+            return data
+        }
+
+        // On Stable channel, a stable build on 0.10.0 ignores nightly.
+        #expect(try await Updates.look(current: "0.10.0", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch) == nil)
+        // Switching to Nightly offers nightly-a1b2c3d verified with the nightly key.
+        let foundNightly = try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)
+        #expect(foundNightly == Updates.Release(version: "nightly-a1b2c3d", notes: "- Nightly", checksum: Updates.hex(Data("nightly-app".utf8)), tag: "nightly", nightlyCommit: "a1b2c3d"))
+        // Already on nightly-a1b2c3d -> up to date.
+        #expect(try await Updates.look(current: "0.10.0", currentNightlyCommit: "a1b2c3d", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch) == nil)
+        // Older nightly commit -> gets newer nightly.
+        #expect(try await Updates.look(current: "0.10.0", currentNightlyCommit: "0000000", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)?.version == "nightly-a1b2c3d")
+        // Switching from Nightly back to Stable offers the latest Stable release even when semver matches.
+        let backToStable = try await Updates.look(current: "0.10.0", currentNightlyCommit: "a1b2c3d", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)
+        #expect(backToStable?.version == "0.10.0" && backToStable?.isNightly == false)
+        // Nightly signed with the wrong key or missing nightlyKeys fails closed.
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [stableKey], fetch: fetch) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [], fetch: fetch) }
+    }
+
+    @Test func installsNightlyAndVerifiesNightlyCommit() async throws {
+        let shop = try Workshop(), app = try shop.app("Applications", version: "0.1.12", says: "stable")
+        func says() throws -> String { try String(contentsOf: app.appending(path: "Contents/MacOS/Mother"), encoding: .utf8) }
+        let good = try shop.app("good", version: "0.1.12", says: "nightly-good", nightlyCommit: "a1b2c3d")
+        let wrongCommit = try shop.app("wrong", version: "0.1.12", says: "nightly-wrong", nightlyCommit: "deadbee")
+        let noCommit = try shop.app("none", version: "0.1.12", says: "no-commit")
+
+        for bad in [wrongCommit, noCommit] {
+            let data = try shop.zip(bad)
+            let release = Updates.Release(version: "nightly-a1b2c3d", notes: "", checksum: Updates.hex(data), tag: "nightly", nightlyCommit: "a1b2c3d")
+            await #expect(throws: Updates.Problem.self) {
+                try await Updates.install(release, over: app, fetch: Self.github("", ["Mother-nightly.zip": data])) { _ in }
+            }
+            #expect(try says().contains("stable"))
+        }
+
+        let data = try shop.zip(good)
+        let release = Updates.Release(version: "nightly-a1b2c3d", notes: "", checksum: Updates.hex(data), tag: "nightly", nightlyCommit: "a1b2c3d")
+        try await Updates.install(release, over: app, fetch: Self.github("", ["Mother-nightly.zip": data])) { _ in }
+        #expect(try says().contains("nightly-good"))
     }
 }

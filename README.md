@@ -14,7 +14,7 @@ Needs macOS 15 and Apple silicon.
 
 ### Updates
 
-Mother asks GitHub for newer versions when it starts and once a day. It sends nothing about you or the Mac, not even which version or language you have, but GitHub sees your IP address as with any download. Turn it off in Settings. **Check for Updates…** in the Mother menu asks at once.
+Mother asks GitHub for newer versions when it starts and once a day. It sends nothing about you or the Mac, not even which version or language you have, but GitHub sees your IP address as with any download. Turn it off in Settings, or switch **Release channel** between **Stable** (reviewed releases) and **Nightly** (rolling builds from `main`, signed with a separate nightly key). **Check for Updates…** in the Mother menu asks at once.
 
 Nothing is installed until you say so. Mother then downloads the new version, checks it, takes its place and opens again. The helper lets it in, as its fingerprint is signed with the same key (`FINGERPRINT.sig`). Without the helper, macOS asks if the new version may use the key to the history: choose Always Allow.
 

@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 REPO=alexvikman/mother
 SOURCE=Sources/MotherCapture/Updates.swift
 
-if grep -q '"ssh-ed25519 [A-Za-z0-9+/=]' "$SOURCE"; then
+if awk '/static let keys: \[String\]/,/^[[:space:]]*\]/' "$SOURCE" | grep -q '"ssh-ed25519 [A-Za-z0-9+/=]'; then
   echo "There is a key already, and the copies of Mother in use trust no other. To change it, first release a version, signed" >&2
   echo "with the old key, that has both the old and the new public key in $SOURCE." >&2
   exit 1

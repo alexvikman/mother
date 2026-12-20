@@ -12,11 +12,21 @@ public enum Updates {
     static let keys: [String] = [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIvvKHsqsbCWaLe7zsG29PysIW8ftlMTr/s8ju3z7rRZ mother-release",
     ]
+    /// Separate Ed25519 keys for rolling nightly builds from `main`. Kept distinct from `keys` so CI nightly credentials can never forge a stable release.
+    static let nightlyKeys: [String] = [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAuuIwPnVbvXaLbWjBzrYoS90nzJlomDS5KSHb6zDZyL mother-nightly",
+    ]
     /// What the signature is for, so that one made for something else does not count (`ssh-keygen -n`).
     static let namespace = "mother-release"
+    static let nightlyNamespace = "mother-nightly"
     static let repository = "alexvikman/mother"
     /// How large the files may be, as they are read before anything vouches for them.
     private static let mostText = 2_000_000, mostArchive = 200_000_000
+
+    public enum Channel: String, Sendable, CaseIterable {
+        case stable, nightly
+        public var title: String { self == .nightly ? "Nightly" : "Stable" }
+    }
 
     public struct Problem: LocalizedError, Equatable {
         public let text: String
@@ -29,9 +39,23 @@ public enum Updates {
 
     public struct Release: Sendable, Equatable {
         public let version: String
+        /// Release tag on GitHub (`v0.2.0` or `nightly`).
+        public let tag: String
+        /// Short 7-char commit SHA for rolling nightly builds; nil for stable releases.
+        public let nightlyCommit: String?
         /// What has changed, in Markdown.
         public let notes: String
         let checksum: String
+        public var isNightly: Bool { nightlyCommit != nil }
+        var archiveName: String { isNightly ? "Mother-nightly.zip" : Updates.archive(version) }
+
+        public init(version: String, notes: String, checksum: String, tag: String? = nil, nightlyCommit: String? = nil) {
+            self.version = version
+            self.tag = tag ?? (nightlyCommit != nil ? "nightly" : "v\(version)")
+            self.nightlyCommit = nightlyCommit
+            self.notes = notes
+            self.checksum = checksum
+        }
     }
 
     /// Fetches at most so many bytes, and tells how far it has come, from 0 to 1.
@@ -41,41 +65,88 @@ public enum Updates {
     public static var current: String? {
         Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String : nil
     }
+    /// Short 7-char commit SHA baked into CI nightly bundles; nil for stable or local builds.
+    public static var nightlyCommit: String? {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        return shortSHA(Bundle.main.object(forInfoDictionaryKey: "MotherNightlyCommit") as? String)
+    }
+    /// Display version of the running app (`0.1.12` or `nightly-a1b2c3d`).
+    public static var currentLabel: String? {
+        guard let current else { return nil }
+        return nightlyCommit.map { "nightly-\($0)" } ?? current
+    }
     /// Copies built before there was a key cannot tell a real release from a false one.
     public static var canCheck: Bool { !keys.isEmpty }
+    public static func canCheck(for channel: Channel) -> Bool {
+        channel == .nightly ? !nightlyKeys.isEmpty : !keys.isEmpty
+    }
 
     static func archive(_ version: String) -> String { "Mother-\(version).zip" }
-    private static func file(_ name: String, of version: String) -> URL {
-        URL(string: "https://github.com/\(repository)/releases/download/v\(version)/\(name)")!
+    private static func file(_ name: String, tag: String) -> URL {
+        URL(string: "https://github.com/\(repository)/releases/download/\(tag)/\(name)")!
     }
+    private static func file(_ name: String, of version: String) -> URL { file(name, tag: "v\(version)") }
     public static func page(_ version: String) -> URL { URL(string: "https://github.com/\(repository)/releases/tag/v\(version)")! }
+    public static func page(_ release: Release) -> URL { URL(string: "https://github.com/\(repository)/releases/tag/\(release.tag)")! }
+
+    static func shortSHA(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 7, s.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }) else { return nil }
+        return String(s.prefix(7)).lowercased()
+    }
 
     // MARK: - Looking
 
-    /// The newest release, if it is newer than this Mother.
-    public static func look(current: String) async throws -> Release? { try await look(current: current, keys: keys, fetch: Download.fetch) }
+    /// The newest release for `channel`, if it should be offered to this Mother.
+    public static func look(current: String, currentNightlyCommit: String? = nil, channel: Channel = .stable) async throws -> Release? {
+        try await look(current: current, currentNightlyCommit: currentNightlyCommit, channel: channel, keys: keys, nightlyKeys: nightlyKeys, fetch: Download.fetch)
+    }
 
-    static func look(current: String, keys: [String], fetch: Fetch) async throws -> Release? {
-        guard !keys.isEmpty else { throw Problem("This copy of Mother was built without a key to check releases with, so it cannot be updated from here.") }
-        struct Entry: Decodable { let tag_name: String, draft: Bool?, prerelease: Bool? }
+    static func look(current: String, currentNightlyCommit: String? = nil, channel: Channel = .stable, keys: [String] = keys, nightlyKeys: [String] = nightlyKeys, fetch: Fetch) async throws -> Release? {
+        let activeKeys = channel == .nightly ? nightlyKeys : keys
+        guard !activeKeys.isEmpty else {
+            throw Problem(channel == .nightly
+                ? "This copy of Mother was built without a nightly signing key, so nightly updates cannot be verified."
+                : "This copy of Mother was built without a key to check releases with, so it cannot be updated from here.")
+        }
+        struct Entry: Decodable { let tag_name: String, target_commitish: String?, draft: Bool?, prerelease: Bool? }
         let list = try await fetch(URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=50")!, mostText) { _ in }
         guard let entries = try? JSONDecoder().decode([Entry].self, from: list) else { throw Problem("GitHub gave an answer that Mother does not understand.") }
-        let versions = entries.filter { $0.draft != true && $0.prerelease != true }.compactMap { version(of: $0.tag_name) }
-        guard let newest = versions.max(by: { isNewer($1, than: $0) }), isNewer(newest, than: current) else { return nil }
 
-        let sums = try await fetch(file("SHA256SUMS", of: newest), mostText) { _ in }
-        let signature = try await fetch(file("SHA256SUMS.sig", of: newest), mostText) { _ in }
-        guard SSHSignature.isValid(String(decoding: signature, as: UTF8.self), for: sums, namespace: namespace, keys: keys) else {
-            throw Problem("Mother \(newest) is not signed with Mother’s key, so it will not be installed.")
+        let runningNightly = shortSHA(currentNightlyCommit)
+        let stableVersions = entries.filter { $0.draft != true && $0.prerelease != true }.compactMap { version(of: $0.tag_name) }
+        let newestStable = stableVersions.max(by: { isNewer($1, than: $0) })
+
+        let chosen: (version: String, tag: String, nightlyCommit: String?, archive: String, namespace: String, verifyKeys: [String])
+        switch channel {
+        case .stable:
+            guard let newestStable, runningNightly != nil || isNewer(newestStable, than: current) else { return nil }
+            chosen = (newestStable, "v\(newestStable)", nil, archive(newestStable), namespace, keys)
+        case .nightly:
+            let nightlyEntry = entries.first { $0.draft != true && $0.tag_name == "nightly" }
+            if let nightlyEntry, let avail = shortSHA(nightlyEntry.target_commitish), avail != runningNightly {
+                chosen = ("nightly-\(avail)", "nightly", avail, "Mother-nightly.zip", nightlyNamespace, nightlyKeys)
+            } else if runningNightly == nil, let newestStable, isNewer(newestStable, than: current), !keys.isEmpty {
+                chosen = (newestStable, "v\(newestStable)", nil, archive(newestStable), namespace, keys)
+            } else {
+                return nil
+            }
+        }
+
+        let sums = try await fetch(file("SHA256SUMS", tag: chosen.tag), mostText) { _ in }
+        let signature = try await fetch(file("SHA256SUMS.sig", tag: chosen.tag), mostText) { _ in }
+        guard SSHSignature.isValid(String(decoding: signature, as: UTF8.self), for: sums, namespace: chosen.namespace, keys: chosen.verifyKeys) else {
+            throw Problem("Mother \(chosen.version) is not signed with Mother’s key, so it will not be installed.")
         }
         // An old list has a signature too. This one has to be about this very version.
         let text = String(decoding: sums, as: UTF8.self)
-        guard let checksum = checksum(of: archive(newest), in: text) else { throw Problem("The release of Mother \(newest) is not complete. Try again later.") }
+        guard let checksum = checksum(of: chosen.archive, in: text) else { throw Problem("The release of Mother \(chosen.version) is not complete. Try again later.") }
         var notes = ""
-        if let wanted = self.checksum(of: "RELEASE_NOTES.md", in: text), let data = try? await fetch(file("RELEASE_NOTES.md", of: newest), mostText, { _ in }), hex(data) == wanted {
+        if let wanted = self.checksum(of: "RELEASE_NOTES.md", in: text), let data = try? await fetch(file("RELEASE_NOTES.md", tag: chosen.tag), mostText, { _ in }), hex(data) == wanted {
             notes = String(decoding: data, as: UTF8.self)
         }
-        return Release(version: newest, notes: notes, checksum: checksum)
+        return Release(version: chosen.version, notes: notes, checksum: checksum, tag: chosen.tag, nightlyCommit: chosen.nightlyCommit)
     }
 
     /// `0.2.0` for the tag `v0.2.0`, and nil for anything else.
@@ -120,7 +191,7 @@ public enum Updates {
 
     static func install(_ release: Release, over app: URL, keys: [String] = keys, proofFile: String = Fingerprint.Proof.standard, fetch: Fetch, progress: @escaping @Sendable (Double) -> Void) async throws {
         if let obstacle = obstacle(app) { throw Problem(obstacle) }
-        let data = try await fetch(file(archive(release.version), of: release.version), mostArchive, progress)
+        let data = try await fetch(file(release.archiveName, tag: release.tag), mostArchive, progress)
         guard hex(data) == release.checksum else { throw Problem("What was downloaded is not what was released. Nothing has been changed.") }
         try Task.checkCancellation()
 
@@ -136,9 +207,9 @@ public enum Updates {
         try ditto.run()
         ditto.waitUntilExit()
         guard ditto.terminationStatus == 0 else { throw Problem("The new version could not be unpacked. Nothing has been changed.") }
-        try check(new, is: release.version, like: app)
-        // Without it, the new version asks for the password.
-        let proof = await proof(of: new, release.version, keys: keys, fetch: fetch)
+        try check(new, for: release, like: app)
+        // Only stable releases carry a helper fingerprint signed with the release key; nightlies ask for the password if needed.
+        let proof = release.isNightly ? nil : await proof(of: new, release.version, keys: keys, fetch: fetch)
         _ = try files.replaceItemAt(app, withItemAt: new, options: .usingNewMetadataOnly)
         try? proof?.save(proofFile)
     }
@@ -153,18 +224,24 @@ public enum Updates {
     }
 
     /// That the app is whole, and is the one it should be.
-    static func check(_ new: URL, is version: String, like old: URL) throws {
+    static func check(_ new: URL, for release: Release, like old: URL) throws {
         func describe(_ app: URL) -> [String: Any] {
             (try? PropertyListSerialization.propertyList(from: Data(contentsOf: app.appending(path: "Contents/Info.plist")), format: nil)) as? [String: Any] ?? [:]
         }
         let facts = describe(new), before = identifier(describe(old))
         var code: SecStaticCode?
         let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        let matchesVersion: Bool
+        if let expectedCommit = release.nightlyCommit {
+            matchesVersion = shortSHA(facts["MotherNightlyCommit"] as? String) == expectedCommit
+        } else {
+            matchesVersion = facts["CFBundleShortVersionString"] as? String == release.version
+        }
         guard SecStaticCodeCreateWithPath(new as CFURL, [], &code) == errSecSuccess, let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
-              facts["CFBundleShortVersionString"] as? String == version, let identifier = identifier(facts), identifier == before
+              matchesVersion, let identifier = identifier(facts), identifier == before
         else { throw Problem("The new version is damaged. Nothing has been changed.") }
         if let needs = facts["LSMinimumSystemVersion"] as? String, needs.compare(system, options: .numeric) == .orderedDescending {
-            throw Problem("Mother \(version) needs macOS \(needs). This Mac has \(system).")
+            throw Problem("Mother \(release.version) needs macOS \(needs). This Mac has \(system).")
         }
     }
 
