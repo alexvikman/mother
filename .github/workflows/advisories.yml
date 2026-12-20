@@ -1,0 +1,41 @@
+# Daily RustSec advisory and supply-chain audit check for the Rust helper, even when no code is pushed.
+name: Advisories
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    name: RustSec & supply-chain audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+
+      - name: Install cargo-deny and cargo-vet
+        run: |
+          scripts/install-cargo-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny --locked --manifest-path Engine/Cargo.toml check
+
+      - name: Check crate audits (cargo-vet)
+        run: cd Engine && cargo vet check --locked

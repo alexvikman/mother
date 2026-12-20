@@ -496,14 +496,20 @@ Simulated and real traffic arrive as the same `FlowEvent`s. The network filter w
 
 ### Release
 
-`VERSION` holds the version. `scripts/release-key.sh` is run once by the owner, before the first release: it makes the key, gives the private half to GitHub and puts the public half in `Updates.swift`. Then, for each release:
+`VERSION` holds the version, and `docs/releases/vX.Y.Z.md` holds the curated release notes for that version. `scripts/release-key.sh` is run once by the owner, before the first release: it makes the key, gives the private half to GitHub and puts the public half in `Updates.swift`. Then, for each release:
+
+1. Write `docs/releases/v0.2.0.md`:
+   - Start with a one-sentence lead summary (no top-level `#` heading).
+   - Group changes under thematic `##` sections (e.g., `## New features`, `## Security & supply chain`, `## Performance`, `## Bug fixes`), using `- **Short title.** Concise description.` bullets.
+   - Add a `---` divider followed by `## Install` and `## Verify the release` — Mother's in-app updater shows everything above `---`, while GitHub Releases shows the full file.
+2. Bump `VERSION` and commit it together with `docs/releases/v0.2.0.md` in the release commit, then tag and push:
 
 ```bash
-echo 0.2.0 > VERSION && git commit -am "Release 0.2.0" && git push
+echo 0.2.0 > VERSION && git add VERSION docs/releases/v0.2.0.md && git commit -m "Release 0.2.0" && git push
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-GitHub tests and builds Mother, and waits for your approval before it signs and publishes. What has changed is taken from the commit messages, so write them for those who use Mother.
+GitHub tests, audits, and builds Mother, and waits for your approval before it signs and publishes. If `docs/releases/vX.Y.Z.md` is missing, the release workflow falls back to the commit messages since the previous tag.
 
 ## License
 

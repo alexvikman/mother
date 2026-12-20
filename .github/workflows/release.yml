@@ -31,8 +31,9 @@ jobs:
 
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
 
       - name: Test
         run: scripts/test.sh
@@ -62,8 +63,9 @@ jobs:
 
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
 
       - name: Build Mother.app
         env:
@@ -82,9 +84,40 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  supply-chain:
+    name: Supply-chain & secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust
+        run: |
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+
+      - name: Install pinned security tools
+        run: |
+          scripts/install-cargo-tools.sh "$RUNNER_TEMP/bin"
+          scripts/install-gitleaks.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check Rust advisories, licenses, bans and sources
+        run: cargo deny --locked --manifest-path Engine/Cargo.toml check
+
+      - name: Check Rust crate audits (cargo-vet)
+        run: cd Engine && cargo vet check --locked
+
+      - name: Check for secrets (gitleaks)
+        run: gitleaks git --no-banner --redact .
+
   release:
     name: Sign and publish
-    needs: [test, build]
+    needs: [test, build, supply-chain]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -104,20 +137,24 @@ jobs:
           name: mother
           path: dist
 
-      # A file of its own, so that the signature covers it. Mother shows what is above the line before it updates.
+      # A file of its own, so that the signature covers it. Mother shows what is above `---` before it updates.
       - name: Release notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          before="$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)"
-          {
-            git log --no-merges --format='- %s' "${before:+$before..}$TAG" | grep -vE '^- Release [0-9]' || true
-            echo
-            echo "---"
-            echo
-            echo "New here? Download \`Mother-${TAG#v}.zip\` and see [how to install it](https://github.com/$GITHUB_REPOSITORY#install)."
-            echo "Already have Mother? Choose **Check for Updates…** in its menu."
-          } > dist/RELEASE_NOTES.md
+          if [ -f "docs/releases/$TAG.md" ]; then
+            cp "docs/releases/$TAG.md" dist/RELEASE_NOTES.md
+          else
+            before="$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)"
+            {
+              git log --no-merges --format='- %s' "${before:+$before..}$TAG" | grep -vE '^- Release [0-9]' || true
+              echo
+              echo "---"
+              echo
+              echo "New here? Download \`Mother-${TAG#v}.zip\` and see [how to install it](https://github.com/$GITHUB_REPOSITORY#install)."
+              echo "Already have Mother? Choose **Check for Updates…** in its menu."
+            } > dist/RELEASE_NOTES.md
+          fi
           cat dist/RELEASE_NOTES.md
 
       - name: Sign

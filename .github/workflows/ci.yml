@@ -43,11 +43,12 @@ jobs:
           restore-keys: |
             cargo-dev-${{ runner.os }}-${{ runner.arch }}-
 
-      # rustup comes with the runner.
+      # Pinned in Engine/rust-toolchain.toml; rustup comes with the runner.
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$TOOLCHAIN"
 
       - name: Clippy
         run: cargo clippy --all-targets --locked --manifest-path Engine/Cargo.toml -- -D warnings
@@ -86,8 +87,9 @@ jobs:
 
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
 
       - name: Build Mother.app
         run: |
@@ -108,3 +110,34 @@ jobs:
       # shellcheck comes with the runner.
       - name: shellcheck
         run: shellcheck scripts/*.sh
+
+  supply-chain:
+    name: Supply-chain & secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust
+        run: |
+          TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' Engine/rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+
+      - name: Install pinned security tools
+        run: |
+          scripts/install-cargo-tools.sh "$RUNNER_TEMP/bin"
+          scripts/install-gitleaks.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check Rust advisories, licenses, bans and sources
+        run: cargo deny --locked --manifest-path Engine/Cargo.toml check
+
+      - name: Check Rust crate audits (cargo-vet)
+        run: cd Engine && cargo vet check --locked
+
+      - name: Check for secrets (gitleaks)
+        run: gitleaks git --no-banner --redact .

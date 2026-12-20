@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated public domain lists"
+paths = [
+    '''^Resources/kinds\.txt$''',
+]
