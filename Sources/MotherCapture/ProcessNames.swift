@@ -1,9 +1,17 @@
 import Darwin
+import MotherCore
 
 /// Finds out which app a process belongs to, so that helpers are counted as the app people know.
 struct ProcessNames {
     /// `path` is empty when the process was gone before it could be looked up.
-    struct Name { let app, process, path: String }
+    struct Name {
+        let app, process, path: String
+        let ancestors: [String]
+        let script: String
+        init(app: String, process: String, path: String, ancestors: [String] = [], script: String = "") {
+            self.app = app; self.process = process; self.path = path; self.ancestors = ancestors; self.script = script
+        }
+    }
 
     private var known: [UInt64: Name] = [:]
     private typealias Responsible = @convention(c) (pid_t) -> pid_t
@@ -27,12 +35,30 @@ struct ProcessNames {
             return Name(app: name, process: name, path: "")
         }
         let process = Self.program(in: path)
-        if let app = Self.app(in: path) { return Name(app: app, process: process, path: path) }
-        if path.contains(".xpc/"), let owner = responsible?(pid), owner > 0, owner != pid,
-           let app = Self.path(of: owner).flatMap(Self.app) {
-            return Name(app: app, process: process, path: path)
+        let ownerPID = responsible?(pid) ?? 0
+        let ownerPath = ownerPID > 0 && ownerPID != pid ? Self.path(of: ownerPID) : nil
+        let app: String
+        if let bundle = Self.app(in: path) {
+            app = bundle
+        } else if path.contains(".xpc/"), let ownerPath, let bundle = Self.app(in: ownerPath) {
+            app = bundle
+        } else {
+            app = process
         }
-        return Name(app: process, process: process, path: path)
+        var ancestors = ProgramInspector.ancestors(of: pid)
+        // Include the macOS-attributed responsible host app when a child or agent was reparented to launchd.
+        if let ownerPath {
+            let ownerName = Self.app(in: ownerPath) ?? Self.program(in: ownerPath)
+            if !ownerName.isEmpty, ownerName != app, ownerName != process, !ancestors.contains(ownerName) {
+                if let launchd = ancestors.firstIndex(of: "launchd") {
+                    ancestors.insert(ownerName, at: launchd)
+                } else {
+                    ancestors.append(ownerName)
+                }
+            }
+        }
+        let script = SecurityCheck.kind(of: path) == .other ? "" : ProgramInspector.script(of: pid, path)
+        return Name(app: app, process: process, path: path, ancestors: ancestors, script: script)
     }
 
     static func path(of pid: Int32) -> String? {

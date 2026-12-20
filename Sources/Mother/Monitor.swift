@@ -644,12 +644,18 @@ final class Monitor {
         if sinceProtection >= 60 {
             sinceProtection = 0
             Task { [weak self] in
-                let found = await Task.detached(priority: .utility) { ProtectionReader.read() }.value
+                let (found, startup) = await Task.detached(priority: .utility) {
+                    (ProtectionReader.read(), ProgramInspector.startupItems())
+                }.value
                 guard let self else { return }
                 protection = found
                 novelty.begin(.protection, "", at: live.date)
                 novelty.keep(only: Set(found.marks.map(\.seen.value)), .protection, "")
                 tell(found.marks.filter { self.novelty.isNew($0.seen, at: self.live.date) }.map { $0.alert(self.live.date) })
+                novelty.begin(.startup, "", at: live.date)
+                novelty.keep(only: Set(startup.map(\.mark)), .startup, "")
+                tell(startup.filter { self.novelty.isNew(Seen(.startup, "", $0.mark), at: self.live.date) }.map { .newStartup($0, date: self.live.date) })
+                novelty.begin(.fileShare, "", at: live.date)
             }
         }
         for (time, flow) in live.harmful.reversed() {
@@ -671,6 +677,10 @@ final class Monitor {
             let f = c.flow
             if f.isHostMismatch, toldThreats.insert("mismatch \(f.app) \(f.destination)").inserted {
                 tell([.hostMismatch(f, date: live.date)])
+            }
+            if f.host == nil, live.clock - c.openedAt >= 3 {
+                checkDestination(f)
+                checkFileShare(f)
             }
             if let ja4 = f.ja4, !f.path.isEmpty, !SecurityCheck.dohNormalApps.contains(f.appKey) {
                 let parts = ja4.split(separator: "_")
@@ -712,6 +722,24 @@ final class Monitor {
             tell(surroundings.take(reader.state(), at: live.date, &novelty))
         }
         tell(usage.take(readings, surroundings.state.places, day: Self.day(live.date), at: live.date))
+    }
+
+    /// Alerts when a supply-chain-sensitive tool (interpreter, shell, package manager) contacts a new external domain or IP.
+    private func checkDestination(_ flow: Flow) {
+        guard hasRecalled, let dest = Alert.destinationMark(for: flow) else { return }
+        novelty.begin(dest.seen.kind, dest.seen.scope, at: live.date)
+        if novelty.isNew(dest.seen, at: live.date), toldThreats.insert("dest \(dest.seen.scope) \(dest.label)").inserted {
+            tell([.newDestination(flow, destination: dest.label, date: live.date)])
+        }
+    }
+
+    /// Alerts when a program opens an outbound file-sharing connection (SMB/NFS/AFP) to a server not recently seen.
+    private func checkFileShare(_ flow: Flow) {
+        guard hasRecalled, let share = Alert.fileShareMark(for: flow) else { return }
+        novelty.begin(share.seen.kind, share.seen.scope, at: live.date)
+        if novelty.isNew(share.seen, at: live.date), toldThreats.insert("share \(share.seen.value)").inserted {
+            tell([.fileShare(flow, target: share.target, date: live.date)])
+        }
     }
 
     /// Tells if someone else has signed a program since the last time.
@@ -875,7 +903,12 @@ final class Monitor {
         if isSimulated { return finish(nil, []) }
         // Reading who signed a large app takes a moment.
         explaining = Task {
-            let facts = await ProgramDesk.shared.facts(path, pid), signs = await ProgramDesk.shared.signs(tracker, listeners, readers, path: path, process: process)
+            var facts = await ProgramDesk.shared.facts(path, pid)
+            if let one {
+                if facts.ancestors.isEmpty { facts.ancestors = one.flow.ancestors }
+                if facts.script.isEmpty { facts.script = one.flow.script }
+            }
+            let signs = await ProgramDesk.shared.signs(tracker, listeners, readers, path: path, process: process)
             guard !Task.isCancelled, explained?.name == app else { return }
             finish(facts, signs)
         }
@@ -1072,14 +1105,28 @@ final class Monitor {
             if !watchlist.isEmpty, let c = live.connections[flow.id] { tell(watchlist.see(c, day: today, date: live.date)) }
         case .identified(let id, _):
             live.handle(event)
-            if !watchlist.isEmpty, let c = live.connections[id] { tell(watchlist.see(c, day: today, date: live.date)) }
+            if !isSimulated, let c = live.connections[id] {
+                if !watchlist.isEmpty { tell(watchlist.see(c, day: today, date: live.date)) }
+                if c.flow.host != nil {
+                    checkDestination(c.flow)
+                    checkFileShare(c.flow)
+                }
+            } else if !watchlist.isEmpty, let c = live.connections[id] {
+                tell(watchlist.see(c, day: today, date: live.date))
+            }
         case .updated(let id, _) where !watchlist.isEmpty:
             let before = live.connections[id]?.counted ?? Usage()
             live.handle(event)
             let after = live.connections[id]?.counted ?? before
             tell(watchlist.count(id, Usage(down: after.down - before.down, up: after.up - before.up), day: today, date: live.date))
         case .closed(let id, _):
-            if watchlist.canChange, let c = live.connections[id] { tell(watchlist.see(c, day: today, date: live.date)) }
+            if let c = live.connections[id] {
+                if watchlist.canChange { tell(watchlist.see(c, day: today, date: live.date)) }
+                if !isSimulated, c.flow.host == nil || !seesPackets {
+                    checkDestination(c.flow)
+                    checkFileShare(c.flow)
+                }
+            }
             live.handle(event)
             watchlist.end(id)
         default: live.handle(event)

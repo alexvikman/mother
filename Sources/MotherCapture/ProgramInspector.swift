@@ -29,11 +29,7 @@ public final class ProgramInspector {
         let parentPath = process.parent > 0 ? ProcessNames.path(of: process.parent) : nil
         let rawInjected = procBytes.map { Self.injectedVariables(in: $0) } ?? []
         f.injectedBy = Self.isSelfElectronHelper(path: path, parentPath: parentPath, variables: rawInjected) ? [] : rawInjected
-        var next = process.parent
-        while next > 0, f.ancestors.count < 8, let p = Self.process(next) {
-            f.ancestors.append(next == 1 ? "launchd" : ProcessNames.path(of: next).map(ProcessNames.program) ?? p.name)
-            next = p.parent
-        }
+        f.ancestors = Self.ancestors(of: pid, startingAt: process.parent)
         return f
     }
 
@@ -155,6 +151,17 @@ public final class ProgramInspector {
     }
 
     static func parent(of pid: Int32) -> Int32? { process(pid)?.parent }
+
+    /// Walks up the parent process chain (up to 8 hops) for a running process.
+    static func ancestors(of pid: Int32, startingAt firstParent: Int32? = nil) -> [String] {
+        var result: [String] = []
+        var next = firstParent ?? process(pid)?.parent ?? 0
+        while next > 0, result.count < 8, let p = process(next) {
+            result.append(next == 1 ? "launchd" : ProcessNames.path(of: next).map(ProcessNames.program) ?? p.name)
+            next = p.parent
+        }
+        return result
+    }
 
     private static func procArgs(of pid: Int32) -> [UInt8]? {
         var query = [CTL_KERN, KERN_PROCARGS2, pid], size = 0

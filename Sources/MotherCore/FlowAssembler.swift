@@ -8,6 +8,8 @@ public struct SocketReading: Sendable, Equatable {
     /// Identifies the socket while it exists.
     public var id: UInt64
     public var app = "", process = "", path = ""
+    public var ancestors: [String] = []
+    public var script = ""
     public var pid: Int32 = 0
     /// The number of the process that is never used again, and when the socket was made, in the kernel's own unit. 0 when not known.
     public var unique: UInt64 = 0, started: UInt64 = 0
@@ -126,7 +128,7 @@ public struct FlowAssembler: Sendable {
         var flow = Flow(id: nextID, app: r.app, process: r.process, pid: r.pid, transport: r.transport,
                         proto: guess == .unknown ? AppProtocol(guessedFrom: r.localPort, r.transport) : guess,
                         host: nil, ip: r.remoteIP, port: r.remotePort, localIP: r.localIP, localPort: r.localPort,
-                        path: r.path)
+                        path: r.path, ancestors: r.ancestors, script: r.script)
         flow.opener = opener(r)
         nextID += 1
         // What was sent before Mother started watching is not counted as traffic now.
@@ -218,6 +220,9 @@ extension AppProtocol {
         case (1883, .tcp), (8883, .tcp): .mqtt
         case (51820, .udp): .wireguard
         case (1194, _): .openvpn
+        case (445, .tcp): .smb
+        case (2049, _): .nfs
+        case (548, .tcp): .afp
         default: .unknown
         }
     }

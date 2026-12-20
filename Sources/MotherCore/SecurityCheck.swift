@@ -156,6 +156,11 @@ public struct StartupItem: Sendable, Equatable {
         self.label = label; self.file = file; self.program = program; self.changed = changed; self.isRoot = isRoot
         self.arguments = arguments; self.injectedBy = injectedBy; self.kind = kind
     }
+
+    /// Stable key for tracking new or modified persistence items over time.
+    public var mark: String {
+        [kind.rawValue, label, file, program, arguments, injectedBy.joined(separator: ",")].joined(separator: "\t")
+    }
 }
 
 /// Something worth a closer look. It is a reason to ask, not proof of anything.
@@ -214,10 +219,25 @@ public struct SecurityCheck {
         String(process.lowercased().prefix { $0.isLetter })
     }
 
+    /// Package managers, build tools and CLI fetchers where an unexpected new external domain is a strong supply-chain signal.
+    static let packageTools: Set<String> = [
+        "cargo", "rustup", "npm", "npx", "pnpm", "pn", "pnpx", "yarn", "pip", "uv", "poetry", "pdm",
+        "gem", "bundle", "bundler", "composer", "brew", "go", "curl", "wget", "gh", "git-remote-http", "git-remote-https",
+        "swift", "pod", "mvn", "gradle",
+    ]
+
     public enum Kind: Sendable { case shell, interpreter, other }
     public static func kind(of path: String) -> Kind {
         let name = kind(path.split(separator: "/").last.map(String.init) ?? path)
         return shells.contains(name) ? .shell : interpreters.contains(name) ? .interpreter : .other
+    }
+
+    /// Whether a program runs scripts, installs packages or fetches artifacts on behalf of builds and agents.
+    public static func isSupplyChainSensitive(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let base = (path.split(separator: "/").last.map(String.init) ?? path).lowercased()
+        let stemmed = kind(base)
+        return shells.contains(stemmed) || interpreters.contains(stemmed) || packageTools.contains(base) || packageTools.contains(stemmed)
     }
 
     /// Why a place is an odd one for a program to run from. Nil when it is not.

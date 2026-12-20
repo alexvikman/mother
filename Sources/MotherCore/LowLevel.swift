@@ -54,6 +54,13 @@ public struct Protection: Sendable, Equatable {
         /// Blocking a name by pointing it to nothing or this Mac.
         public var isSinkhole: Bool { ["0.0.0.0", "::", "127.0.0.1", "::1"].contains(address) }
     }
+    /// A network filesystem mounted in the kernel (read passively via getfsstat, without touching /Volumes or triggering TCC).
+    public struct MountedVolume: Sendable, Equatable {
+        public let type: String, source: String, mountPoint: String
+        public init(type: String, source: String, mountPoint: String) {
+            self.type = type; self.source = source; self.mountPoint = mountPoint
+        }
+    }
     /// System Integrity Protection.
     public var isSystemProtected = true
     /// Whether macOS checks that the disk it starts from is as Apple made it.
@@ -75,6 +82,8 @@ public struct Protection: Sendable, Equatable {
     public var isFirewallOn: Bool?
     /// Non-default entries in `/etc/hosts`.
     public var hostOverrides: [HostOverride] = []
+    /// Network filesystems currently mounted in the kernel (SMB, NFS, AFP, WebDAV).
+    public var networkVolumes: [MountedVolume] = []
 
     public init() {}
 
@@ -145,6 +154,12 @@ public struct Protection: Sendable, Equatable {
         } else {
             add("host-sinkholes \(sinkholes.count)", .low, "Many names are blocked in /etc/hosts", "\(sinkholes.count) names pointed to nothing or localhost",
                 "Common when using a hosts-based blocker. Check /etc/hosts if you did not set one up.")
+        }
+        for volume in networkVolumes {
+            add("volume \(volume.type) \(volume.mountPoint) \(volume.source)", .low,
+                "A network volume is mounted (\(volume.type))",
+                "\(volume.mountPoint) from \(volume.source)",
+                "Files on this remote share are reachable through the filesystem. Unmount it if you did not connect to it.")
         }
         return all
     }

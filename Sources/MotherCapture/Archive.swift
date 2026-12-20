@@ -21,6 +21,7 @@ public final class Archive: @unchecked Sendable {
         CREATE TABLE IF NOT EXISTS proof(sealed BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS programs(id INTEGER PRIMARY KEY, mark BLOB NOT NULL UNIQUE, sealed BLOB NOT NULL, first REAL NOT NULL, last REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS places(id INTEGER PRIMARY KEY, mark BLOB NOT NULL UNIQUE, sealed BLOB NOT NULL, first REAL NOT NULL, last REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS origins(id INTEGER PRIMARY KEY, mark BLOB NOT NULL UNIQUE, sealed BLOB NOT NULL, first REAL NOT NULL, last REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS connections(session INTEGER NOT NULL, flow INTEGER NOT NULL, program INTEGER NOT NULL, place INTEGER NOT NULL, peer INTEGER NOT NULL,
             pid INTEGER NOT NULL, udp INTEGER NOT NULL, proto TEXT NOT NULL, port INTEGER NOT NULL, local_port INTEGER NOT NULL, version INTEGER, cipher INTEGER,
             named INTEGER NOT NULL, state TEXT NOT NULL, opened REAL NOT NULL, ended REAL, seen REAL NOT NULL, down REAL NOT NULL, up REAL NOT NULL,
@@ -48,8 +49,8 @@ public final class Archive: @unchecked Sendable {
             FROM (SELECT *, (min(seen, (hour + 1) * 3600.0) - max(opened, hour * 3600.0)) / (seen - opened) AS share FROM parts) GROUP BY hour, program, place
         """
 
-    /// Columns that files from older versions of Mother lack: who opened the connection, more about its encryption, and its JA4 TLS fingerprint.
-    static let newer = ["inward", "key_group", "flaws", "ja4"]
+    /// Columns that files from older versions of Mother lack: who opened the connection, more about its encryption, its JA4 TLS fingerprint, and its process origin.
+    static let newer = ["inward", "key_group", "flaws", "ja4", "origin"]
 
     private let path: String
     private let keys: KeyStore
@@ -310,8 +311,16 @@ public final class Archive: @unchecked Sendable {
                 let f = c.flow
                 let program = try id("programs", [f.path, f.process, f.app], signed[i].map { [$0.code] }, database, sealer, now)
                 let place = try id("places", [f.host ?? "", f.ip, f.country], [], database, sealer, now)
+                let origin: Int64?
+                if !f.ancestors.isEmpty || !f.script.isEmpty {
+                    let oid = try id("origins", [f.ancestors.joined(separator: "\u{1f}"), f.script], [], database, sealer, now)
+                    used["origins", default: []].insert(oid)
+                    origin = oid
+                } else {
+                    origin = nil
+                }
                 used["programs", default: []].insert(program); used["places", default: []].insert(place)
-                try write(c, program, place, couldBeNamed, database, sealer, now)
+                try write(c, program, place, origin, couldBeNamed, database, sealer, now)
             }
             for (table, all) in used { for id in all { try database.run("UPDATE \(table) SET last = ? WHERE id = ?", [.number(now), .integer(id)]) } }
             for (time, a) in answers {
@@ -349,7 +358,7 @@ public final class Archive: @unchecked Sendable {
         return id
     }
 
-    private func write(_ c: Connection, _ program: Int64, _ place: Int64, _ couldBeNamed: Bool, _ database: Database, _ sealer: Sealer, _ now: Double) throws {
+    private func write(_ c: Connection, _ program: Int64, _ place: Int64, _ origin: Int64?, _ couldBeNamed: Bool, _ database: Database, _ sealer: Sealer, _ now: Double) throws {
         let f = c.flow, peer = ArchiveReader.peer(f, sealer), port = Database.Value.integer(Int64(f.localPort)), isUDP = Database.Value.integer(f.transport == .udp ? 1 : 0)
         // What it has used since last time, which is at most five minutes ago.
         var before: Usage?, hasEnded = false
@@ -370,15 +379,15 @@ public final class Archive: @unchecked Sendable {
         try database.run("DELETE FROM connections WHERE ended IS NULL AND session <> ? AND pid = ? AND local_port = ? AND udp = ? AND (udp = 1 OR peer = ?)",
                          [.integer(session), .integer(Int64(f.pid)), port, isUDP, .integer(peer)])
         try database.run("""
-            INSERT OR REPLACE INTO connections(session, flow, program, place, peer, pid, udp, proto, port, local_port, version, cipher, named, state, opened, ended, seen, down, up, inward, key_group, flaws, ja4)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO connections(session, flow, program, place, peer, pid, udp, proto, port, local_port, version, cipher, named, state, opened, ended, seen, down, up, inward, key_group, flaws, ja4, origin)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [
             .integer(session), .integer(Int64(f.id)), .integer(program), .integer(place), .integer(peer), .integer(Int64(f.pid)), isUDP, .text(f.proto.rawValue),
             .integer(Int64(f.port)), port, f.security.map { .integer(Int64($0.version)) } ?? .none, f.security.map { .integer(Int64($0.cipher)) } ?? .none,
             .integer(couldBeNamed ? 1 : 0), .text(c.stateName), .number(c.openedOn), c.endedOn.map(Database.Value.number) ?? .none, .number(c.endedOn ?? now),
             .number(c.stats.bytesIn), .number(c.stats.bytesOut),
             f.opener.map { .integer($0 == .there ? 1 : 0) } ?? .none, f.security.map { .integer(Int64($0.group)) } ?? .none, f.security.map { .integer(Int64($0.flaws.rawValue)) } ?? .none,
-            f.ja4.map(Database.Value.text) ?? .none,
+            f.ja4.map(Database.Value.text) ?? .none, origin.map(Database.Value.integer) ?? .none,
         ])
     }
 
@@ -388,7 +397,7 @@ public final class Archive: @unchecked Sendable {
         let days = days
         var oldest = now - Double(days > 0 ? min(days, Self.mostDays) : Self.mostDays) * 86400
         func forget() throws {
-            for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last")] {
+            for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last"), ("origins", "last")] {
                 try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
             }
             try database.run("DELETE FROM hours WHERE hour < ?", [.integer(Int64(oldest / 3600))])
@@ -473,6 +482,7 @@ final class ArchiveReader {
     private let present: Set<String>
     private var newer: [String] { ["inward", "key_group", "flaws"].map { present.contains($0) ? $0 : "NULL" } }
     private var ja4Column: String { present.contains("ja4") ? "ja4" : "NULL" }
+    private var originColumn: String { present.contains("origin") ? "origin" : "NULL" }
 
     /// Nil when nothing has been saved.
     init?(_ path: String, _ sealer: Sealer) throws {
@@ -522,8 +532,16 @@ final class ArchiveReader {
         return fields
     }
 
-    private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil, opener: Opener?, ja4: String? = nil) throws -> Flow {
+    private func origin(_ id: Int) throws -> (ancestors: [String], script: String) {
+        guard id > 0 else { return ([], "") }
+        let fields = try names("origins", id)
+        let ancestors = fields[0].isEmpty ? [] : fields[0].split(separator: "\u{1f}").map(String.init)
+        return (ancestors, fields[1])
+    }
+
+    private func flow(_ id: UInt64, program: Int, place: Int, pid: Int, isUDP: Bool, proto: String, port: Int, localPort: Int, security: Security? = nil, opener: Opener?, ja4: String? = nil, origin originID: Int = 0) throws -> Flow {
         let number = place, program = try names("programs", program), place = try names("places", place)
+        let origin = try self.origin(originID)
         let service: Service?
         if let known = services[number] { service = known } else {
             service = ServiceBook.standard.find(host: place[0].isEmpty ? nil : place[0], address: place[1], owner: place[3])
@@ -531,7 +549,7 @@ final class ArchiveReader {
         }
         return Flow(listed: place[4].isEmpty ? nil : Listed(rawValue: place[4]), service: service, id: id, app: program[2], process: program[1], pid: Int32(truncatingIfNeeded: pid), transport: isUDP ? .udp : .tcp, proto: AppProtocol(rawValue: proto) ?? .unknown,
                     host: place[0].isEmpty ? nil : place[0], ip: place[1], port: UInt16(truncatingIfNeeded: port), localPort: UInt16(truncatingIfNeeded: localPort),
-                    country: place[2], owner: place[3], path: program[0], security: security, opener: opener, ja4: ja4)
+                    country: place[2], owner: place[3], path: program[0], security: security, opener: opener, ja4: ja4, ancestors: origin.ancestors, script: origin.script)
     }
 
     private static func opener(_ r: Database.Row, _ column: Int32) -> Opener? { r.isNull(column) ? nil : r.integer(column) == 1 ? .there : .here }
@@ -543,15 +561,16 @@ final class ArchiveReader {
     func connections(from: Double, to: Double, clock: Double = 0, now: Double, visit: (Connection) -> Bool) throws {
         var number = Connection.restoredIDs
         try database.run("""
-            SELECT program, place, pid, udp, proto, port, local_port, version, cipher, state, opened, ended, seen, down, up, \(newer.joined(separator: ", ")), \(ja4Column)
+            SELECT program, place, pid, udp, proto, port, local_port, version, cipher, state, opened, ended, seen, down, up, \(newer.joined(separator: ", ")), \(ja4Column), \(originColumn)
             FROM connections c WHERE seen >= ? AND opened <= ? AND \(Self.isNew) ORDER BY seen DESC
             """, [.number(from), .number(to), .integer(session)]) { r in
             number += 1
             let security = r.isNull(7) ? nil : Security(version: UInt16(truncatingIfNeeded: r.integer(7)), cipher: UInt16(truncatingIfNeeded: r.integer(8)),
                                                               group: UInt16(truncatingIfNeeded: r.integer(16)), flaws: Security.Flaws(rawValue: r.integer(17)))
             let ja4 = r.isNull(18) ? nil : r.text(18)
+            let originID = r.isNull(19) ? 0 : r.integer(19)
             let flow = try flow(number, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), security: security,
-                                opener: Self.opener(r, 15), ja4: ja4)
+                                opener: Self.opener(r, 15), ja4: ja4, origin: originID)
             var stats = FlowStats()
             stats.bytesIn = r.number(13); stats.bytesOut = r.number(14)
             // If Mother was closed while it was open, how it ended is not known, only when it was last seen.
@@ -576,12 +595,13 @@ final class ArchiveReader {
         // Ports above 49151 are picked at random for each connection. Below that, or when the other side opened it, it is a door that others have come in through.
         try database.run("""
             SELECT program, place, max(pid), udp, max(proto), port, CASE WHEN local_port < 49152 OR \(newer[0]) = 1 THEN local_port ELSE 0 END AS door,
-                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER)), \(newer[0]) AS way, max(coalesce(ended, seen) - opened)
+                count(*), sum(down), sum(up), min(opened), max(opened), min(named), group_concat(CAST(opened AS INTEGER)), \(newer[0]) AS way, max(coalesce(ended, seen) - opened), max(\(originColumn))
             FROM connections c WHERE seen >= ? AND opened <= ? AND (? < 0 OR pid = ?) AND \(Self.isNew)\(chosen.count < 200 ? " AND program IN (\(chosen.map(String.init).joined(separator: ",")))" : "")
             GROUP BY program, place, port, udp, door, way
             """, [.number(from), .number(to), .integer(Int64(pid ?? -1)), .integer(Int64(pid ?? -1)), .integer(session)]) { r in
             guard chosen.contains(r.integer(0)) else { return true }
-            let flow = try flow(0, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), opener: Self.opener(r, 14))
+            let originID = r.isNull(16) ? 0 : r.integer(16)
+            let flow = try flow(0, program: r.integer(0), place: r.integer(1), pid: r.integer(2), isUDP: r.integer(3) == 1, proto: r.text(4), port: r.integer(5), localPort: r.integer(6), opener: Self.opener(r, 14), origin: originID)
             let times = r.integer(7) < 2 ? [r.number(10)] : r.text(13).split(separator: ",").compactMap { Double($0) }
             let key = Key(program: r.integer(0), place: flow.destination, port: r.integer(5), isUDP: r.integer(3) == 1, door: r.integer(6), opener: flow.opener)
             let new = Contact(flow: flow, count: r.integer(7), down: r.number(8), up: r.number(9), times: times, first: r.number(10), last: r.number(11), couldBeNamed: r.integer(12) == 1, longest: r.number(15))
@@ -615,6 +635,24 @@ final class ArchiveReader {
             return true
         }
         return memory
+    }
+
+    /// Saved process origin (ancestors and script) for processes that have since ended.
+    func savedOrigins() throws -> (byPID: [String: (ancestors: [String], script: String)], byPath: [String: (ancestors: [String], script: String)]) {
+        guard present.contains("origin") else { return ([:], [:]) }
+        var byPID: [String: (ancestors: [String], script: String)] = [:]
+        var byPath: [String: (ancestors: [String], script: String)] = [:]
+        try database.run("SELECT program, pid, origin FROM connections WHERE origin IS NOT NULL ORDER BY seen DESC LIMIT 5000") { r in
+            let path = try names("programs", r.integer(0))[0]
+            guard !path.isEmpty else { return true }
+            let found = try origin(r.integer(2))
+            guard !found.ancestors.isEmpty || !found.script.isEmpty else { return true }
+            let key = "\(path)\t\(r.integer(1))"
+            if byPID[key] == nil { byPID[key] = found }
+            if byPath[path] == nil { byPath[path] = found }
+            return true
+        }
+        return (byPID, byPath)
     }
 
     struct Program { let id: Int, app, process, path: String, signature: Signature, first: Double, last: Double }

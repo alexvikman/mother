@@ -122,6 +122,8 @@ public struct Veil: Sendable {
         new.security = f.security; new.refusal = f.refusal; new.opener = f.opener; new.isNameHidden = f.isNameHidden; new.ja4 = f.ja4; new.isHostMismatch = f.isHostMismatch; new.otherPeers = f.otherPeers; new.listed = f.listed
         new.shell = f.shell
         new.service = f.service.map { Service(name: "", kind: $0.kind) }
+        new.ancestors = f.ancestors.map { $0 == "launchd" ? "launchd" : app($0) }
+        new.script = f.script.isEmpty ? "" : "script"
         return new
     }
 

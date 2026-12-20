@@ -130,6 +130,8 @@ public final class KernelStatistics: Sendable {
             r.app = identity.name!.app
             r.process = identity.name!.process
             r.path = identity.name!.path
+            r.ancestors = identity.name!.ancestors
+            r.script = identity.name!.script
         }
         return r
     }

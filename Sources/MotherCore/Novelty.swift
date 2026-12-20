@@ -30,7 +30,7 @@ public struct Alert: Sendable, Equatable {
 
 /// Something that is the same from one time to the next, so that a new one stands out.
 public struct Seen: Sendable, Hashable {
-    public enum Kind: String, Sendable { case port, device, server, proxy, packets, protection, fingerprint }
+    public enum Kind: String, Sendable { case port, device, server, proxy, packets, protection, fingerprint, destination, startup, fileShare }
     public let kind: Kind
     /// Where it belongs, such as one network. What is new in one place may be old in another.
     public let scope: String
@@ -53,7 +53,7 @@ public struct Novelty: Sendable {
     /// Someone on the network can make up as many devices as they like.
     static let mostInScope = 1000
     /// How long a place has to have been known, in seconds. Settings are there from the start. Devices and ports come and go.
-    static func patience(_ kind: Seen.Kind) -> Double { [.server, .proxy, .protection].contains(kind) ? 3600 : 86400 }
+    static func patience(_ kind: Seen.Kind) -> Double { [.server, .proxy, .protection, .startup, .fileShare].contains(kind) ? 3600 : 86400 }
 
     public init() {}
 
@@ -189,6 +189,70 @@ extension Alert {
         Alert(.threat, title: "\(flow.app) used a new TLS fingerprint",
               text: "Contacted \(flow.destination) with JA4 \(ja4), which this program has not used before. That happens after an update or when different code runs inside it.",
               app: flow.app, subject: ja4, filter: "ja4:\(ja4)", date: date)
+    }
+
+    /// Novelty key for per-program external destinations on supply-chain-sensitive tools (interpreters, shells, package managers).
+    public static func destinationMark(for flow: Flow) -> (seen: Seen, label: String)? {
+        guard !flow.isNearby, !flow.ip.isEmpty, !flow.path.isEmpty, SecurityCheck.isSupplyChainSensitive(flow.path) else { return nil }
+        let label: String
+        if let host = flow.host, !host.isEmpty {
+            label = TargetResolver.baseDomain(host.lowercased())
+        } else {
+            label = flow.ip
+        }
+        guard !label.isEmpty else { return nil }
+        return (Seen(.destination, KnownPrograms.place(flow.path), label), label)
+    }
+
+    public static func newDestination(_ flow: Flow, destination: String, date: Double) -> Alert {
+        var extra: [String] = []
+        if !flow.script.isEmpty { extra.append("Runs \(tidy(flow.script, 120)).") }
+        if !flow.ancestors.isEmpty { extra.append("Started by \(tidy(flow.ancestors.joined(separator: " < "), 120)).") }
+        let tail = extra.isEmpty ? "" : " " + extra.joined(separator: " ")
+        return Alert(.threat, title: "\(flow.app) contacted \(destination) for the first time",
+                     text: "This tool runs code or installs packages and contacted \(destination), which it has not used before.\(tail)",
+                     app: flow.app, subject: destination, filter: "process:\(quoted(flow.app.lowercased())) host:\(quoted(destination))", date: date)
+    }
+
+    public static func newStartup(_ item: StartupItem, date: Double) -> Alert {
+        let title: String
+        switch item.kind {
+        case .launch: title = "New startup item: \(item.label)"
+        case .cron: title = "New cron job: \(item.program)"
+        case .shell: title = "Unusual command added to \(item.label)"
+        }
+        var details = ["Described in \(item.file)."]
+        if !item.program.isEmpty, item.program != item.file { details.append("Runs \(item.program).") }
+        if !item.arguments.isEmpty { details.append("Arguments: \(item.arguments).") }
+        if !item.injectedBy.isEmpty { details.append("Injection settings: \(item.injectedBy.joined(separator: ", ")).") }
+        details.append("Persistence items survive restarts; verify that you added or installed it.")
+        return Alert(.protection, title: title, text: details.joined(separator: " "), subject: item.label, date: date)
+    }
+
+    /// Novelty key for outbound file-sharing traffic (SMB/NFS/AFP) to a remote server.
+    public static func fileShareMark(for flow: Flow) -> (seen: Seen, target: String)? {
+        guard flow.opener != .there, !flow.ip.isEmpty else { return nil }
+        let proto: AppProtocol
+        if flow.proto.isFileSharing {
+            proto = flow.proto
+        } else {
+            switch flow.port {
+            case 445: proto = .smb
+            case 2049: proto = .nfs
+            case 548: proto = .afp
+            default: return nil
+            }
+        }
+        let target = flow.host.flatMap { $0.isEmpty ? nil : $0 } ?? flow.ip
+        return (Seen(.fileShare, "", "\(proto.rawValue)\t\(target.lowercased())"), target)
+    }
+
+    public static func fileShare(_ flow: Flow, target: String, date: Double) -> Alert {
+        let proto = flow.proto.isFileSharing ? flow.proto.rawValue : (flow.port == 445 ? "SMB" : flow.port == 2049 ? "NFS" : "AFP")
+        let origin = flow.ancestors.isEmpty ? "" : " Started by \(tidy(flow.ancestors.joined(separator: " < "), 120))."
+        return Alert(.threat, title: "\(flow.app) contacted file server \(target) over \(proto)",
+                     text: "Outbound file-sharing connection (\(proto), port \(flow.port)) to \(target), which this Mac has not contacted recently.\(origin)",
+                     app: flow.app, subject: "\(proto) · \(target)", filter: "dport:\(flow.port)", date: date)
     }
 
     /// For Health. Nil when nothing has happened.

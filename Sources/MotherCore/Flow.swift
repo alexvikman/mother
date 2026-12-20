@@ -5,9 +5,12 @@ public enum AppProtocol: String, Sendable, CaseIterable {
     case https = "HTTPS", quic = "QUIC", http = "HTTP", ssh = "SSH", imap = "IMAP", smtp = "SMTP"
     case stun = "STUN", postgres = "PostgreSQL", push = "APNs", dns = "DNS", mdns = "mDNS", ntp = "NTP", tls = "TLS", unknown = "Unknown"
     case ftp = "FTP", telnet = "Telnet", pop3 = "POP3", mysql = "MySQL", redis = "Redis", mqtt = "MQTT", wireguard = "WireGuard", openvpn = "OpenVPN"
+    case smb = "SMB", nfs = "NFS", afp = "AFP"
 
     /// Those that never encrypt anything by themselves.
     public var isCleartext: Bool { [.http, .ftp, .telnet].contains(self) }
+    /// Network file-sharing protocols.
+    public var isFileSharing: Bool { [.smb, .nfs, .afp].contains(self) }
 }
 
 public enum ConnectionState: String, Sendable {
@@ -109,11 +112,16 @@ public struct Flow: Sendable, Identifiable, Equatable {
     public internal(set) var listed: Listed?
     /// Who is at the other end and what for. Missing when it is not known.
     public internal(set) var service: Service?
+    /// Parent process chain captured when the socket was opened, so short-lived processes keep their origin.
+    public var ancestors: [String] = []
+    /// Script file or inline marker captured when an interpreter or shell opened the socket.
+    public var script = ""
     public var country: String { place.country }
     public var owner: String { place.owner }
 
     public init(id: UInt64, app: String, process: String? = nil, pid: Int32 = 0, transport: Transport = .tcp, proto: AppProtocol = .https,
-                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "", owner: String = "", path: String = "") {
+                host: String?, ip: String, port: UInt16 = 443, localIP: String = "", localPort: UInt16 = 0, country: String = "", owner: String = "", path: String = "",
+                ancestors: [String] = [], script: String = "") {
         self.id = id
         self.app = app
         appKey = app.lowercased()
@@ -128,13 +136,16 @@ public struct Flow: Sendable, Identifiable, Equatable {
         self.localIP = localIP
         self.localPort = localPort
         place = Place(country: country, owner: owner)
+        self.ancestors = ancestors
+        self.script = script
     }
 
     /// The same, with what was learned about it later.
     public init(listed: Listed? = nil, service: Service? = nil, id: UInt64, app: String, process: String, pid: Int32, transport: Transport, proto: AppProtocol, host: String?, ip: String, port: UInt16,
-                localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil, ja4: String? = nil) {
+                localPort: UInt16, country: String, owner: String, path: String, security: Security?, opener: Opener? = nil, ja4: String? = nil,
+                ancestors: [String] = [], script: String = "") {
         self.init(id: id, app: app, process: process, pid: pid, transport: transport, proto: proto, host: host, ip: ip, port: port,
-                  localPort: localPort, country: country, owner: owner, path: path)
+                  localPort: localPort, country: country, owner: owner, path: path, ancestors: ancestors, script: script)
         self.security = security
         self.opener = opener
         self.ja4 = ja4

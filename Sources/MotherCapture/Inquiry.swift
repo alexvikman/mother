@@ -227,12 +227,29 @@ public final class Inquiry {
         return (isEnd ? Calendar.current.date(byAdding: .day, value: 1, to: day) ?? day : day).timeIntervalSince1970
     }
 
-    /// The same as the inspector knows, and for programs that are gone, who had signed them.
-    private func facts(_ reader: ArchiveReader?) throws -> (String, Int32) -> ProgramFacts {
+    /// The same as the inspector knows, and for programs that are gone, who had signed them and who started them.
+    private func facts(_ reader: ArchiveReader?, live: [Connection]) throws -> (String, Int32) -> ProgramFacts {
         let saved = Dictionary(try reader?.programs().map { ($0.path, $0.signature) } ?? [], uniquingKeysWith: { a, _ in a }), inspector = inspector
+        var origins = try reader?.savedOrigins() ?? (byPID: [:], byPath: [:])
+        for c in live.sorted(by: { $0.openedOn > $1.openedOn }) {
+            let f = c.flow
+            guard !f.path.isEmpty, !f.ancestors.isEmpty || !f.script.isEmpty else { continue }
+            let entry = (ancestors: f.ancestors, script: f.script)
+            let key = "\(f.path)\t\(f.pid)"
+            if origins.byPID[key] == nil { origins.byPID[key] = entry }
+            if origins.byPath[f.path] == nil { origins.byPath[f.path] = entry }
+        }
+        let byPID = origins.byPID, byPath = origins.byPath
         return { path, pid in
             var f = inspector.facts(path, pid)
             if !f.fileExists, let signature = saved[path] { f.signature = signature }
+            if !path.isEmpty, f.ancestors.isEmpty || f.script.isEmpty {
+                let remembered = (pid > 0 ? byPID["\(path)\t\(pid)"] : nil) ?? byPath[path]
+                if let remembered {
+                    if f.ancestors.isEmpty { f.ancestors = remembered.ancestors }
+                    if f.script.isEmpty { f.script = remembered.script }
+                }
+            }
             return f
         }
     }
@@ -242,7 +259,7 @@ public final class Inquiry {
         var asked: [DNSAnswer] = []
         // A tunnel is busy, so the latest day says enough.
         try reader?.lookups(from: w.tracker.date - 86400, to: w.tracker.date) { _, answer in asked.append(answer); return asked.count < 50_000 }
-        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, pastLookups: asked, readers: w.readers ?? [], protection: w.protection, facts: try facts(reader)).run()
+        let signs = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: items, past: past, pastLookups: asked, readers: w.readers ?? [], protection: w.protection, facts: try facts(reader, live: watched)).run()
         let programs = Set(watched.map(\.flow.path) + past.map(\.flow.path)).union(w.listeners.map(\.path))
         var cannot = [
             (reader == nil ? "Anything before watching started, and anything" : "Anything older than what is saved, and anything") + " that happened while Mother was not open",
@@ -393,7 +410,7 @@ public final class Inquiry {
         func fits(_ app: String, _ process: String, _ number: Int32) -> Bool {
             pid.map { $0 == number } ?? (app.lowercased().contains(name) || process.lowercased().contains(name))
         }
-        let saved = try reader?.contacts(where: { p in pid != nil || fits(p.app, p.process, 0) }, pid: pid) ?? [], facts = try facts(reader)
+        let saved = try reader?.contacts(where: { p in pid != nil || fits(p.app, p.process, 0) }, pid: pid) ?? [], facts = try facts(reader, live: w.tracker.watched)
         let connections = w.tracker.watched.filter { fits($0.flow.app, $0.flow.process, $0.flow.pid) }.map { Contact($0, in: w.tracker) } + saved
         let listeners = w.listeners.filter { fits($0.app, $0.process, $0.pid) }
         let paths = Set(connections.map(\.flow.path) + listeners.map(\.path))
@@ -536,6 +553,8 @@ public final class Inquiry {
         var o: Object = ["app": f.app, "pid": Int(f.pid), "to": f.endpoint, "protocol": f.protocolName, "state": c.stateName,
                          "opened": Self.time(c.openedOn), "down": Self.size(c.stats.bytesIn), "up": Self.size(c.stats.bytesOut)]
         if f.process != f.app { o["process"] = f.process }
+        if !f.ancestors.isEmpty { o["started_by"] = f.ancestors }
+        if !f.script.isEmpty { o["runs"] = short(f.script) }
         if f.host != nil { o["address"] = f.remoteAddress }
         if !f.country.isEmpty { o["country"] = country(f, w) }
         if !f.owner.isEmpty { o["owner"] = f.owner }

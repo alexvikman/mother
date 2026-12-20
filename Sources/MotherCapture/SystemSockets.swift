@@ -90,10 +90,10 @@ final class SystemSockets: Sendable {
                 case ("socket", let number):
                     guard let id = Self.id(number, run), var r = Self.reading(words.dropFirst(2), id) else { continue }
                     if let existing = state.known[id], existing.pid == r.pid, existing.unique == r.unique {
-                        r.app = existing.app; r.process = existing.process; r.path = existing.path
+                        r.app = existing.app; r.process = existing.process; r.path = existing.path; r.ancestors = existing.ancestors; r.script = existing.script
                     } else {
                         let name = state.names.name(pid: r.pid, unique: r.unique, fallback: r.process)
-                        r.app = name.app; r.process = name.process; r.path = name.path
+                        r.app = name.app; r.process = name.process; r.path = name.path; r.ancestors = name.ancestors; r.script = name.script
                     }
                     state.known[id] = r
                 case ("gone", let number): if let id = Self.id(number, run), state.known[id] != nil { state.gone.append(id) }

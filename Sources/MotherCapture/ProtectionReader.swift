@@ -35,6 +35,7 @@ public enum ProtectionReader {
         p.trustedCertificates = readTrustedCertificates()
         p.isFirewallOn = readFirewallState()
         p.hostOverrides = readHostOverrides()
+        p.networkVolumes = readMountedNetworkVolumes()
         return p
     }
 
@@ -141,6 +142,41 @@ public enum ProtectionReader {
             }
         }
         return found.sorted { ($0.host, $0.address) < ($1.host, $1.address) }
+    }
+
+    static let networkFSTypes: Set<String> = ["smbfs", "nfs", "afpfs", "webdav", "cifs", "ftp"]
+
+    /// Reads mounted network filesystems straight from the kernel mount table via `getfsstat(MNT_NOWAIT)`.
+    /// Never touches `/Volumes`, never blocks on unresponsive shares, and never triggers TCC prompts.
+    static func readMountedNetworkVolumes() -> [Protection.MountedVolume] {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [] }
+        var entries = Array(repeating: Darwin.statfs(), count: Int(count) + 8)
+        let actual = getfsstat(&entries, Int32(entries.count * MemoryLayout<Darwin.statfs>.stride), MNT_NOWAIT)
+        guard actual > 0 else { return [] }
+        func text<T>(_ tuple: T) -> String {
+            withUnsafeBytes(of: tuple) { raw in
+                let bytes = raw.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+        }
+        let raw = entries.prefix(Int(actual)).map { entry in
+            (type: text(entry.f_fstypename), source: text(entry.f_mntfromname), mountPoint: text(entry.f_mntonname))
+        }
+        return parseMountedVolumes(raw)
+    }
+
+    static func parseMountedVolumes(_ raw: [(type: String, source: String, mountPoint: String)]) -> [Protection.MountedVolume] {
+        var found: [Protection.MountedVolume] = [], seen = Set<String>()
+        for item in raw {
+            let type = Alert.tidy(item.type.lowercased(), 32)
+            guard networkFSTypes.contains(type) else { continue }
+            let source = Alert.tidy(item.source, 240), mountPoint = Alert.tidy(item.mountPoint, 240)
+            guard !mountPoint.isEmpty else { continue }
+            let key = "\(type)\t\(mountPoint)\t\(source)"
+            if seen.insert(key).inserted { found.append(.init(type: type, source: source, mountPoint: mountPoint)) }
+        }
+        return found.sorted { ($0.mountPoint, $0.source) < ($1.mountPoint, $1.source) }
     }
 
     /// The flags in `csr.h`. Two of them are only meant for recovery, and never count.

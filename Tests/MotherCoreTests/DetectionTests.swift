@@ -341,4 +341,153 @@ import Testing
         let alert = Alert.injected("App", path: "/Applications/App", variables: ["DYLD_INSERT_LIBRARIES"], date: 100)
         #expect(alert.kind == .threat && Explanation.of(alert).level == .serious)
     }
+
+    // MARK: - Process provenance, supply-chain destinations, persistence novelty, file sharing & network mounts
+
+    @Test func persistsProcessOriginEncryptedAndSurfacesInInquiry() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "history.sqlite").path
+        let symmetricKey = SymmetricKey(size: .bits256)
+        let key = KeyStore(find: { KeyStore.Found(key: symmetricKey, isCertain: true) }, make: { symmetricKey })
+
+        var tracker = ConnectionTracker(step: 1, seesPackets: true)
+        tracker.date = 1_700_000_000
+        let flow = Flow(id: 1, app: "node", process: "node", pid: 99_991, host: "exfil.example", ip: "9.9.9.9", port: 443,
+                        path: "/usr/local/bin/node", ancestors: ["Antigravity", "zsh", "launchd"], script: "/tmp/postinstall-secret.js")
+        tracker.handle(.opened(flow))
+        tracker.handle(.closed(1, .finished))
+        tracker.advance(ConnectionTracker.linger + 1)
+
+        let archive = Archive(path: file, keys: key, session: 1) { _ in .adHoc }
+        archive.save(tracker, open: true)
+        #expect(archive.finish(seconds: 10))
+
+        // Ancestors and script paths must be encrypted on disk.
+        let disk = try Data(contentsOf: URL(filePath: file))
+        #expect(disk.range(of: Data("postinstall-secret".utf8)) == nil)
+        #expect(disk.range(of: Data("Antigravity".utf8)) == nil)
+
+        let reader = try #require(try ArchiveReader(file, Sealer(symmetricKey)))
+        var restored: [Connection] = []
+        try reader.connections(from: 0, to: .greatestFiniteMagnitude, now: 1_700_000_100) { restored.append($0); return true }
+        #expect(restored.first?.flow.ancestors == ["Antigravity", "zsh", "launchd"])
+        #expect(restored.first?.flow.script == "/tmp/postinstall-secret.js")
+
+        let origins = try reader.savedOrigins()
+        #expect(origins.byPID["/usr/local/bin/node\t99991"]?.ancestors == ["Antigravity", "zsh", "launchd"])
+        #expect(origins.byPID["/usr/local/bin/node\t99991"]?.script == "/tmp/postinstall-secret.js")
+
+        // Inquiry surfaces saved origin for ended processes in list_connections and inspect_program.
+        var emptyTracker = ConnectionTracker(step: 1, seesPackets: true)
+        emptyTracker.date = 1_700_000_100
+        let watch = Watch(tracker: emptyTracker, listeners: [], interfaces: [], engine: .reading(["en0"]), source: "test")
+        let inquiry = Inquiry(startup: { [] })
+        let listed = try inquiry.answer("list_connections", [:], watch, past: .open(reader))
+        #expect(listed.contains("\"started_by\":[\"Antigravity\",\"zsh\",\"launchd\"]"))
+        #expect(listed.contains("\"runs\":\"/tmp/postinstall-secret.js\""))
+
+        let inspected = try inquiry.answer("inspect_program", ["name": "node"], watch, past: .open(reader))
+        #expect(inspected.contains("\"started_by\":[\"Antigravity\",\"zsh\",\"launchd\"]"))
+        #expect(inspected.contains("\"runs\":\"/tmp/postinstall-secret.js\""))
+    }
+
+    @Test func detectsSupplyChainNewDestinations() throws {
+        #expect(SecurityCheck.isSupplyChainSensitive("/opt/homebrew/bin/node"))
+        #expect(SecurityCheck.isSupplyChainSensitive("/Users/test/.rustup/toolchains/1.100.1/bin/cargo"))
+        #expect(SecurityCheck.isSupplyChainSensitive("/usr/bin/curl"))
+        #expect(SecurityCheck.isSupplyChainSensitive("/Users/test/.local/share/uv/python/cpython-3.12/bin/python3.12"))
+        #expect(SecurityCheck.isSupplyChainSensitive("/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-remote-http"))
+        #expect(!SecurityCheck.isSupplyChainSensitive("/Applications/Safari.app/Contents/MacOS/Safari"))
+        #expect(!SecurityCheck.isSupplyChainSensitive("/Applications/Dropbox.app/Contents/MacOS/Dropbox"))
+
+        let npmSub = Flow(id: 1, app: "pnpm", pid: 10, host: "registry.npmjs.org", ip: "104.16.1.34", port: 443, path: "/opt/homebrew/bin/pnpm")
+        let npmOtherSub = Flow(id: 2, app: "pnpm", pid: 10, host: "cdn.npmjs.org", ip: "104.16.1.35", port: 443, path: "/opt/homebrew/bin/pnpm")
+        let evil = Flow(id: 3, app: "pnpm", pid: 10, host: "drop.evil.example", ip: "9.9.9.9", port: 443,
+                        path: "/opt/homebrew/bin/pnpm", ancestors: ["Antigravity", "zsh"], script: "postinstall.js")
+        let local = Flow(id: 4, app: "pnpm", pid: 10, host: "nas.local", ip: "192.168.1.5", port: 443, path: "/opt/homebrew/bin/pnpm")
+        let browser = Flow(id: 5, app: "Safari", pid: 11, host: "drop.evil.example", ip: "9.9.9.9", port: 443, path: "/Applications/Safari.app/Contents/MacOS/Safari")
+
+        let m1 = try #require(Alert.destinationMark(for: npmSub))
+        let m2 = try #require(Alert.destinationMark(for: npmOtherSub))
+        let m3 = try #require(Alert.destinationMark(for: evil))
+        #expect(m1.label == "npmjs.org" && m2.label == "npmjs.org" && m1.seen == m2.seen)
+        #expect(Alert.destinationMark(for: local) == nil)
+        #expect(Alert.destinationMark(for: browser) == nil)
+
+        var novelty = Novelty()
+        novelty.begin(m1.seen.kind, m1.seen.scope, at: 0)
+        let first = novelty.isNew(m1.seen, at: 10)
+        let sameDomain = novelty.isNew(m2.seen, at: 90_000)
+        let newDomain = novelty.isNew(m3.seen, at: 90_000)
+        #expect(!first)
+        #expect(!sameDomain, "Different subdomain of same registrable domain is already known")
+        #expect(newDomain, "Brand-new domain after 1-day learning triggers alert")
+
+        let alert = Alert.newDestination(evil, destination: m3.label, date: 90_000)
+        #expect(alert.kind == .threat && alert.title.contains("evil.example"))
+        #expect(alert.text.contains("postinstall.js") && alert.text.contains("Antigravity < zsh"))
+    }
+
+    @Test func tracksPersistenceStartupNovelty() {
+        let original = StartupItem(label: "com.example.agent", file: "/Users/test/Library/LaunchAgents/com.example.agent.plist",
+                                   program: "/usr/local/bin/agent", arguments: "--watch", kind: .launch)
+        let tampered = StartupItem(label: "com.example.agent", file: "/Users/test/Library/LaunchAgents/com.example.agent.plist",
+                                   program: "/bin/sh", arguments: "inline command (-c)", kind: .launch)
+        let cron = StartupItem(label: "cron: /tmp/x", file: "user crontab", program: "/tmp/x", arguments: "/tmp/x --run", kind: .cron)
+        #expect(original.mark != tampered.mark)
+
+        var novelty = Novelty()
+        novelty.begin(.startup, "", at: 0)
+        let seenOriginal = novelty.isNew(Seen(.startup, "", original.mark), at: 10)
+        #expect(!seenOriginal)
+        novelty.keep(only: [original.mark], .startup, "")
+        // After 1-hour patience, a tampered plist or new cron triggers immediately.
+        let seenTampered = novelty.isNew(Seen(.startup, "", tampered.mark), at: 4000)
+        let seenCron = novelty.isNew(Seen(.startup, "", cron.mark), at: 4000)
+        #expect(seenTampered && seenCron)
+
+        let launchAlert = Alert.newStartup(tampered, date: 4000)
+        let cronAlert = Alert.newStartup(cron, date: 4000)
+        #expect(launchAlert.kind == .protection && launchAlert.title.contains("com.example.agent") && launchAlert.text.contains("inline command"))
+        #expect(cronAlert.kind == .protection && cronAlert.title.contains("New cron job"))
+    }
+
+    @Test func detectsFileSharingProtocolsAndMountedNetworkVolumes() throws {
+        #expect(AppProtocol(guessedFrom: 445, .tcp) == .smb && AppProtocol.smb.isFileSharing)
+        #expect(AppProtocol(guessedFrom: 2049, .tcp) == .nfs && AppProtocol.nfs.isFileSharing)
+        #expect(AppProtocol(guessedFrom: 548, .tcp) == .afp && AppProtocol.afp.isFileSharing)
+        #expect(!AppProtocol.https.isFileSharing)
+
+        var smbOut = Flow(id: 1, app: "NetAuthAgent", pid: 42, transport: .tcp, proto: .smb, host: "muse.local", ip: "172.16.12.80", port: 445,
+                          path: "/System/Library/CoreServices/NetAuthAgent.app/Contents/MacOS/NetAuthSysAgent", ancestors: ["Antigravity", "launchd"])
+        smbOut.opener = .here
+        var smbIn = smbOut
+        smbIn.opener = .there
+
+        let share = try #require(Alert.fileShareMark(for: smbOut))
+        #expect(share.target == "muse.local" && Alert.fileShareMark(for: smbIn) == nil)
+        let shareAlert = Alert.fileShare(smbOut, target: share.target, date: 5000)
+        #expect(shareAlert.kind == .threat && shareAlert.title.contains("muse.local") && shareAlert.title.contains("SMB"))
+        #expect(shareAlert.text.contains("Antigravity < launchd") && shareAlert.filter == "dport:445")
+
+        let volumes = ProtectionReader.parseMountedVolumes([
+            (type: "apfs", source: "/dev/disk3s1s1", mountPoint: "/"),
+            (type: "autofs", source: "map auto_home", mountPoint: "/System/Volumes/Data/home"),
+            (type: "smbfs", source: "//user@muse.local/share", mountPoint: "/Volumes/share"),
+            (type: "nfs", source: "nas.local:/export/media", mountPoint: "/Volumes/media"),
+        ])
+        #expect(volumes.count == 2)
+        #expect(volumes[0] == .init(type: "nfs", source: "nas.local:/export/media", mountPoint: "/Volumes/media"))
+        #expect(volumes[1] == .init(type: "smbfs", source: "//user@muse.local/share", mountPoint: "/Volumes/share"))
+
+        // Live getfsstat read must succeed without touching /Volumes or prompting.
+        _ = ProtectionReader.readMountedNetworkVolumes()
+
+        var protection = Protection()
+        protection.networkVolumes = volumes
+        #expect(protection.signs.contains { $0.title == "A network volume is mounted (smbfs)" })
+        #expect(protection.marks.count == 2)
+    }
 }

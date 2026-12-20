@@ -26,7 +26,7 @@ import Testing
         t.leastLatency = ["US": 1]
         t.date = 1_000_000
         func flow(_ id: UInt64, _ app: String, _ host: String?, _ ip: String) -> Flow {
-            Flow(id: id, app: app, process: app + " Helper", pid: 7, host: host, ip: ip, localIP: "192.168.1.7", localPort: 5000, country: "US", owner: "Nordic Datadog, Inc.", path: "/Users/alexander/\(app)")
+            Flow(id: id, app: app, process: app + " Helper", pid: 7, host: host, ip: ip, localIP: "192.168.1.7", localPort: 5000, country: "US", owner: "Nordic Datadog, Inc.", path: "/Users/alexander/\(app)", ancestors: ["Dropbox", "launchd"], script: "/Users/alexander/evil.py")
         }
         var stats = FlowStats()
         stats.roundTrip = 20; stats.bytesIn = 5000; stats.bytesOut = 100
