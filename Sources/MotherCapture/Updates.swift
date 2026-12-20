@@ -124,10 +124,15 @@ public enum Updates {
             guard let newestStable, runningNightly != nil || isNewer(newestStable, than: current) else { return nil }
             chosen = (newestStable, "v\(newestStable)", nil, archive(newestStable), namespace, keys)
         case .nightly:
-            let nightlyEntry = entries.first { $0.draft != true && $0.tag_name == "nightly" }
-            if let nightlyEntry, let avail = shortSHA(nightlyEntry.target_commitish), avail != runningNightly {
+            // Always track the rolling `nightly` release regardless of `published_at`; only fall back
+            // to the latest stable release if no published `nightly` release exists at all.
+            if let nightlyEntry = entries.first(where: { $0.draft != true && $0.tag_name == "nightly" }) {
+                guard let avail = shortSHA(nightlyEntry.target_commitish), avail != runningNightly else { return nil }
                 chosen = ("nightly-\(avail)", "nightly", avail, "Mother-nightly.zip", nightlyNamespace, nightlyKeys)
-            } else if runningNightly == nil, let newestStable, isNewer(newestStable, than: current), !keys.isEmpty {
+            } else if let newestStable, isNewer(newestStable, than: current) {
+                guard !keys.isEmpty else {
+                    throw Problem("This copy of Mother was built without a key to check releases with, so it cannot be updated from here.")
+                }
                 chosen = (newestStable, "v\(newestStable)", nil, archive(newestStable), namespace, keys)
             } else {
                 return nil

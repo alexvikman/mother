@@ -24,8 +24,8 @@ echo "Making the environment release in $REPO, which needs your approval…"
 gh api --silent -X PUT "repos/$REPO/environments/release" --input - <<JSON
 {"reviewers": [{"type": "User", "id": $(gh api user --jq .id)}], "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
 JSON
-if [ "$(gh api "repos/$REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[] | select(.name == "v*")] | length')" = 0 ]; then
-  gh api --silent -X POST "repos/$REPO/environments/release/deployment-branch-policies" -f name='v*' -f type=tag
+if [ "$(gh api "repos/$REPO/environments/release/deployment-branch-policies" --jq '[.branch_policies[] | select(.name == "v*.*.*")] | length')" = 0 ]; then
+  gh api --silent -X POST "repos/$REPO/environments/release/deployment-branch-policies" -f name='v*.*.*' -f type=tag
 fi
 
 ssh-keygen -q -t ed25519 -N "" -C mother-release -f "$FOLDER/key"

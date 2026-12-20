@@ -181,33 +181,62 @@ import Testing
         let nightlyFiles = ["Mother-nightly.zip": Data("nightly-app".utf8), "RELEASE_NOTES.md": Data("- Nightly".utf8)]
         let nightlySums = Self.sums(nightlyFiles), nightlySig = try shop.sign(nightlySums, with: "nightly", for: Updates.nightlyNamespace)
 
-        let feed = #"[{"tag_name":"v0.10.0","draft":false,"prerelease":false},{"tag_name":"nightly","target_commitish":"a1b2c3d4e5f60708090a0b0c0d0e0f1011121314","draft":false,"prerelease":true}]"#
-        let fetch: Updates.Fetch = { url, _, progress in
-            if url.host() == "api.github.com" { return Data(feed.utf8) }
-            let isNightlyURL = url.path.contains("/releases/download/nightly/")
-            let map = isNightlyURL
-                ? nightlyFiles.merging(["SHA256SUMS": nightlySums, "SHA256SUMS.sig": nightlySig]) { $1 }
-                : stableFiles.merging(["SHA256SUMS": stableSums, "SHA256SUMS.sig": stableSig]) { $1 }
-            guard let data = map[url.lastPathComponent] else { throw Updates.Problem("missing \(url.lastPathComponent)") }
-            progress(1)
-            return data
+        func makeFetch(feed: String, stableSig: Data = stableSig, nightlySig: Data = nightlySig) -> Updates.Fetch {
+            { url, _, progress in
+                if url.host() == "api.github.com" { return Data(feed.utf8) }
+                let isNightlyURL = url.path.contains("/releases/download/nightly/")
+                let map = isNightlyURL
+                    ? nightlyFiles.merging(["SHA256SUMS": nightlySums, "SHA256SUMS.sig": nightlySig]) { $1 }
+                    : stableFiles.merging(["SHA256SUMS": stableSums, "SHA256SUMS.sig": stableSig]) { $1 }
+                guard let data = map[url.lastPathComponent] else { throw Updates.Problem("missing \(url.lastPathComponent)") }
+                progress(1)
+                return data
+            }
         }
+
+        // Stable has a much newer `published_at` than the rolling `nightly` release (which keeps its original
+        // `published_at` across in-place updates). Nightly must still select `nightly`, never comparing timestamps.
+        let feedWithNewerStableTimestamp = #"""
+        [
+          {"tag_name":"v0.10.0","draft":false,"prerelease":false,"published_at":"2026-12-20T18:00:00Z"},
+          {"tag_name":"nightly","target_commitish":"a1b2c3d4e5f60708090a0b0c0d0e0f1011121314","draft":false,"prerelease":true,"published_at":"2026-01-01T00:00:00Z"}
+        ]
+        """#
+        let fetch = makeFetch(feed: feedWithNewerStableTimestamp)
 
         // On Stable channel, a stable build on 0.10.0 ignores nightly.
         #expect(try await Updates.look(current: "0.10.0", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch) == nil)
-        // Switching to Nightly offers nightly-a1b2c3d verified with the nightly key.
-        let foundNightly = try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)
+        // Stable -> Nightly offers nightly-a1b2c3d even though stable v0.10.0 has a newer `published_at` (and higher semver than 0.9.0).
+        let foundNightly = try await Updates.look(current: "0.9.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)
         #expect(foundNightly == Updates.Release(version: "nightly-a1b2c3d", notes: "- Nightly", checksum: Updates.hex(Data("nightly-app".utf8)), tag: "nightly", nightlyCommit: "a1b2c3d"))
-        // Already on nightly-a1b2c3d -> up to date.
-        #expect(try await Updates.look(current: "0.10.0", currentNightlyCommit: "a1b2c3d", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch) == nil)
+        // Already on nightly-a1b2c3d -> up to date; never downgrades or switches to stable even when stable has a newer `published_at` and higher semver.
+        #expect(try await Updates.look(current: "0.9.0", currentNightlyCommit: "a1b2c3d", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch) == nil)
         // Older nightly commit -> gets newer nightly.
         #expect(try await Updates.look(current: "0.10.0", currentNightlyCommit: "0000000", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)?.version == "nightly-a1b2c3d")
-        // Switching from Nightly back to Stable offers the latest Stable release even when semver matches.
+        // Nightly -> Stable offers the latest Stable release even when semver matches (0.10.0 == 0.10.0).
         let backToStable = try await Updates.look(current: "0.10.0", currentNightlyCommit: "a1b2c3d", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: fetch)
         #expect(backToStable?.version == "0.10.0" && backToStable?.isNightly == false)
-        // Nightly signed with the wrong key or missing nightlyKeys fails closed.
+
+        // Fallback to latest Stable happens ONLY when no published `nightly` release exists (missing or draft-only).
+        let stableOnlyFeed = #"[{"tag_name":"v0.10.0","draft":false,"prerelease":false,"published_at":"2026-12-20T18:00:00Z"},{"tag_name":"nightly","target_commitish":"deadbeef1234567890","draft":true,"prerelease":true}]"#
+        let fallback = try await Updates.look(current: "0.9.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: stableOnlyFeed))
+        #expect(fallback?.version == "0.10.0" && fallback?.isNightly == false)
+        // When a published `nightly` release exists with an unparseable target_commitish, do not silently fall back to stable.
+        let badNightlyFeed = #"[{"tag_name":"v0.10.0","draft":false,"prerelease":false},{"tag_name":"nightly","target_commitish":"main","draft":false,"prerelease":true}]"#
+        #expect(try await Updates.look(current: "0.9.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: badNightlyFeed)) == nil)
+
+        // Separate keys and namespaces fail closed in both directions.
+        let nightlyWithWrongNamespace = try shop.sign(nightlySums, with: "nightly", for: Updates.namespace)
+        let nightlyWithStableKey = try shop.sign(nightlySums, with: "stable", for: Updates.nightlyNamespace)
+        let stableWithWrongNamespace = try shop.sign(stableSums, with: "stable", for: Updates.nightlyNamespace)
+        let stableWithNightlyKey = try shop.sign(stableSums, with: "nightly", for: Updates.namespace)
         await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [stableKey], fetch: fetch) }
         await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [], fetch: fetch) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: feedWithNewerStableTimestamp, nightlySig: nightlyWithWrongNamespace)) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.10.0", channel: .nightly, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: feedWithNewerStableTimestamp, nightlySig: nightlyWithStableKey)) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.9.0", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: feedWithNewerStableTimestamp, stableSig: stableWithWrongNamespace)) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.9.0", channel: .stable, keys: [stableKey], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: feedWithNewerStableTimestamp, stableSig: stableWithNightlyKey)) }
+        await #expect(throws: Updates.Problem.self) { try await Updates.look(current: "0.9.0", channel: .nightly, keys: [], nightlyKeys: [nightlyKey], fetch: makeFetch(feed: stableOnlyFeed)) }
     }
 
     @Test func installsNightlyAndVerifiesNightlyCommit() async throws {
