@@ -178,6 +178,12 @@ import Testing
         try Data("#!/bin/sh\n".utf8).write(to: URL(filePath: copy))
         #expect(ProgramInspector.signature(copy).0 == .none)
         #expect(!ProgramInspector.isProtected(copy))
+        // A user-owned symlink pointing to a root-owned binary is still controllable by the user, and missing paths must fail closed.
+        let link = NSTemporaryDirectory() + "mlink\(UInt32.random(in: 0...(.max)))"
+        defer { try? FileManager.default.removeItem(atPath: link) }
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/usr/bin/true")
+        #expect(!ProgramInspector.isProtected(link))
+        #expect(!ProgramInspector.isProtected("/no/such/protected/file"))
         let me = ProgramInspector().facts(try #require(ProcessNames.path(of: getpid())), getpid())
         #expect(me.isRunning && me.user == NSUserName() && me.ancestors.last == "launchd")
         #expect(!ProgramInspector().facts("/usr/bin/ssh", getpid()).isRunning, "The number belongs to another program now")

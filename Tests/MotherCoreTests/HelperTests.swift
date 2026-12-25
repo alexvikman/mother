@@ -205,4 +205,19 @@ import Testing
             try await wait(engine, for: .failed("Packets cannot be read: no luck"))
         }
     }
+
+    @Test func closingSocketStreamDuringTrafficDoesNotCrash() async throws {
+        let path = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))"
+        defer { unlink(path) }
+        let server = try #require(LocalSocket.listen(path))
+        let stream = try #require(LocalSocket.connectStream(path))
+        let client = accept(server.fileDescriptor, nil, nil)
+        defer { close(client) }
+        stream.start { _ in }
+        let payload = Data(repeating: 65, count: 4096)
+        payload.withUnsafeBytes { _ = write(client, $0.baseAddress, payload.count) }
+        stream.close()
+        stream.close()
+        try await Task.sleep(for: .milliseconds(30))
+    }
 }

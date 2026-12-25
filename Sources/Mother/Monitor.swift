@@ -1591,6 +1591,8 @@ final class Monitor {
         // Made from names as well.
         measuring = nil
         graphed = Graphed()
+        hits.removeAll()
+        barAreas.removeAll()
         programs.removeAll()
         say(hides ? "Privacy mode on" : "Privacy mode off", hides ? Palette.amber : Palette.secondary)
         onHidesNames?(hides)
@@ -1716,6 +1718,7 @@ final class Monitor {
         case .removeHelper: removeHelper()
         case .timeline(let index): look(at: index)
         case .bar(let index):
+            guard graphed.stretches.indices.contains(index) else { break }
             dragged = pointer.flatMap { p in barAreas.first { $0.contains(p) } }.map { (index, $0) }
             // A second click on the only one that is chosen shows everything again.
             chosenSteps = chosenSteps == graphed.stretches[index] ? nil : graphed.stretches[index]

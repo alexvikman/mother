@@ -256,6 +256,22 @@ public final class Archive: @unchecked Sendable {
         return done.wait(timeout: .now() + seconds) == .success
     }
 
+    /// Non-blocking async version of `finish()`, for UI callers that must not stall the main thread.
+    public func whenFinished() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    /// Reads the archive summary off the caller's actor/thread so UI refreshes never perform synchronous SQLite I/O.
+    public func summaryAsync() async -> Summary {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [self] in
+                continuation.resume(returning: self.summary())
+            }
+        }
+    }
+
     /// Forgets everything for good, also the key and who may read. Starts over with an empty file, and expects the tracker to be cleared too.
     public func erase() {
         taken = 0
@@ -305,29 +321,38 @@ public final class Archive: @unchecked Sendable {
         if ids.count > 50_000 { ids.removeAll() }
         // Outside of the transaction, as checking signatures takes a while the first time.
         let signed = items.map { c, _ in signature(c.flow, sealer) }
-        try database.together {
-            var used: [String: Set<Int64>] = [:]
-            for (i, (c, couldBeNamed)) in items.enumerated() {
-                let f = c.flow
-                let program = try id("programs", [f.path, f.process, f.app], signed[i].map { [$0.code] }, database, sealer, now)
-                let place = try id("places", [f.host ?? "", f.ip, f.country], [], database, sealer, now)
-                let origin: Int64?
-                if !f.ancestors.isEmpty || !f.script.isEmpty {
-                    let oid = try id("origins", [f.ancestors.joined(separator: "\u{1f}"), f.script], [], database, sealer, now)
-                    used["origins", default: []].insert(oid)
-                    origin = oid
-                } else {
-                    origin = nil
+        var addedMarks: [Data] = []
+        var resentUpdates: [UInt64: Double?] = [:]
+        do {
+            try database.together {
+                var used: [String: Set<Int64>] = [:]
+                for (i, (c, couldBeNamed)) in items.enumerated() {
+                    let f = c.flow
+                    let program = try id("programs", [f.path, f.process, f.app], signed[i].map { [$0.code] }, database, sealer, now, added: &addedMarks)
+                    let place = try id("places", [f.host ?? "", f.ip, f.country], [], database, sealer, now, added: &addedMarks)
+                    let origin: Int64?
+                    if !f.ancestors.isEmpty || !f.script.isEmpty {
+                        let oid = try id("origins", [f.ancestors.joined(separator: "\u{1f}"), f.script], [], database, sealer, now, added: &addedMarks)
+                        used["origins", default: []].insert(oid)
+                        origin = oid
+                    } else {
+                        origin = nil
+                    }
+                    used["programs", default: []].insert(program); used["places", default: []].insert(place)
+                    try write(c, program, place, origin, couldBeNamed, database, sealer, now, resentUpdates: &resentUpdates)
                 }
-                used["programs", default: []].insert(program); used["places", default: []].insert(place)
-                try write(c, program, place, origin, couldBeNamed, database, sealer, now)
+                for (table, all) in used { for id in all { try database.run("UPDATE \(table) SET last = ? WHERE id = ?", [.number(now), .integer(id)]) } }
+                for (time, a) in answers {
+                    let sealed = try sealer.close([a.host, a.kind, a.outcome.rawValue, a.server, "\(a.latency)", a.addresses.joined(separator: ",")], "lookups")
+                    try database.run("INSERT INTO lookups VALUES(?, ?)", [.number(time), .data(sealed)])
+                }
             }
-            for (table, all) in used { for id in all { try database.run("UPDATE \(table) SET last = ? WHERE id = ?", [.number(now), .integer(id)]) } }
-            for (time, a) in answers {
-                let sealed = try sealer.close([a.host, a.kind, a.outcome.rawValue, a.server, "\(a.latency)", a.addresses.joined(separator: ",")], "lookups")
-                try database.run("INSERT INTO lookups VALUES(?, ?)", [.number(time), .data(sealed)])
-            }
+        } catch {
+            // The transaction rolled back, so drop any newly cached IDs that were never committed.
+            for mark in addedMarks { ids.removeValue(forKey: mark) }
+            throw error
         }
+        for (flowID, value) in resentUpdates { resent[flowID] = value }
         if try now - cleaned > 3600 || now - cleaned > 60 && size(database) > mostBytes { try clean(now) }
     }
 
@@ -339,7 +364,7 @@ public final class Archive: @unchecked Sendable {
     }
 
     /// The number of a program or a place. `more` is kept with it, but is not part of what it is. Nil when there is nothing new.
-    private func id(_ table: String, _ fields: [String], _ more: [String]?, _ database: Database, _ sealer: Sealer, _ now: Double) throws -> Int64 {
+    private func id(_ table: String, _ fields: [String], _ more: [String]?, _ database: Database, _ sealer: Sealer, _ now: Double, added: inout [Data]) throws -> Int64 {
         let mark = sealer.mark(fields, table)
         if let id = ids[mark] { return id }
         var old: (Int64, [String])?
@@ -355,18 +380,20 @@ public final class Archive: @unchecked Sendable {
             id = Int64(try database.number("SELECT last_insert_rowid()") ?? 0)
         }
         ids[mark] = id
+        added.append(mark)
         return id
     }
 
-    private func write(_ c: Connection, _ program: Int64, _ place: Int64, _ origin: Int64?, _ couldBeNamed: Bool, _ database: Database, _ sealer: Sealer, _ now: Double) throws {
+    private func write(_ c: Connection, _ program: Int64, _ place: Int64, _ origin: Int64?, _ couldBeNamed: Bool, _ database: Database, _ sealer: Sealer, _ now: Double, resentUpdates: inout [UInt64: Double?]) throws {
         let f = c.flow, peer = ArchiveReader.peer(f, sealer), port = Database.Value.integer(Int64(f.localPort)), isUDP = Database.Value.integer(f.transport == .udp ? 1 : 0)
         // What it has used since last time, which is at most five minutes ago.
         var before: Usage?, hasEnded = false
         try database.run("SELECT down, up, ended IS NOT NULL FROM connections WHERE session = ? AND flow = ?", [.integer(session), .integer(Int64(f.id))]) { before = Usage(down: $0.number(0), up: $0.number(1)); hasEnded = $0.integer(2) == 1; return false }
         let used = before.map { Usage(down: max(c.stats.bytesIn - $0.down, 0), up: max(c.stats.bytesOut - $0.up, 0)) } ?? c.counted
         let isClosed = if case .closed = c.status { !hasEnded } else { false }
-        let again = max(c.stats.resentBytes - (resent[f.id] ?? c.stats.resentBytes - c.resent), 0)
-        resent[f.id] = c.endedOn == nil ? c.stats.resentBytes : nil
+        let previousResent = resentUpdates[f.id] ?? resent[f.id]
+        let again = max(c.stats.resentBytes - (previousResent ?? c.stats.resentBytes - c.resent), 0)
+        resentUpdates[f.id] = c.endedOn == nil ? c.stats.resentBytes : nil
         if before == nil || used.sum > 0 || isClosed {
             let latency = used.sum > 0 ? c.stats.roundTrip : nil
             try database.run("""

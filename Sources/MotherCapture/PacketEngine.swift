@@ -15,7 +15,7 @@ public final class PacketEngine: Sendable {
         var state = State.off
         var news: [PacketNews] = []
         var rest = Data()
-        var connection: FileHandle?
+        var connection: LocalSocket.Stream?
         /// Tells a connection from the one before it.
         var run = 0
         /// Whether to ask for the password without being told to. Once at most each time Mother runs.
@@ -72,12 +72,18 @@ public final class PacketEngine: Sendable {
 
     /// Asks for the password and installs the helper, over the one that may be there.
     public func install() {
-        let before = state
-        guard before != .asking else { return }
-        guard let source = Helper.source, let checksum = Helper.checksum(of: source), let description = try? Helper.description(owner: getuid()), let build = Fingerprint.own else {
-            return hangUp(.failed("mother-engine is missing. Build the app with scripts/bundle.sh."))
+        let (before, old): (State, LocalSocket.Stream?) = inner.withLockUnchecked { state in
+            guard state.state != .asking else { return (.asking, nil) }
+            let before = state.state, old = state.connection
+            state.connection = nil; state.rest = Data(); state.run += 1; state.state = .asking
+            return (before, old)
         }
-        hangUp(.asking)
+        guard before != .asking else { return }
+        old?.close()
+        guard let source = Helper.source, let checksum = Helper.checksum(of: source), let description = try? Helper.description(owner: getuid()), let build = Fingerprint.own else {
+            _ = hangUp(.failed("mother-engine is missing. Build the app with scripts/bundle.sh."))
+            return
+        }
         Helper.runAsRoot(Helper.install, [source.path, description, checksum, "\(build) \(Fingerprint.version)"],
                          prompt: before == .stranger ? "Mother wants to install its helper again, as it only talks to the copy of Mother that installed it." : "Mother wants to install a helper that reads the names of the servers your apps connect to, and sees what macOS itself does on the network. Without it, Mother shows addresses, and only your own programs.") { [weak self] outcome in
             switch outcome {
@@ -85,56 +91,73 @@ public final class PacketEngine: Sendable {
                 Helper.declined = nil
                 Helper.declinedBuild = nil
                 self?.connect(isFirst: true)
-            case .failed(let reason): self?.hangUp(.failed("The helper could not be installed: \(reason.prefix(160))"))
+            case .failed(let reason): _ = self?.hangUp(.failed("The helper could not be installed: \(reason.prefix(160))"))
             // Saying no is not an error.
             case .declined:
                 if case .reading = before { self?.connect(); return }
                 if before == .stranger { Helper.declinedBuild = build } else { Helper.declined = Helper.version }
-                self?.hangUp(before)
+                _ = self?.hangUp(before)
             }
         }
     }
 
     /// Asks for the password and takes the helper away.
     public func remove() {
-        guard state != .asking else { return }
+        let (before, old): (State, LocalSocket.Stream?) = inner.withLockUnchecked { state in
+            guard state.state != .asking else { return (.asking, nil) }
+            let before = state.state, old = state.connection
+            state.connection = nil; state.rest = Data(); state.run += 1; state.state = .asking
+            return (before, old)
+        }
+        guard before != .asking else { return }
+        old?.close()
         // The helper takes the key to the history with it.
         let isMoved = KeyStore.moveToKeychain()
         Helper.runAsRoot(Helper.remove, prompt: "Mother wants to remove its helper.") { [weak self] outcome in
             switch outcome {
             case .done:
                 Helper.declined = Helper.version
-                self?.hangUp(.off)
+                _ = self?.hangUp(.off)
             case .failed(let reason):
-                if isMoved { KeyStore.moveBack() }
-                self?.hangUp(.failed("The helper could not be removed: \(reason.prefix(160))"))
-            case .declined: if isMoved { KeyStore.moveBack() }
+                if isMoved, Helper.isInstalled { KeyStore.moveBack() }
+                _ = self?.hangUp(.failed("The helper could not be removed: \(reason.prefix(160))"))
+            case .declined:
+                if isMoved, Helper.isInstalled { KeyStore.moveBack() }
+                if case .reading = before { self?.connect(); return }
+                _ = self?.hangUp(before)
             }
         }
     }
 
     /// Ends the connection, and with it the helper.
-    private func hangUp(_ state: State) {
-        let old = inner.withLockUnchecked {
-            defer { $0.connection = nil; $0.rest = Data(); $0.run += 1; $0.state = state }
-            return $0.connection
+    @discardableResult
+    private func hangUp(_ state: State) -> Int {
+        let (old, run): (LocalSocket.Stream?, Int) = inner.withLockUnchecked {
+            let old = $0.connection
+            $0.connection = nil; $0.rest = Data(); $0.run += 1; $0.state = state
+            return (old, $0.run)
         }
-        old?.readabilityHandler = nil
-        try? old?.close()
+        old?.close()
+        return run
     }
 
     /// `isFirst` is right after the password, which Mother then still says it is waiting for.
     private func connect(isFirst: Bool = false) {
-        hangUp(isFirst ? .asking : .starting)
-        guard let connection = LocalSocket.connect(socket) else {
-            return hangUp(.failed("The helper does not answer. It may be turned off in System Settings, under Login Items."))
+        let run = hangUp(isFirst ? .asking : .starting)
+        guard let connection = LocalSocket.connectStream(socket) else {
+            inner.withLockUnchecked { state in
+                guard state.run == run else { return }
+                state.state = .failed("The helper does not answer. It may be turned off in System Settings, under Login Items.")
+            }
+            return
         }
-        let run = inner.withLockUnchecked { $0.connection = connection; return $0.run }
-        connection.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            self?.take(data, run)
+        let installed = inner.withLockUnchecked { state -> Bool in
+            guard state.run == run else { return false }
+            state.connection = connection
+            return true
         }
+        guard installed else { connection.close(); return }
+        connection.start { [weak self] data in self?.take(data, run) }
     }
 
     private func take(_ data: Data, _ run: Int) {
@@ -164,7 +187,7 @@ public final class PacketEngine: Sendable {
             return (nil, question)
         }
         if let question, let answer = HelperDoor.answer(question, .packets) {
-            try? inner.withLockUnchecked { $0.run == run ? $0.connection : nil }?.write(contentsOf: Data(answer.utf8))
+            inner.withLockUnchecked { $0.run == run ? $0.connection : nil }?.write(Data(answer.utf8))
         }
         guard let end else { return }
         hangUp(end)

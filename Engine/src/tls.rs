@@ -33,22 +33,34 @@ fn handshake(b: &[u8]) -> Option<(Vec<u8>, bool)> {
     }
 }
 
-/// Finds the name, TLS 1.3 support, and JA4 fingerprint in a ClientHello sent over TCP, extracting TLS records only once.
-pub fn inspect_client_hello(records: &[u8]) -> (Hello, bool, Option<String>) {
+/// Result of inspecting a ClientHello message (which may still be split across packets).
+pub struct ClientInspection {
+    pub hello: Hello,
+    pub is_whole: bool,
+    pub offers_newest: bool,
+    pub ja4: Option<String>,
+}
+
+/// Finds the name, completeness, TLS 1.3 support, and JA4 fingerprint in a ClientHello sent over TCP, extracting TLS records only once.
+pub fn inspect_client_hello(records: &[u8]) -> ClientInspection {
     match handshake(records) {
         Some((message, true)) => inspect_client_hello_message(&message, false),
         Some((message, false)) if !message.is_empty() => inspect_client_hello_message(&message, false),
-        None => (Hello::Partial, false, None),
-        _ => (Hello::Other, false, None),
+        None => ClientInspection { hello: Hello::Partial, is_whole: false, offers_newest: false, ja4: None },
+        _ => ClientInspection { hello: Hello::Other, is_whole: true, offers_newest: false, ja4: None },
     }
 }
 
-/// Finds the name, TLS 1.3 support, and JA4 fingerprint in a ClientHello message, skipping metadata on partial/invalid messages.
-pub fn inspect_client_hello_message(m: &[u8], is_quic: bool) -> (Hello, bool, Option<String>) {
+/// Finds the name, completeness, TLS 1.3 support, and JA4 fingerprint in a ClientHello message, skipping metadata on partial/invalid messages.
+pub fn inspect_client_hello_message(m: &[u8], is_quic: bool) -> ClientInspection {
+    let is_whole = be32(m, 0).is_some_and(|head| {
+        let length = (head & 0xff_ffff) as usize;
+        length <= 64 * 1024 && m.len() >= 4 + length
+    });
     let hello = client_hello_message(m);
     match hello {
-        Hello::Server(_) => (hello, offers_newest(m).unwrap_or(false), ja4_message(m, is_quic)),
-        other => (other, false, None),
+        Hello::Server(_) => ClientInspection { hello, is_whole, offers_newest: offers_newest(m).unwrap_or(false), ja4: ja4_message(m, is_quic) },
+        other => ClientInspection { hello: other, is_whole, offers_newest: false, ja4: None },
     }
 }
 
@@ -299,19 +311,32 @@ pub fn server_hello_message(m: &[u8]) -> Option<Choice> {
     if m.first() != Some(&2) {
         return None;
     }
-    let m = m.get(4..)?;
+    let length = (be32(m, 0)? & 0xff_ffff) as usize;
+    let m = &m[4..m.len().min(4 + length)];
     let at = 34 + 1 + usize::from(*m.get(34)?);
     let mut c = Choice { version: be16(m, 0)?, cipher: be16(m, at)?, is_compressed: m.get(at + 2).is_some_and(|how| *how != 0), ..Default::default() };
     c.could_be_newer = matches!(m.get(26..34), Some([b'D', b'O', b'W', b'N', b'G', b'R', b'D', 0 | 1]));
-    let mut at = at + 5;
-    while let (Some(kind), Some(length)) = (be16(m, at), be16(m, at + 2)) {
-        match (kind, be16(m, at + 4)) {
-            // Newer versions call themselves 1.2 and tell the truth here.
-            (43, Some(version)) if length == 2 => c.version = version,
-            (51, Some(group)) if length >= 2 => c.group = group,
-            _ => {}
+    if let Some(ext_len) = be16(m, at + 3).map(usize::from) {
+        let mut at = at + 5;
+        let end = (at + ext_len).min(m.len());
+        while at + 4 <= end {
+            let Some(kind) = be16(m, at) else { break };
+            let Some(len) = be16(m, at + 2).map(usize::from) else { break };
+            if at + 4 + len > end {
+                // Key share can be truncated at a packet boundary; the named group sits in its first two bytes.
+                if kind == 51 && len >= 2 && at + 6 <= end && let Some(group) = be16(m, at + 4) {
+                    c.group = group;
+                }
+                break;
+            }
+            match (kind, be16(m, at + 4)) {
+                // Newer versions call themselves 1.2 and tell the truth here.
+                (43, Some(version)) if len == 2 => c.version = version,
+                (51, Some(group)) if len >= 2 => c.group = group,
+                _ => {}
+            }
+            at += 4 + len;
         }
-        at += 4 + usize::from(length);
     }
     // A long key can have pushed the version into a later packet. These ciphers have only one.
     if c.cipher >> 8 == 0x13 && c.version == 0x0303 {
@@ -440,5 +465,24 @@ mod tests {
         for end in 0..whole.len() {
             assert_eq!(ja4_in(&whole[..end]), None);
         }
+    }
+
+    #[test]
+    fn server_hello_stops_before_following_handshake_messages() {
+        // TLS 1.2 ServerHello without extensions followed by a Certificate record whose payload contains 0x002b 0x0002 0x0304.
+        let mut sh_body = vec![3, 3];
+        sh_body.extend([7; 32]);
+        sh_body.push(0); // session_id length
+        sh_body.extend([0xc0, 0x2f, 0]); // cipher + compression, no extensions
+        let mut record = vec![0x16, 3, 3, 0, (sh_body.len() + 4) as u8, 2, 0, 0, sh_body.len() as u8];
+        record.extend(&sh_body);
+        // Trailing Certificate handshake record with bytes that resemble supported_versions (43) -> TLS 1.3 and key_share (51) -> group 0x001d.
+        let fake_cert = [0u8, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 0x1d];
+        record.extend([0x16, 3, 3, 0, (fake_cert.len() + 4) as u8, 11, 0, 0, fake_cert.len() as u8]);
+        record.extend(fake_cert);
+        let choice = server_hello(&record).unwrap();
+        assert_eq!(choice.version, 0x0303);
+        assert_eq!(choice.cipher, 0xc02f);
+        assert_eq!(choice.group, 0);
     }
 }

@@ -144,11 +144,13 @@ enum Helper {
         process.arguments = ["-e", apple, prompt, script, "mother"] + arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errors
-        process.terminationHandler = { process in
-            let reason = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        do { try process.run() } catch { return then(.failed("macOS could not ask for the password.")) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = (try? errors.fileHandleForReading.readToEnd()) ?? Data()
+            process.waitUntilExit()
+            let reason = String(decoding: data, as: UTF8.self)
             if process.terminationStatus == 0 { return then(.done) }
             then(reason.contains("-128") ? .declined : .failed(reason.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
-        do { try process.run() } catch { then(.failed("macOS could not ask for the password.")) }
     }
 }

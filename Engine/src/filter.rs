@@ -215,12 +215,29 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_H_IND, link + 4);
     a.jump(JGT, 168, L("sample"), L("little"));
     a.label("icmp?");
-    a.jump(JEQ, 1, L("error?"), Next);
-    a.jump(JEQ, 58, L("error?"), L("drop"));
-    a.label("error?");
+    a.jump(JEQ, 1, L("icmp4"), Next);
+    a.jump(JEQ, 58, L("icmp6"), Next);
+    // Routine link, multicast, and IPsec protocols are ignored; unusual IP protocols are kept for inspection.
+    for routine in [0, 2, 50] {
+        a.jump(JEQ, routine, L("drop"), Next);
+    }
+    a.op(RET, SNAP);
+    a.label("icmp4");
     a.op(LD_B_IND, link);
-    for kind in [1, 3, 11] {
-        a.jump(JEQ, kind, L("little"), Next); // Could not be delivered, in either version of IP
+    for kind in [3, 11] {
+        a.jump(JEQ, kind, L("little"), Next); // Could not be delivered
+    }
+    for kind in [0, 8] {
+        a.jump(JEQ, kind, L("keep"), Next); // Echo request / reply
+    }
+    a.op(RET, 0);
+    a.label("icmp6");
+    a.op(LD_B_IND, link);
+    for kind in [1, 3] {
+        a.jump(JEQ, kind, L("little"), Next); // Could not be delivered
+    }
+    for kind in [128, 129] {
+        a.jump(JEQ, kind, L("keep"), Next); // Echo request / reply
     }
     a.op(RET, 0);
     // The kernel does not know who an app talks to through an open UDP port, such as a VPN. One packet in 64 tells.
@@ -313,9 +330,18 @@ mod tests {
             let sampled = (0..=255u8).filter(|i| keeps(&udp(v6, 50000, 5000, &[[0; 17].as_slice(), &[*i, 0]].concat()))).count();
             assert_eq!(sampled, 4);
         }
-        for (v6, protocol, kept, other) in [(false, 1, [3, 11], [0, 8]), (true, 58, [1, 3], [135, 128])] {
+        for (v6, protocol, kept, other) in [(false, 1, &[0, 3, 8, 11][..], &[5, 13][..]), (true, 58, &[1, 3, 128, 129][..], &[135, 136][..])] {
             assert!(kept.iter().all(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
             assert!(!other.iter().any(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
+        }
+        for v6 in [false, true] {
+            // Unusual raw IP protocols (GRE=47, SCTP=132) pass; routine protocols (HOPOPT=0, IGMP=2, ESP=50) drop.
+            for proto in [47, 132] {
+                assert!(keeps(&ip(v6, proto, &[0; 40], false)));
+            }
+            for proto in [0, 2, 50] {
+                assert!(!keeps(&ip(v6, proto, &[0; 40], false)));
+            }
         }
         assert!(keeps(&udp(false, 5353, 5353, b"hello")) && !keeps(&udp(false, 50000, 5353, b"hello")));
         let arp = |kind: [u8; 2]| [&[9; 12][..], &kind, &[0, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();

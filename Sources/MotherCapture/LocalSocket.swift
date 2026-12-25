@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MotherCore
+import os
 
 /// A socket in a folder that only this user can open.
 enum LocalSocket {
@@ -34,6 +35,120 @@ enum LocalSocket {
     static func connect(_ path: String) -> FileHandle? {
         guard let address = address(path), let handle = make() else { return nil }
         return with(address) { Darwin.connect(handle.fileDescriptor, $0, $1) } ? handle : nil
+    }
+
+    static func connectStream(_ path: String) -> Stream? {
+        guard let address = address(path) else { return nil }
+        let file = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard file >= 0 else { return nil }
+        _ = fcntl(file, F_SETFD, FD_CLOEXEC)
+        var yes: Int32 = 1
+        setsockopt(file, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        guard with(address, { Darwin.connect(file, $0, $1) }) else {
+            Darwin.close(file)
+            return nil
+        }
+        let flags = fcntl(file, F_GETFL)
+        if flags >= 0 { _ = fcntl(file, F_SETFL, flags | O_NONBLOCK) }
+        return Stream(fileDescriptor: file)
+    }
+
+    /// Reads and writes a non-blocking Unix domain socket on a single serial queue, closing the descriptor only in the
+    /// dispatch source's cancel handler so reads/writes can never race with `close()` or raise `NSFileHandleOperationException`.
+    final class Stream: Sendable {
+        private struct State {
+            var closed = false
+            var started = false
+        }
+        private let fd: Int32
+        private let queue = DispatchQueue(label: "mother.socket.stream")
+        private let source: DispatchSourceRead
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(fileDescriptor: Int32) {
+            self.fd = fileDescriptor
+            let source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor, queue: queue)
+            source.setCancelHandler { Darwin.close(fileDescriptor) }
+            self.source = source
+        }
+
+        deinit { tearDown() }
+
+        func start(_ onData: @escaping @Sendable (Data) -> Void) {
+            let canStart = state.withLock { s -> Bool in
+                guard !s.closed, !s.started else { return false }
+                s.started = true
+                return true
+            }
+            guard canStart else { return }
+            let fd = self.fd, source = self.source, state = self.state
+            source.setEventHandler {
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                while state.withLock({ !$0.closed }) {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n > 0 {
+                        onData(Data(buf[..<n]))
+                    } else if n == 0 {
+                        state.withLock { $0.closed = true }
+                        source.cancel()
+                        onData(Data())
+                        return
+                    } else {
+                        let err = errno
+                        if err == EINTR { continue }
+                        if err == EAGAIN || err == EWOULDBLOCK { return }
+                        state.withLock { $0.closed = true }
+                        source.cancel()
+                        onData(Data())
+                        return
+                    }
+                }
+            }
+            source.resume()
+        }
+
+        func write(_ data: Data) {
+            guard !data.isEmpty else { return }
+            let fd = self.fd, state = self.state
+            queue.async {
+                guard state.withLock({ !$0.closed }) else { return }
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var sent = 0
+                    while sent < data.count {
+                        let n = Darwin.write(fd, base + sent, data.count - sent)
+                        if n > 0 {
+                            sent += n
+                        } else if n < 0, errno == EINTR {
+                            continue
+                        } else {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+
+        func close() { tearDown() }
+
+        /// Safe to call from `deinit` or any thread without retaining `self`.
+        private func tearDown() {
+            let (shouldCancel, needsResume) = state.withLock { s -> (Bool, Bool) in
+                guard !s.closed else { return (false, false) }
+                s.closed = true
+                if !s.started {
+                    s.started = true
+                    return (true, true)
+                }
+                return (true, false)
+            }
+            guard shouldCancel else { return }
+            if needsResume {
+                source.setEventHandler {}
+                source.resume()
+            }
+            source.cancel()
+        }
     }
 
     /// Nil when someone else is listening there already, such as another Mother that is open.

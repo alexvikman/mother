@@ -268,4 +268,39 @@ import Testing
         try await Updates.install(release, over: app, fetch: Self.github("", ["Mother-nightly-a1b2c3d.zip": data])) { _ in }
         #expect(try says().contains("nightly-good"))
     }
+
+    @Test func renewalRequiresValidReleaseProofWhenStartedWithOne() throws {
+        let shop = try Workshop(), pub = try shop.key("release")
+        let proofFile = shop.folder.appending(path: "proof").path
+        let app = try shop.app("live", version: "1.0.0", says: "v1")
+        let program = app.appending(path: "Contents/MacOS/Mother").path
+
+        func writeProof(for version: String) throws {
+            let fp = try #require(Fingerprint.of(app))
+            let sig = try shop.sign(Data(Fingerprint.statement(version, fp).utf8), with: "release", for: Fingerprint.namespace)
+            let bare = try #require(SSHSignature.bare(String(decoding: sig, as: UTF8.self)))
+            try Fingerprint.Proof(version: version, signature: bare).save(proofFile)
+        }
+        try writeProof(for: "1.0.0")
+
+        let renewal = try #require(Renewal(app: app, program: program, identifier: "local.mother.test", proofFile: proofFile, keys: [pub]))
+        #expect(!renewal.isDue)
+
+        // Replacing Mother.app with an ad-hoc signed binary without a valid release proof must be rejected.
+        let spoof = try shop.app("spoof", version: "1.1.0", says: "spoof")
+        _ = try FileManager.default.replaceItemAt(app, withItemAt: spoof)
+        #expect(!renewal.isDue)
+
+        // Once a valid Ed25519 release proof for the replacement fingerprint is present, renewal is allowed.
+        try writeProof(for: "1.1.0")
+        #expect(renewal.isDue)
+    }
+
+    @Test func cancelledDownloadThrowsImmediatelyWithoutHanging() async throws {
+        let task = Task {
+            try await Download.fetch(URL(string: "https://example.invalid/test")!, 1024) { _ in }
+        }
+        task.cancel()
+        await #expect(throws: Error.self) { _ = try await task.value }
+    }
 }

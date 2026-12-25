@@ -64,17 +64,48 @@ public final class ProgramInspector {
         return ProgramFacts.Package(about: value("desc"), site: URL(string: value("homepage"))?.host() ?? "")
     }
 
-    /// The file has to belong to the administrator, and so does every folder on the way, or it could be swapped.
-    static func isProtected(_ path: String) -> Bool {
-        var place = URL(filePath: path).resolvingSymlinksInPath()
-        while true {
+    /// The file has to belong to the administrator, and so does every folder (and symlink) on the way, or it could be swapped.
+    static func isProtected(_ path: String) -> Bool { isProtectedPath(path, depth: 0) }
+
+    private static func isProtectedPath(_ path: String, depth: Int) -> Bool {
+        guard depth < 16, path.hasPrefix("/") else { return false }
+        func isEntryProtected(_ itemPath: String) -> (ok: Bool, isLink: Bool) {
             var info = stat()
-            guard stat(place.path, &info) == 0 else { return true }
-            let others = mode_t(S_IWOTH), isSticky = info.st_mode & mode_t(S_ISVTX) != 0
-            if info.st_uid != 0 || info.st_mode & others != 0 && !isSticky || letsOthersIn(place.path) { return false }
-            if place.path == "/" { return true }
-            place.deleteLastPathComponent()
+            guard lstat(itemPath, &info) == 0 else { return (false, false) }
+            let isLink = (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+            let isSticky = info.st_mode & mode_t(S_ISVTX) != 0
+            let worldWritable = info.st_mode & mode_t(S_IWOTH) != 0 && !isSticky
+            let groupWritable = info.st_mode & mode_t(S_IWGRP) != 0 && info.st_gid != 0 && !isSticky
+            if info.st_uid != 0 || (!isLink && (worldWritable || groupWritable || letsOthersIn(itemPath))) {
+                return (false, isLink)
+            }
+            return (true, isLink)
         }
+        guard isEntryProtected("/").ok else { return false }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var current = ""
+        for (index, part) in components.enumerated() {
+            if part == "." { continue }
+            if part == ".." {
+                if let slash = current.lastIndex(of: "/") { current = String(current[..<slash]) }
+                continue
+            }
+            current += "/" + part
+            let check = isEntryProtected(current)
+            guard check.ok else { return false }
+            if check.isLink {
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                let len = readlink(current, &buf, buf.count - 1)
+                guard len > 0 else { return false }
+                let target = String(decoding: buf.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                let parent = current.lastIndex(of: "/").map { String(current[..<$0]) } ?? ""
+                let base = target.hasPrefix("/") ? target : (parent.isEmpty ? "/\(target)" : "\(parent)/\(target)")
+                let tail = components[(index + 1)...].joined(separator: "/")
+                let resolved = tail.isEmpty ? base : "\(base)/\(tail)"
+                return isProtectedPath(resolved, depth: depth + 1)
+            }
+        }
+        return true
     }
 
     /// Whether someone has been given the right to change a file or folder beside the ordinary rights, as `chmod +a` does.
@@ -284,9 +315,10 @@ public final class ProgramInspector {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return [] }
+        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return [] }
-        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let text = String(decoding: data, as: UTF8.self)
         return parseCron(text)
     }
 

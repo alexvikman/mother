@@ -115,8 +115,9 @@ struct KeyStore: Sendable {
         return true
     }
 
-    /// The helper stayed, and still has the key.
+    /// The helper stayed, and still has the key. Only deletes the Keychain copy once the helper confirms it still holds one.
     static func moveBack() {
+        guard case .key = HelperDoor.ask(.key) else { return }
         keychain(mayAsk: true).remove()
         isWithHelper = true
     }

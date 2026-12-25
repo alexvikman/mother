@@ -13,6 +13,8 @@ struct Waiting {
     /// Where it starts, for TCP.
     sequence: u32,
     pieces: quic::Assembly,
+    /// Whether the server name (or ECH marker) has already been emitted while waiting for the rest of a split hello.
+    named: bool,
 }
 
 /// What may be the end of a hello whose beginning has not come yet.
@@ -67,6 +69,7 @@ fn card_name(card: [u8; 6]) -> String {
 /// Metadata extracted from a ClientHello alongside its server name.
 struct ClientMeta {
     how: &'static str,
+    is_whole: bool,
     offers_newest: bool,
     ja4: Option<String>,
 }
@@ -555,7 +558,7 @@ impl Analysis {
                 let early = self.strays.iter().filter(|s| s.key == key);
                 pieces.add(early.map(|s| (u64::from(s.sequence.wrapping_sub(p.sequence)), s.bytes.clone())).collect());
                 self.strays.retain(|s| s.key != key);
-                self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, pieces });
+                self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, pieces, named: false });
             }
         } else if !self.hellos.contains_key(&key) {
             if tls::PORTS.contains(&p.to.port()) && !p.content.is_empty() {
@@ -568,9 +571,9 @@ impl Analysis {
         // In any order. What comes from somewhere else in the connection is too far away to fit.
         w.pieces.add(vec![(u64::from(p.sequence.wrapping_sub(w.sequence)), p.content.to_vec())]);
         let bytes = w.pieces.start();
-        let (hello, offers_newest, ja4) = tls::inspect_client_hello(&bytes);
-        let meta = ClientMeta { how: "tls", offers_newest, ja4 };
-        self.finish(key, hello, &meta, &[], time);
+        let inspected = tls::inspect_client_hello(&bytes);
+        let meta = ClientMeta { how: "tls", is_whole: inspected.is_whole, offers_newest: inspected.offers_newest, ja4: inspected.ja4 };
+        self.finish(key, inspected.hello, &meta, &[], time);
     }
 
     /// What the server chose. `key` goes from the app to the server.
@@ -610,22 +613,31 @@ impl Analysis {
         if !self.hellos.contains_key(&key) {
             Self::make_room(&mut self.hellos, &self.own);
         }
-        let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, pieces: Default::default() });
+        let w = self.hellos.entry(key).or_insert_with(|| Waiting { since: time, sequence: 0, pieces: Default::default(), named: false });
         w.pieces.add(pieces);
         let start = w.pieces.start();
-        let (hello, offers_newest, ja4) = tls::inspect_client_hello_message(&start, true);
-        let meta = ClientMeta { how: "quic", offers_newest, ja4 };
-        self.finish(key, hello, &meta, quic::destination(p.content).unwrap_or_default(), time);
+        let inspected = tls::inspect_client_hello_message(&start, true);
+        let meta = ClientMeta { how: "quic", is_whole: inspected.is_whole, offers_newest: inspected.offers_newest, ja4: inspected.ja4 };
+        self.finish(key, inspected.hello, &meta, quic::destination(p.content).unwrap_or_default(), time);
     }
 
     fn finish(&mut self, key: Pair, hello: tls::Hello, meta: &ClientMeta, called: &[u8], time: f64) {
+        let already_named = self.hellos.get(&key).is_some_and(|w| w.named);
         match hello {
             tls::Hello::Partial => return,
             // Stands in for the real name, which is encrypted.
-            tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => self.line("hidden", key.0, key.1, key.2, &[]),
+            tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => {
+                if !already_named {
+                    self.line("hidden", key.0, key.1, key.2, &[]);
+                }
+            }
             // An address is no name, but could be made to look like where the connection goes.
             tls::Hello::Server(Some(name)) if name.parse::<IpAddr>().is_ok() => {}
-            tls::Hello::Server(Some(name)) => self.line("name", key.0, key.1, key.2, &[&name, meta.how]),
+            tls::Hello::Server(Some(name)) => {
+                if !already_named {
+                    self.line("name", key.0, key.1, key.2, &[&name, meta.how]);
+                }
+            }
             tls::Hello::Server(None) => {}
             tls::Hello::Other => {
                 self.hellos.remove(&key);
@@ -635,9 +647,15 @@ impl Analysis {
         if let Some(fp) = &meta.ja4 {
             self.line("ja4", key.0, key.1, key.2, &[fp]);
         }
-        self.hellos.remove(&key);
-        Self::make_room(&mut self.asking, &self.own);
-        self.asking.insert(key, Asking { since: time, offers_newest: meta.offers_newest, called: called.to_vec(), pieces: Default::default() });
+        if !self.asking.contains_key(&key) {
+            Self::make_room(&mut self.asking, &self.own);
+            self.asking.insert(key, Asking { since: time, offers_newest: meta.offers_newest, called: called.to_vec(), pieces: Default::default() });
+        }
+        if meta.is_whole {
+            self.hellos.remove(&key);
+        } else if let Some(w) = self.hellos.get_mut(&key) {
+            w.named = true;
+        }
     }
 
     /// Strangers go first, so that they cannot push out what this computer has asked.
@@ -1173,5 +1191,47 @@ mod tests {
         }
         a.clean_up(1e6);
         assert!(a.lines.iter().all(|l| !l.contains('\n')));
+    }
+
+    #[test]
+    fn split_client_hello_with_early_sni_still_emits_ja4_without_duplicate_name() {
+        // Build a ClientHello where SNI precedes a 1500-byte padding extension, like post-quantum TLS 1.3 hellos.
+        let sni_host = b"pq.example.com";
+        let mut ext = vec![0, 0];
+        let entry_len = (sni_host.len() + 3) as u16;
+        ext.extend((entry_len + 2).to_be_bytes());
+        ext.extend(entry_len.to_be_bytes());
+        ext.push(0);
+        ext.extend((sni_host.len() as u16).to_be_bytes());
+        ext.extend(sni_host);
+        // Large trailing extension (e.g. key_share / padding).
+        ext.extend([0, 21]);
+        ext.extend(1500u16.to_be_bytes());
+        ext.extend([0u8; 1500]);
+
+        let mut body = vec![3, 3];
+        body.extend([1; 32]);
+        body.push(0); // session_id
+        body.extend([0, 4, 0x13, 1, 0x13, 2, 1, 0]);
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(&ext);
+
+        let mut msg = vec![1, 0];
+        msg.extend((body.len() as u16).to_be_bytes());
+        msg.extend(&body);
+
+        let mut rec = vec![0x16, 3, 1];
+        rec.extend((msg.len() as u16).to_be_bytes());
+        rec.extend(&msg);
+
+        let split = 200; // Packet 1 includes SNI, Packet 2 finishes the ClientHello.
+        let mut a = Analysis::default();
+        a.take(&tcp(false, 50000, 443, 100, PUSH, &rec[..split]), 1.0);
+        assert_eq!(a.lines.iter().filter(|l| l.starts_with("name\t")).count(), 1);
+        assert_eq!(a.lines.iter().filter(|l| l.starts_with("ja4\t")).count(), 0);
+
+        a.take(&tcp(false, 50000, 443, 100 + split as u32, PUSH, &rec[split..]), 1.1);
+        assert_eq!(a.lines.iter().filter(|l| l.starts_with("name\t")).count(), 1);
+        assert_eq!(a.lines.iter().filter(|l| l.starts_with("ja4\t")).count(), 1);
     }
 }

@@ -335,36 +335,50 @@ fn interface_snapshot() -> InterfaceSnapshot {
             match c_int::from((*i.ifa_addr).sa_family) {
                 libc::AF_LINK => {
                     let link = i.ifa_addr.cast::<libc::sockaddr_dl>();
-                    let at = std::mem::offset_of!(libc::sockaddr_dl, sdl_data) + usize::from((*link).sdl_nlen);
-                    if (*link).sdl_alen == 6 && at + 6 <= usize::from((*link).sdl_len) {
-                        cards.insert(i.ifa_addr.cast::<u8>().add(at).cast::<[u8; 6]>().read_unaligned());
+                    let min_dl = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
+                    if usize::from((*i.ifa_addr).sa_len) >= min_dl {
+                        let at = min_dl + usize::from((*link).sdl_nlen);
+                        if (*link).sdl_alen == 6 && at + 6 <= usize::from((*link).sdl_len) {
+                            cards.insert(i.ifa_addr.cast::<u8>().add(at).cast::<[u8; 6]>().read_unaligned());
+                        }
                     }
                 }
                 libc::AF_INET => {
-                    if !i.ifa_netmask.is_null() {
-                        let number = |a: *mut libc::sockaddr| u32::from_be(a.cast::<libc::sockaddr_in>().read_unaligned().sin_addr.s_addr);
-                        networks.push((number(i.ifa_addr), number(i.ifa_netmask)));
-                    }
-                    if is_up {
+                    let addr_off = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
+                    if usize::from((*i.ifa_addr).sa_len) >= addr_off + 4 {
                         let a = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
-                        own.insert(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into());
-                        let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
-                        if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
-                            names.insert(name.into_owned());
+                        if !i.ifa_netmask.is_null() {
+                            // BSD trims trailing zero bytes from ifa_netmask, so sa_len can be smaller than sockaddr_in.
+                            let mut mask = [0u8; 4];
+                            let n = usize::from((*i.ifa_netmask).sa_len).saturating_sub(addr_off).min(4);
+                            if n > 0 {
+                                std::ptr::copy_nonoverlapping(i.ifa_netmask.cast::<u8>().add(addr_off), mask.as_mut_ptr(), n);
+                            }
+                            networks.push((u32::from_be(a.sin_addr.s_addr), u32::from_be_bytes(mask)));
+                        }
+                        if is_up {
+                            own.insert(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into());
+                            let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
+                            if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
+                                names.insert(name.into_owned());
+                            }
                         }
                     }
                 }
                 libc::AF_INET6 if is_up => {
-                    let mut a = i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned().sin6_addr.s6_addr;
-                    // The kernel keeps the interface number inside link-local addresses. Packets do not have it.
-                    if a[0] == 0xfe && a[1] & 0xc0 == 0x80 {
-                        a[2] = 0;
-                        a[3] = 0;
-                    }
-                    own.insert(Ipv6Addr::from(a).into());
-                    let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
-                    if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
-                        names.insert(name.into_owned());
+                    let addr_off = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+                    if usize::from((*i.ifa_addr).sa_len) >= addr_off + 16 {
+                        let mut a = i.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned().sin6_addr.s6_addr;
+                        // The kernel keeps the interface number inside link-local addresses. Packets do not have it.
+                        if a[0] == 0xfe && a[1] & 0xc0 == 0x80 {
+                            a[2] = 0;
+                            a[3] = 0;
+                        }
+                        own.insert(Ipv6Addr::from(a).into());
+                        let name = CStr::from_ptr(i.ifa_name).to_string_lossy();
+                        if !["awdl", "llw", "nan", "anpi"].iter().any(|p| name.starts_with(p)) {
+                            names.insert(name.into_owned());
+                        }
                     }
                 }
                 _ => {}

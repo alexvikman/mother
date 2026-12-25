@@ -133,8 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         if let window, !window.styleMask.contains(.fullScreen) { window.saveFrame(usingName: Self.place) }
         model?.saveEverything()
-        // Ends by itself when Mother does.
-        if model?.recorder.isActive == true { model?.recorder.discard() }
+        // Unconditionally clean up any pending recording (even if tcpdump already exited while a save sheet is open).
+        model?.recorder.discard()
     }
 
     // MARK: - Files
@@ -204,11 +204,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
             }
             do {
-                // The panel has asked already if there was one.
-                try? FileManager.default.removeItem(at: url)
-                try FileManager.default.moveItem(at: file, to: url)
+                let files = FileManager.default
+                if files.fileExists(atPath: url.path) {
+                    // Stage on the destination volume and atomically replace so an existing file is never deleted before the write succeeds.
+                    let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
+                    defer { try? files.removeItem(at: staging) }
+                    let staged = staging.appending(path: url.lastPathComponent)
+                    try files.copyItem(at: file, to: staged)
+                    _ = try files.replaceItemAt(url, withItemAt: staged)
+                    try? files.removeItem(at: file)
+                } else {
+                    try files.moveItem(at: file, to: url)
+                }
                 model.say("Saved \(url.lastPathComponent).")
-            } catch { self.complain("The recording could not be saved", error.localizedDescription) }
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "The recording could not be saved"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "Try Another Location…")
+                alert.addButton(withTitle: "Delete")
+                alert.beginSheetModal(for: window) { [weak self] answer in
+                    if answer == .alertFirstButtonReturn { self?.keep(file) } else { model.recorder.discard() }
+                }
+            }
         }
     }
 

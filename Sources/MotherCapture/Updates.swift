@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 
 /// Newer versions of Mother, from its releases on GitHub.
@@ -357,14 +358,37 @@ enum SSHSignature {
         let signed = Data("SSHSIG".utf8) + piece(purpose) + piece(reserved) + piece(method) + piece(digest)
         return (try? Curve25519.Signing.PublicKey(rawRepresentation: signer))?.isValidSignature(signature, for: signed) ?? false
     }
+
+    /// Verifies a raw 64-byte Ed25519 signature extracted by `bare(_:)` against any of `keys` for `message` and `namespace`.
+    static func isValidBare(_ signature: Data, for message: Data, namespace: String, keys: [String]) -> Bool {
+        guard signature.count == 64 else { return false }
+        let purpose = Data(namespace.utf8), reserved = Data()
+        let digests: [(Data, Data)] = [
+            (Data("sha512".utf8), Data(SHA512.hash(data: message))),
+            (Data("sha256".utf8), Data(SHA256.hash(data: message))),
+        ]
+        for line in keys {
+            guard let rawKey = key(line: line), let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey) else { continue }
+            for (method, digest) in digests {
+                let signed = Data("SSHSIG".utf8) + piece(purpose) + piece(reserved) + piece(method) + piece(digest)
+                if publicKey.isValidSignature(signature, for: signed) { return true }
+            }
+        }
+        return false
+    }
 }
 
 /// Fetches one file, without cookies, caches or anything else that stays behind.
 final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    // All of it is only used on the session's queue, one thing at a time.
+    private struct Gate {
+        var result: CheckedContinuation<Data, Error>?
+        var outcome: Result<Data, Error>?
+        var cancelled = false
+    }
+    private let gate = OSAllocatedUnfairLock(uncheckedState: Gate())
+    // All of these are only used on the session's serial delegate queue, one callback at a time.
     private var data = Data()
     private var problem: Updates.Problem?
-    private var result: CheckedContinuation<Data, Error>?
     private var expected = 0.0
     private let most: Int, progress: @Sendable (Double) -> Void
 
@@ -385,8 +409,31 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         defer { session.finishTasksAndInvalidate() }
         let task = session.dataTask(with: url)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { download.result = $0; task.resume() }
-        } onCancel: { task.cancel() }
+            try await withCheckedThrowingContinuation { continuation in
+                let immediate: Result<Data, Error>? = download.gate.withLockUnchecked { state in
+                    if let outcome = state.outcome {
+                        state.outcome = nil
+                        return outcome
+                    }
+                    if state.cancelled { return .failure(CancellationError()) }
+                    state.result = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            let pending: CheckedContinuation<Data, Error>? = download.gate.withLockUnchecked { state in
+                state.cancelled = true
+                defer { state.result = nil }
+                return state.result
+            }
+            task.cancel()
+            pending?.resume(throwing: CancellationError())
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -422,8 +469,15 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let answer: Result<Data, Error> = if let problem { .failure(problem) } else if let error { .failure(error) } else { .success(data) }
-        result?.resume(with: answer)
-        result = nil
+        let pending: CheckedContinuation<Data, Error>? = gate.withLockUnchecked { state in
+            if let result = state.result {
+                state.result = nil
+                return result
+            }
+            if !state.cancelled { state.outcome = answer }
+            return nil
+        }
+        pending?.resume(with: answer)
     }
 
     /// How long to wait when GitHub has had enough: 60 questions an hour, shared by everyone behind the same address.

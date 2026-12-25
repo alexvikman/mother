@@ -113,6 +113,8 @@ final class SettingsModel: ObservableObject {
     /// Simulated traffic has no helper and no history.
     var isReal: Bool { monitor != nil || isSample }
     private var isSample = false
+    private var summaryTask: Task<Void, Never>?
+    private var eraseTask: Task<Void, Never>?
     @Published var section = SettingsSection.general
 
     init(_ monitor: Monitor?, _ archive: Archive?, _ updater: Updater?, _ permits: Permits?, _ notifier: Notifier?, _ lists: ListKeeper?) {
@@ -143,7 +145,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
         guard !isSample else { return }
         // Only when something is new, or the whole form would be laid out every second.
         func set<T: Equatable>(_ path: ReferenceWritableKeyPath<SettingsModel, T>, _ value: T) { if self[keyPath: path] != value { self[keyPath: path] = value } }
-        set(\.opensAtLogin, SMAppService.mainApp.status == .enabled)
+        if section == .general { set(\.opensAtLogin, SMAppService.mainApp.status == .enabled) }
         set(\.staysOpen, Preferences.staysOpen)
         set(\.showsInMenuBar, Preferences.showsInMenuBar)
         set(\.days, Preferences.days)
@@ -196,8 +198,7 @@ m.keyStatus = "For URLhaus and ThreatFox."
         if let archive {
             set(\.trouble, archive.trouble)
             set(\.isLost, archive.isLost)
-            let summary = archive.summary(), size = Int64(summary.bytes).formatted(.byteCount(style: .file))
-            set(\.saved, summary.since.map { "Since \(Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .omitted)), \(size)" } ?? "Nothing yet")
+            if section == .history { refreshSummary() }
         }
         if let permits {
             func time(_ seconds: Double) -> String { Date(timeIntervalSince1970: seconds).formatted(date: .omitted, time: .shortened) }
@@ -271,13 +272,36 @@ m.keyStatus = "For URLhaus and ThreatFox."
     func update() { updater?.offer() }
     func showInMenuBar(_ on: Bool) { Preferences.showsInMenuBar = on; refresh(); onMenuBar?() }
 
+    private func refreshSummary(force: Bool = false) {
+        guard let archive else { return }
+        if !force, summaryTask != nil { return }
+        summaryTask?.cancel()
+        summaryTask = Task { @MainActor [weak self] in
+            defer { self?.summaryTask = nil }
+            let summary = await archive.summaryAsync()
+            guard !Task.isCancelled, let self else { return }
+            let size = Int64(summary.bytes).formatted(.byteCount(style: .file))
+            let text = summary.since.map { "Since \(Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .omitted)), \(size)" } ?? "Nothing yet"
+            if self.saved != text { self.saved = text }
+        }
+    }
+
     /// Asks first when something would be lost.
     func keep(_ new: Int, in window: NSWindow?) {
         guard new != days else { return }
-        let apply = { [self] in Preferences.days = new; archive?.keep(days: new); refresh() }
-        let since = archive?.summary().since ?? .infinity
-        guard new > 0, since < Date().timeIntervalSince1970 - Double(new) * 86400 else { return apply() }
-        confirm("Erase what is older than \(new) days?", "This cannot be undone.", "Erase", in: window, then: apply)
+        let apply = { [self] in
+            Preferences.days = new
+            archive?.keep(days: new)
+            refresh()
+            refreshSummary(force: true)
+        }
+        guard new > 0, let archive else { return apply() }
+        Task { @MainActor [weak self] in
+            let since = await archive.summaryAsync().since ?? .infinity
+            guard let self else { return }
+            guard since < Date().timeIntervalSince1970 - Double(new) * 86400 else { return apply() }
+            self.confirm("Erase what is older than \(new) days?", "This cannot be undone.", "Erase", in: window, then: apply)
+        }
     }
 
     func erase(in window: NSWindow?) {
@@ -287,8 +311,14 @@ m.keyStatus = "For URLhaus and ThreatFox."
             permits?.forgetAll()
             monitor?.forgetHistory()
             monitor?.say("All history has been erased.")
-            archive?.finish()
             refresh()
+            eraseTask?.cancel()
+            eraseTask = Task { @MainActor [weak self] in
+                await self?.archive?.whenFinished()
+                guard !Task.isCancelled, let self else { return }
+                self.refresh()
+                self.refreshSummary(force: true)
+            }
         }
     }
 
@@ -606,13 +636,18 @@ final class SettingsPane {
             if let focus = console.window?.firstResponder as? NSView, focus.isDescendant(of: view) { console.window?.makeFirstResponder(console) }
             return view.removeFromSuperview()
         }
-        if model.section != section { model.section = section }
+        if model.section != section {
+            model.section = section
+            model.refresh()
+        }
         view.frame = NSRect(r)
         guard view.superview == nil else { return }
         model.begin()
         console.addSubview(view)
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.view.window?.occlusionState.contains(.visible) == true { self?.model.refresh() } }
+            MainActor.assumeIsolated {
+                if !NSApp.isHidden, self?.view.window?.occlusionState.contains(.visible) == true { self?.model.refresh() }
+            }
         }
     }
 

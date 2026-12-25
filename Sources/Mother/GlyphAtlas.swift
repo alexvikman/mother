@@ -31,7 +31,7 @@ struct GlyphAtlas {
     let texture: MTLTexture
     let metrics: FontMetrics
 
-    init(device: MTLDevice, font: NSFont, scale: CGFloat, characters: [Character] = Glyphs.all, shifts: Int = shifts, theme: Theme = .standard) {
+    init(device: MTLDevice, font: NSFont, scale: CGFloat, characters: [Character] = Glyphs.all, shifts: Int = shifts, theme: Theme = .standard) throws {
         let lines = characters.map {
             let capital = String($0).uppercased()
             return CTLineCreateWithAttributedString(NSAttributedString(
@@ -43,8 +43,11 @@ struct GlyphAtlas {
         let width = Int((advances.max() ?? 0).rounded(.up) + 2 * padding) + (shifts > 1 ? 1 : 0)
         let height = Int((font.ascender - font.descender).rounded(.up) + 2 + 2 * lift)
         let w = width * Self.columns, h = height * Self.rows(characters.count * shifts)
-        let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        guard w > 0, h > 0, w <= 16384, h <= 16384,
+              let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            throw RendererError.outOfMemory
+        }
         context.setFillColor(gray: 0, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: w, height: h))
         if theme.glow > 0 { context.setShadow(offset: .zero, blur: lift, color: CGColor(gray: 1, alpha: 0.55)) }
@@ -60,8 +63,11 @@ struct GlyphAtlas {
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: w, height: h, mipmapped: false)
         descriptor.usage = .shaderRead
-        texture = device.makeTexture(descriptor: descriptor)!
-        texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: context.data!, bytesPerRow: w)
+        guard let tex = device.makeTexture(descriptor: descriptor), let bytes = context.data else {
+            throw RendererError.outOfMemory
+        }
+        texture = tex
+        texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: w)
         metrics = FontMetrics(cell: SIMD2(Float(width), Float(height)) / Float(scale), padding: Float(padding / scale), lift: Float(lift / scale), scale: Float(scale),
                               advances: advances.map { Float($0 / scale) })
     }

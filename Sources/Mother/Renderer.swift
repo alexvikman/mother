@@ -19,7 +19,8 @@ struct Uniforms {
 @MainActor
 final class Renderer {
     static let framesInFlight = 2
-    static let maxQuads = 32768
+    static let initialQuads = 32768
+    static let maxQuads = 1_048_576
 
     let device: MTLDevice
     let queue: MTLCommandQueue
@@ -34,7 +35,8 @@ final class Renderer {
     private var picture: MTLTexture?
     /// How far the rain has fallen.
     var steps: UInt32 = 600
-    private let buffers: [MTLBuffer]
+    private var buffers: [MTLBuffer]
+    private var capacities: [Int]
     private let available = DispatchSemaphore(value: framesInFlight)
     private var frameIndex = 0
 
@@ -51,11 +53,12 @@ final class Renderer {
         pipeline = try Self.pipeline(device, library, outputFormat, "quadVertex", "quadFragment")
 
         buffers = try (0..<Self.framesInFlight).map { _ in
-            guard let b = device.makeBuffer(length: Self.maxQuads * MemoryLayout<Quad>.stride, options: .storageModeShared) else {
+            guard let b = device.makeBuffer(length: Self.initialQuads * MemoryLayout<Quad>.stride, options: .storageModeShared) else {
                 throw RendererError.outOfMemory
             }
             return b
         }
+        capacities = Array(repeating: Self.initialQuads, count: Self.framesInFlight)
         try use(Palette.theme)
     }
 
@@ -79,8 +82,8 @@ final class Renderer {
         func whole(_ fragment: String) throws -> MTLRenderPipelineState { try Self.pipeline(device, library, outputFormat, "wholeVertex", fragment) }
         let newTube = theme == .muthur ? try whole("tubeFragment") : nil
         let signs = (0xFF66...0xFF9D).map { Character(UnicodeScalar($0)!) } + Array("0123456789:.=*+-<>")
-        let newRain = theme == .matrix ? (try whole("rainFragment"), GlyphAtlas(device: device, font: .monospacedSystemFont(ofSize: 13 * points, weight: .regular), scale: points, characters: signs, shifts: 1), signs.count) : nil
-        atlases = Face.allCases.map { GlyphAtlas(device: device, font: theme.font($0, scale: points), scale: points, theme: theme) }
+        let newRain = theme == .matrix ? (try whole("rainFragment"), try GlyphAtlas(device: device, font: .monospacedSystemFont(ofSize: 13 * points, weight: .regular), scale: points, characters: signs, shifts: 1), signs.count) : nil
+        atlases = try Face.allCases.map { try GlyphAtlas(device: device, font: theme.font($0, scale: points), scale: points, theme: theme) }
         atlasTextures = atlases.map(\.texture)
         (tube, rain, picture, scale) = (newTube, newRain, nil, Float(points))
     }
@@ -103,8 +106,17 @@ final class Renderer {
         let semaphore = available
         commands.addCompletedHandler { _ in semaphore.signal() }
         frameIndex = (frameIndex + 1) % Self.framesInFlight
+        let needed = min(model.canvas.quads.count, Self.maxQuads)
+        if needed > capacities[frameIndex] {
+            var next = max(capacities[frameIndex], Self.initialQuads)
+            while next < needed { next = min(next * 2, Self.maxQuads) }
+            if let grown = device.makeBuffer(length: next * MemoryLayout<Quad>.stride, options: .storageModeShared) {
+                buffers[frameIndex] = grown
+                capacities[frameIndex] = next
+            }
+        }
         let buffer = buffers[frameIndex]
-        let count = min(model.canvas.quads.count, Self.maxQuads)
+        let count = min(needed, capacities[frameIndex])
         model.canvas.quads.withUnsafeBytes {
             if let source = $0.baseAddress {
                 buffer.contents().copyMemory(from: source, byteCount: count * MemoryLayout<Quad>.stride)

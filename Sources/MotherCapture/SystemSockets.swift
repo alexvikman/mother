@@ -12,7 +12,7 @@ final class SystemSockets: Sendable {
                        "rxBytes", "txBytes", "rxPackets", "txPackets", "txRetransmittedBytes", "rxOutOfOrderBytes", "rttAverage", "rttMinimum", "txWindow"]
 
     private struct Inner {
-        var connection: FileHandle?
+        var connection: LocalSocket.Stream?
         var isWatching = false
         /// Tells a connection from the one before it.
         var run: UInt64 = 0
@@ -34,29 +34,30 @@ final class SystemSockets: Sendable {
 
     /// Connects if that has not been done. Tries again now and then when it does not work.
     func start(_ now: Double) {
-        let isDue = inner.withLockUnchecked { state in
-            guard state.connection == nil, now - state.tried > 10 else { return false }
+        let expected: UInt64? = inner.withLockUnchecked { state in
+            guard state.connection == nil, now - state.tried > 10 else { return nil }
             state.tried = now
+            state.run += 1
+            return state.run
+        }
+        guard let run = expected, let connection = LocalSocket.connectStream(socket) else { return }
+        let installed = inner.withLockUnchecked { state -> Bool in
+            guard state.run == run, state.connection == nil else { return false }
+            state.connection = connection
             return true
         }
-        guard isDue, let connection = LocalSocket.connect(socket) else { return }
-        let run = inner.withLockUnchecked { $0.connection = connection; $0.run += 1; return $0.run }
-        connection.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            self?.take(data, run)
-        }
+        guard installed else { connection.close(); return }
+        connection.start { [weak self] data in self?.take(data, run) }
     }
 
     /// Ends the connection, and with it the helper's process. Nothing more is known about the sockets.
     func stop() {
-        let old: FileHandle? = inner.withLockUnchecked { state in
+        let old: LocalSocket.Stream? = inner.withLockUnchecked { state in
             guard state.connection != nil else { return nil }
             defer { state.connection = nil; state.isWatching = false; state.rest = Data(); state.run += 1; state.gone = Array(state.known.keys) }
             return state.connection
         }
-        old?.readabilityHandler = nil
-        try? old?.close()
+        old?.close()
     }
 
     /// All that is known now, and which have ended since last time.
@@ -109,7 +110,7 @@ final class SystemSockets: Sendable {
             return (false, question)
         }
         if let question, let answer = HelperDoor.answer(question, .sockets) {
-            try? inner.withLockUnchecked { $0.run == run ? $0.connection : nil }?.write(contentsOf: Data(answer.utf8))
+            inner.withLockUnchecked { $0.run == run ? $0.connection : nil }?.write(Data(answer.utf8))
         }
         if isOver { stop() }
     }
