@@ -299,4 +299,97 @@ import Testing
         let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
         #expect(mode == 0o600)
     }
+
+    @Test func answersPingAndCancelsWhileToolIsWaiting() async throws {
+        let started = Locked(false), pingDone = Locked(false), cancelled = Locked(false), responses = Locked<[String]>([])
+        let server = MCPServer(askWithCancel: { _, _, isCancelled in
+            started.value = true
+            let end = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < end {
+                if isCancelled() {
+                    cancelled.value = true
+                    throw CancellationError()
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return "too late"
+        })
+        server.dispatch(line: #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"security_check"}}"#) { reply in
+            responses.change { $0.append(reply) }
+        }
+        for _ in 0..<200 where !started.value { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(started.value)
+        // Ping must be answered immediately while the tool call is still blocked.
+        server.dispatch(line: #"{"jsonrpc":"2.0","id":11,"method":"ping"}"#) { reply in
+            responses.change { $0.append(reply) }
+            pingDone.value = true
+        }
+        for _ in 0..<100 where !pingDone.value { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(pingDone.value)
+        // Cancel the in-flight tool call.
+        server.dispatch(line: #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#) { _ in }
+        for _ in 0..<200 where !cancelled.value { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(cancelled.value)
+        try await Task.sleep(for: .milliseconds(50))
+        // Only the ping response should have been emitted.
+        #expect(responses.value.count == 1 && responses.value[0].contains(#""id":11"#))
+    }
+
+    @Test func inquiryDeskDefersWatchSnapshotUntilPermitted() throws {
+        let path = NSTemporaryDirectory() + "m\(UInt32.random(in: 0...(.max)))/ask.sock", w = watch()
+        let watchCalls = Locked(0)
+        let sealer = Sealer(SymmetricKey(size: .bits256)), claude = Asker(identity: "team:X:claude", name: "claude", signature: "", pid: 7, session: 1), permits = Permits { _ in true }
+        let desk = try #require(InquiryDesk(path: path, inquiry: Inquiry { [] }, permits: permits, key: { sealer }) {
+            watchCalls.change { $0 += 1 }
+            return w
+        })
+        defer { withExtendedLifetime(desk) { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) } }
+        // Probe connect and waiting permission checks must not trigger a MainActor watch snapshot.
+        _ = LocalSocket.connect(path)
+        _ = InquiryDesk.ask(path, "network_overview", [:], sealer: sealer, asker: claude)
+        _ = InquiryDesk.ask(path, "network_overview", [:], sealer: sealer, asker: claude)
+        #expect(watchCalls.value == 0)
+        // Once permitted, watch is fetched.
+        permits.answer(claude, true)
+        #expect(try #require(InquiryDesk.ask(path, "network_overview", [:], sealer: sealer, asker: claude)).get().contains("a test"))
+        #expect(watchCalls.value == 1)
+    }
+
+    @Test func enforcesStrictJSONTypesSchemasAndProtocolErrors() throws {
+        let server = MCPServer { _, _ in "ok" }
+        func code(_ line: String) throws -> Int? { (try send(server, line)?["error"] as? [String: Any])?["code"] as? Int }
+        #expect(try code("[1,2,3]") == -32600, "Non-object valid JSON is Invalid Request, not Parse Error")
+        #expect(try code(#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#) == -32600, "Boolean id is invalid in MCP")
+        #expect(try code(#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[1,2]}"#) == -32602)
+        #expect(try code(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"security_check","arguments":"bad"}}"#) == -32602)
+
+        // Check tool schema metadata and idempotentHint.
+        let tools = try #require((try send(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        let propose = try #require(tools.first { $0["name"] as? String == "propose_rule" })
+        #expect((propose["annotations"] as? [String: Any])?["idempotentHint"] as? Bool == false)
+        let listConn = try #require(tools.first { $0["name"] as? String == "list_connections" })
+        let props = try #require((listConn["inputSchema"] as? [String: Any])?["properties"] as? [String: [String: Any]])
+        #expect(props["sort"]?["enum"] as? [String] == ["newest", "traffic", "app"])
+        #expect(props["limit"]?["minimum"] as? Int == 1 && props["limit"]?["maximum"] as? Int == 500)
+
+        // JSON Bool vs Number confusion, float truncation, and unknown arguments must be rejected.
+        let badCalls: [(String, [String: Any])] = [
+            ("inspect_program", ["pid": true]),
+            ("inspect_program", ["pid": 1.5]),
+            ("list_connections", ["limit": true]),
+            ("list_connections", ["limit": 1.5]),
+            ("list_connections", ["include_ended": "false"]),
+            ("list_connections", ["include_ended": 1]),
+            ("list_connections", ["host": "example.com"]),
+            ("try_rule", ["app": "Safari", "event": "sent", "megabytes": true]),
+            ("try_rule", ["app": "Safari", "bogus": 1]),
+        ]
+        for (tool, args) in badCalls {
+            #expect(throws: Inquiry.Mistake.self, "\(tool) \(args)") { try ask(tool, args) }
+        }
+
+        // ISO-8601 timestamps with fractional seconds must parse.
+        #expect(Inquiry.date("2026-01-31T22:00:00.123Z", isEnd: false) != nil)
+        #expect(Inquiry.date("2026-01-31T22:00:00.000+01:00", isEnd: true) != nil)
+    }
 }

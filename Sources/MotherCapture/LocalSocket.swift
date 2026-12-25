@@ -222,16 +222,19 @@ public final class InquiryDesk: @unchecked Sendable {
         self.wantsIn = wantsIn
         let listenerFD = listener.fileDescriptor
         let worker = Worker()
+        let fetchWatch: @Sendable () -> Watch = {
+            let box = Box(), done = DispatchSemaphore(value: 0)
+            Task(executorPreference: worker) { box.watch = await watch(); done.signal() }
+            done.wait()
+            return box.watch!
+        }
         let thread = Thread { [weak self] in
             while true {
                 switch LocalSocket.acceptResult(listenerFD) {
                 case .client(let client):
                     guard let self else { return }
-                    // One at a time, as each is over in a moment.
-                    let box = Box(), done = DispatchSemaphore(value: 0)
-                    Task(executorPreference: worker) { box.watch = await watch(); done.signal() }
-                    done.wait()
-                    self.serve(client, box.watch!)
+                    // Read, authenticate, and verify permissions before taking a MainActor watch snapshot.
+                    self.serve(client, fetchWatch)
                 case .rejected:
                     if self == nil { return }
                     continue
@@ -260,7 +263,7 @@ public final class InquiryDesk: @unchecked Sendable {
         }
     }
 
-    private func serve(_ client: FileHandle, _ watch: Watch) {
+    private func serve(_ client: FileHandle, _ fetchWatch: () -> Watch) {
         // For all of it, as someone who sends a letter now and then would otherwise keep everyone else waiting.
         LocalSocket.patience(client, seconds: 2)
         let end = ContinuousClock.now + .seconds(5)
@@ -274,7 +277,7 @@ public final class InquiryDesk: @unchecked Sendable {
             question += part[..<length]
         }
         guard let length = question.firstIndex(of: 10), let asked = try? JSONSerialization.jsonObject(with: question[..<length]) as? [String: Any],
-              let reply = reply(to: asked, watch, from: client) else { return }
+              let reply = reply(to: asked, fetchWatch, from: client) else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: reply) else { return }
         let last = ContinuousClock.now + .seconds(10)
         var sent = 0
@@ -289,15 +292,15 @@ public final class InquiryDesk: @unchecked Sendable {
     /// Only questions sealed with Mother's key are answered, and the answer is sealed too. Who is at the other end of the socket is then of
     /// no importance: those without the key cannot ask, and learn nothing from listening in or passing it on. Only the last versions before
     /// `Renewal` are told by who they are instead, as they had the key until Mother was updated.
-    private func reply(to asked: [String: Any], _ watch: Watch, from client: FileHandle) -> [String: Any]? {
+    private func reply(to asked: [String: Any], _ fetchWatch: () -> Watch, from client: FileHandle) -> [String: Any]? {
         guard let sealed = asked["sealed"] as? String else {
             guard let tool = asked["tool"] as? String, let arguments = asked["arguments"] as? [String: Any], let asker = Earlier.asker(at: client) else { return ["mistake": Self.noKey] }
-            let (kind, text) = answer(tool, arguments, watch, asker)
+            let (kind, text) = answer(tool, arguments, fetchWatch, asker)
             return [kind == "answer" ? kind : "mistake": text]
         }
         guard let sealer = key(), let data = Data(base64Encoded: sealed), let f = sealer.open(data, "question"), f.count == 8, let pid = pid_t(f[6]), let session = UInt64(f[7]),
               let arguments = try? JSONSerialization.jsonObject(with: Data(f[2].utf8)) as? [String: Any] else { return ["unsealed": true] }
-        let (kind, text) = answer(f[1], arguments, watch, f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5], pid: pid, session: session))
+        let (kind, text) = answer(f[1], arguments, fetchWatch, f[3].isEmpty ? nil : Asker(identity: f[3], name: f[4], signature: f[5], pid: pid, session: session))
         // With the number of the question, so that an old answer cannot be given to a new one.
         guard let closed = try? sealer.close([f[0], kind, text], "answer") else { return nil }
         return ["sealed": closed.base64EncodedString()]
@@ -305,7 +308,7 @@ public final class InquiryDesk: @unchecked Sendable {
 
     static let noKey = "This connection to Mother has no key, so the Mother that is open cannot tell who is asking. It may be from before Mother was updated. Ask the user to reconnect mother, in Claude Code with /mcp, or to start a new session with the assistant. If that does not help, ask them to open Mother and look under History in its settings"
 
-    private func answer(_ tool: String, _ arguments: [String: Any], _ watch: Watch, _ asker: Asker?) -> (String, String) {
+    private func answer(_ tool: String, _ arguments: [String: Any], _ fetchWatch: () -> Watch, _ asker: Asker?) -> (String, String) {
         guard let asker else {
             return ("mistake", "Mother gives nothing out, as it cannot be sure which program is asking. Only programs signed by a known developer can be let in, and no scripts, such as those run by Python or Node")
         }
@@ -317,6 +320,7 @@ public final class InquiryDesk: @unchecked Sendable {
             return ("waiting", "Mother is asking the user right now, in its window, whether \(asker.name) may see the traffic. Tell the user, and ask again once they have answered")
         case nil: return ("mistake", "Other programs are waiting for the user to let them in. Tell the user to answer in Mother's window, and then ask again")
         }
+        let watch = fetchWatch()
         if tool == Inquiry.proposal { return suggest(arguments, watch, asker) }
         do { return ("answer", try inquiry.answer(tool, arguments, watch, past: Inquiry.usesHistory(tool) ? past(watch) : .none)) } catch { return ("mistake", "\(error)") }
     }
@@ -345,12 +349,16 @@ public final class InquiryDesk: @unchecked Sendable {
     }
 
     /// Asks again for a while when the user has to answer first, so that the assistant gets what it asked for.
-    static func patiently(seconds: Double = 45, _ ask: () -> Result<String, Inquiry.Mistake>?) -> Result<String, Inquiry.Mistake>? {
+    static func patiently(seconds: Double = 45, isCancelled: @Sendable () -> Bool = { false }, _ ask: () -> Result<String, Inquiry.Mistake>?) -> Result<String, Inquiry.Mistake>? {
         let end = ContinuousClock.now + .seconds(seconds)
         while true {
+            if isCancelled() { return nil }
             let reply = ask()
-            guard case .failure(let mistake)? = reply, mistake.isWaiting, ContinuousClock.now < end else { return reply }
-            Thread.sleep(forTimeInterval: min(1, seconds / 10))
+            guard case .failure(let mistake)? = reply, mistake.isWaiting, ContinuousClock.now < end, !isCancelled() else { return reply }
+            let wake = min(ContinuousClock.now + .seconds(min(1, seconds / 10)), end)
+            while ContinuousClock.now < wake && !isCancelled() {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
     }
 

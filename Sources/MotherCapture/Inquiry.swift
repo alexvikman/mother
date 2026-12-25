@@ -43,10 +43,16 @@ public final class Inquiry {
     }
     typealias Object = [String: Any]
 
+    struct Parameter {
+        let name: String, type: String, description: String
+        var choices: [String]? = nil
+        var minimum: Int? = nil
+        var maximum: Int? = nil
+    }
+
     struct Tool {
         let name: String, title: String, description: String
-        /// Name, type, description.
-        var parameters: [(String, String, String)] = []
+        var parameters: [Parameter] = []
         /// Everything else only reads.
         var asksUser = false
     }
@@ -59,17 +65,21 @@ public final class Inquiry {
         + "Example: process:safari !country:us. Example: to:internet (country not in (eu, us, unknown) or encrypted:no)"
 
     /// What a rule is made of, for trying it and for suggesting it.
-    private static let ruleHelp = [
-        ("app", "string", "Name of the app, as in list_connections, such as Dropbox. Matches any app with this in its name."),
-        ("site", "string", "Domain, such as example.com. Matches everything with this in its name. With an app, only when that app uses it."),
-        ("filter", "string", "Instead of an app and a site. \(filterHelp.replacingOccurrences(of: " and /.../ is a regular expression", with: "")). Regular expressions cannot be used here."),
-        ("event", "string", "contact (default) as soon as it happens, or sent, received, used or connections for more than so much."),
-        ("megabytes", "number", "How much, for sent, received and used. 1000 is 1 GB."), ("times", "number", "How many, for connections."),
-        ("per", "string", "day (default) or hour: how long sent, received, used and connections are counted."),
-        ("action", "string", "tell (default) or block. Mother cannot block real traffic yet, so a rule that blocks only shows what it would have stopped."),
+    private static let ruleHelp: [Parameter] = [
+        Parameter(name: "app", type: "string", description: "Name of the app, as in list_connections, such as Dropbox. Matches any app with this in its name."),
+        Parameter(name: "site", type: "string", description: "Domain, such as example.com. Matches everything with this in its name. With an app, only when that app uses it."),
+        Parameter(name: "filter", type: "string", description: "Instead of an app and a site. \(filterHelp.replacingOccurrences(of: " and /.../ is a regular expression", with: "")). Regular expressions cannot be used here."),
+        Parameter(name: "event", type: "string", description: "contact (default) as soon as it happens, or sent, received, used or connections for more than so much.", choices: Watched.Event.allCases.map(\.rawValue)),
+        Parameter(name: "megabytes", type: "number", description: "How much, for sent, received and used. 1000 is 1 GB."),
+        Parameter(name: "times", type: "number", description: "How many, for connections."),
+        Parameter(name: "per", type: "string", description: "day (default) or hour: how long sent, received, used and connections are counted.", choices: Watched.Period.allCases.map(\.rawValue)),
+        Parameter(name: "action", type: "string", description: "tell (default) or block. Mother cannot block real traffic yet, so a rule that blocks only shows what it would have stopped.", choices: Watched.Action.allCases.map(\.rawValue)),
     ]
 
-    static let periodHelp = [("from", "string", "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."), ("to", "string", "End of the period. Default now.")]
+    static let periodHelp: [Parameter] = [
+        Parameter(name: "from", type: "string", description: "Start of the period, such as 2026-01-31 or 2026-01-31T22:00, in local time."),
+        Parameter(name: "to", type: "string", description: "End of the period. Default now."),
+    ]
 
     static let tools = [
         Tool(name: "security_check", title: "Look for signs of intrusion",
@@ -80,19 +90,29 @@ public final class Inquiry {
              description: "What is going on right now and since watching started: busiest apps, what kinds of services they use, countries, owners of networks, network interfaces, health, what is new, other devices on the local network and how much each network has been used this month."),
         Tool(name: "list_connections", title: "List connections",
              description: "Connections of apps on this Mac, open and ended, with destination, what it is for, country, owner of the network, encryption and traffic. The last 24 hours unless told otherwise, and up to 30 days back.",
-             parameters: [("filter", "string", filterHelp), ("include_ended", "boolean", "Also those that have ended. Default true."),
-                          ("sort", "string", "newest (default), traffic or app."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
+             parameters: [
+                Parameter(name: "filter", type: "string", description: filterHelp),
+                Parameter(name: "include_ended", type: "boolean", description: "Also those that have ended. Default true."),
+                Parameter(name: "sort", type: "string", description: "newest (default), traffic or app.", choices: ["newest", "traffic", "app"]),
+                Parameter(name: "limit", type: "integer", description: "At most this many, 1 to 500. Default 50.", minimum: 1, maximum: 500),
+             ] + periodHelp),
         Tool(name: "history", title: "Look back",
              description: "Summary of a period up to 30 days back: traffic per day and hour, what it was for and where it went, programs that were seen for the first time, and those that used the network most. "
                 + "For questions such as \"what is new this week?\" and \"what happened last night?\". The last 7 days unless told otherwise.", parameters: periodHelp),
         Tool(name: "inspect_program", title: "Inspect a program",
              description: "Everything known about one app or process: file, signature, what started it, whether it starts by itself, where it connects and how regularly, and its open ports. Looks at all that is saved, also for programs that have been deleted.",
-             parameters: [("name", "string", "Name of the app or process, or part of it."), ("pid", "integer", "Process id, instead of a name.")]),
+             parameters: [
+                Parameter(name: "name", type: "string", description: "Name of the app or process, or part of it."),
+                Parameter(name: "pid", type: "integer", description: "Process id, instead of a name.", minimum: 1),
+             ]),
         Tool(name: "list_open_ports", title: "List open ports",
              description: "Ports that programs on this Mac have open, who can reach them and who signed the program. Also programs that read or send packets straight through the network card, without a port."),
         Tool(name: "dns_lookups", title: "List DNS lookups",
              description: "Names that have been looked up: the latest, the most common and those that failed. It is not known which app asked. The last 24 hours unless told otherwise, and up to 30 days back. Needs Mother's helper.",
-             parameters: [("contains", "string", "Only names with this in them."), ("limit", "integer", "At most this many, 1 to 500. Default 50.")] + periodHelp),
+             parameters: [
+                Parameter(name: "contains", type: "string", description: "Only names with this in them."),
+                Parameter(name: "limit", type: "integer", description: "At most this many, 1 to 500. Default 50.", minimum: 1, maximum: 500),
+             ] + periodHelp),
         Tool(name: "list_rules", title: "List the user's own rules",
              description: "What the user has asked Mother to tell them about or to block, such as when an app has sent more than 1 GB in a day, and how often it has happened today. What has been new lately is in network_overview."),
         Tool(name: "try_rule", title: "Try a rule on the history",
@@ -164,7 +184,41 @@ public final class Inquiry {
 
     static func usesHistory(_ tool: String) -> Bool { !["network_overview", "list_open_ports", "list_rules", proposal].contains(tool) }
 
+    /// Distinguishes JSON booleans (`CFBoolean`) from JSON numbers (`NSNumber`) returned by `JSONSerialization`.
+    static func isBool(_ value: Any) -> Bool { CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() }
+
+    static func boolArgument(_ arguments: [String: Any], _ name: String, default fallback: Bool) throws -> Bool {
+        guard let raw = arguments[name], !(raw is NSNull) else { return fallback }
+        guard isBool(raw), let value = raw as? Bool else { throw Mistake(description: "\(name) has to be true or false") }
+        return value
+    }
+
+    static func intArgument(_ arguments: [String: Any], _ name: String) throws -> Int? {
+        guard let raw = arguments[name], !(raw is NSNull) else { return nil }
+        guard !isBool(raw), let n = raw as? NSNumber else { throw Mistake(description: "\(name) has to be a whole number") }
+        let d = n.doubleValue
+        guard d.isFinite, d.rounded() == d, let value = Int(exactly: d) else { throw Mistake(description: "\(name) has to be a whole number") }
+        return value
+    }
+
+    static func doubleArgument(_ arguments: [String: Any], _ name: String) throws -> Double? {
+        guard let raw = arguments[name], !(raw is NSNull) else { return nil }
+        guard !isBool(raw), let n = raw as? NSNumber, n.doubleValue.isFinite else { throw Mistake(description: "\(name) has to be a number") }
+        return n.doubleValue
+    }
+
+    static func validateArguments(_ arguments: [String: Any], for tool: String) throws {
+        guard let spec = tools.first(where: { $0.name == tool }) else { return }
+        let allowed = Set(spec.parameters.map(\.name))
+        let unknown = arguments.keys.filter { !allowed.contains($0) }.sorted()
+        guard unknown.isEmpty else {
+            let suffix = allowed.isEmpty ? "This tool takes no arguments" : "Allowed: \(spec.parameters.map(\.name).joined(separator: ", "))"
+            throw Mistake(description: "Unknown argument: \(unknown.joined(separator: ", ")). \(suffix)")
+        }
+    }
+
     func answer(_ tool: String, _ arguments: [String: Any], _ w: Watch, past: Past) throws -> String {
+        try Self.validateArguments(arguments, for: tool)
         var result: Object = switch tool {
         case "security_check": try check(w, past.reader)
         case "network_overview": overview(w)
@@ -216,6 +270,7 @@ public final class Inquiry {
     /// Local time, unless it says otherwise. A day alone lasts until midnight when it is the end.
     static func date(_ text: String, isEnd: Bool) -> Double? {
         if let exact = try? Date(text, strategy: .iso8601) { return exact.timeIntervalSince1970 }
+        if let exact = try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return exact.timeIntervalSince1970 }
         let reader = DateFormatter()
         reader.locale = Locale(identifier: "en_US_POSIX")
         for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
@@ -349,7 +404,7 @@ public final class Inquiry {
         default: throw Mistake(description: "sort has to be newest, traffic or app")
         }
         // Without history there is so little that all of it is shown unless asked otherwise.
-        let period = try period(arguments, w, days: reader == nil ? 10_000 : 1), wantsEnded = arguments["include_ended"] as? Bool ?? true
+        let period = try period(arguments, w, days: reader == nil ? 10_000 : 1), wantsEnded = try Self.boolArgument(arguments, "include_ended", default: true)
         var all = w.tracker.watched.filter { c in
             (wantsEnded || c.isOpen) && c.openedOn <= period.upperBound && (c.endedOn ?? .infinity) >= period.lowerBound && filter.matches(c)
         }
@@ -405,7 +460,12 @@ public final class Inquiry {
     }
 
     private func inspect(_ w: Watch, _ arguments: [String: Any], _ reader: ArchiveReader?) throws -> Object {
-        let pid = (arguments["pid"] as? NSNumber)?.int32Value, name = (arguments["name"] as? String ?? "").lowercased()
+        let pidValue = try Self.intArgument(arguments, "pid")
+        let pid: Int32? = try pidValue.map {
+            guard let exact = Int32(exactly: $0), exact > 0 else { throw Mistake(description: "pid has to be a positive integer") }
+            return exact
+        }
+        let name = (arguments["name"] as? String ?? "").lowercased()
         guard pid != nil || !name.isEmpty else { throw Mistake(description: "Give a name or a pid") }
         func fits(_ app: String, _ process: String, _ number: Int32) -> Bool {
             pid.map { $0 == number } ?? (app.lowercased().contains(name) || process.lowercased().contains(name))
@@ -619,8 +679,8 @@ public final class Inquiry {
     }
 
     private static func limit(_ arguments: [String: Any]) throws -> Int {
-        guard let given = arguments["limit"] else { return 50 }
-        guard let n = (given as? NSNumber)?.intValue, (1...500).contains(n) else { throw Mistake(description: "limit has to be 1 to 500") }
+        guard let n = try intArgument(arguments, "limit") else { return 50 }
+        guard (1...500).contains(n) else { throw Mistake(description: "limit has to be 1 to 500") }
         return n
     }
 

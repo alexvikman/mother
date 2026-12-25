@@ -22,6 +22,7 @@ public struct Proposal: Sendable, Hashable {
 
     /// The rule that is described, or why it cannot be one.
     static func read(_ arguments: [String: Any]) throws -> Watched {
+        try Inquiry.validateArguments(arguments, for: Inquiry.proposal)
         func text(_ name: String, most: Int) throws -> String? {
             guard let text = (arguments[name] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             guard Alert.tidy(text, most) == text else { throw Inquiry.Mistake(description: "\(name) can be at most \(most) characters, all of them visible") }
@@ -46,7 +47,7 @@ public struct Proposal: Sendable, Hashable {
         guard !parsed.isEmpty, !parsed.hasExpressions else { throw Inquiry.Mistake(description: parsed.isEmpty ? "The filter is empty" : "Regular expressions cannot be used in a rule that is suggested") }
 
         let event = try choice("event", Watched.Event.contact), action = try choice("action", Watched.Action.tell), period = try choice("per", Watched.Period.day)
-        let megabytes = (arguments["megabytes"] as? NSNumber)?.doubleValue, times = (arguments["times"] as? NSNumber)?.doubleValue
+        let megabytes = try Inquiry.doubleArgument(arguments, "megabytes"), times = try Inquiry.doubleArgument(arguments, "times")
         guard action == .tell || event == .contact else { throw Inquiry.Mistake(description: "A rule that blocks goes with event contact only") }
         guard megabytes == nil || event.isAmount else { throw Inquiry.Mistake(description: "megabytes goes with sent, received or used") }
         guard times == nil || event == .connections else { throw Inquiry.Mistake(description: "times goes with connections") }
