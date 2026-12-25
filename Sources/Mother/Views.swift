@@ -478,7 +478,8 @@ extension Monitor {
     /// Keeps the selection in view until the user scrolls away from it.
     func visibleRange(_ capacity: Int, selected: Int?, count: Int? = nil) -> Range<Int> {
         let count = count ?? rows.count
-        visibleRows = max(capacity, 1)
+        guard capacity > 0 else { visibleRows = 0; lineCount = count; return 0..<0 }
+        visibleRows = capacity
         lineCount = count
         if followSelection, let selected {
             scroll = min(max(scroll, selected - visibleRows + 1), selected)
@@ -670,6 +671,7 @@ extension Monitor {
             y = max(y, end) + 14
         }
 
+        guard area.bottom - y > 72 else { return }
         let siblings = listed(where: ConnectionFilter()).filter { $0.flow.app == f.app }
         heading("All from \(f.app)", area.x, y, note: "\(siblings.count)")
         _ = toggle("History", showsHistory, right: area.right - 10, y, .toggleHistory)

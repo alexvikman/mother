@@ -11,6 +11,7 @@ public final class NetworkReader: @unchecked Sendable {
     private let store = SCDynamicStoreCreate(nil, "Mother" as CFString, nil, nil)
     private let monitor = NWPathMonitor()
     private let isMetered = OSAllocatedUnfairLock(initialState: false)
+    private let lock = NSLock()
     private var titles: [String: String] = [:]
 
     public init() {
@@ -22,7 +23,11 @@ public final class NetworkReader: @unchecked Sendable {
 
     public func state() -> NetworkState {
         let pattern = "State:/Network/(Global/(IPv4|DNS|Proxies)|Service/[^/]+/IPv[46])"
-        guard let store, let all = SCDynamicStoreCopyMultiple(store, nil, [pattern] as CFArray) as? [String: [String: Any]] else { return NetworkState() }
+        let all: [String: [String: Any]]? = lock.withLock {
+            guard let store else { return nil }
+            return SCDynamicStoreCopyMultiple(store, nil, [pattern] as CFArray) as? [String: [String: Any]]
+        }
+        guard let all else { return NetworkState() }
         var found: [String: NetworkPlace] = [:], own: [String] = []
         // IPv4 says the most, so it goes first.
         for key in all.keys.sorted() where key.hasPrefix("State:/Network/Service/") {
@@ -41,10 +46,10 @@ public final class NetworkReader: @unchecked Sendable {
     }
 
     private func title(of interface: String) -> String {
-        if let known = titles[interface] { return known }
+        if let known = lock.withLock({ titles[interface] }) { return known }
         let item = (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []).first { SCNetworkInterfaceGetBSDName($0) as String? == interface }
         let title = item.flatMap { SCNetworkInterfaceGetLocalizedDisplayName($0) as String? } ?? interface
-        titles[interface] = title
+        lock.withLock { titles[interface] = title }
         return title
     }
 

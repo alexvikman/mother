@@ -240,7 +240,15 @@ pub fn undelivered(b: &[u8]) -> Option<Undelivered> {
         (6, _, 58) => true,
         _ => return None,
     };
-    let message = if is_v6 { b.get(40..)? } else { b.get(usize::from(b[0] & 15) * 4..)? };
+    let message = if is_v6 {
+        b.get(40..)?
+    } else {
+        let header = usize::from(b[0] & 15) * 4;
+        if header < 20 {
+            return None;
+        }
+        b.get(header..)?
+    };
     let reason = match (is_v6, message.first()?, message.get(1)?) {
         (false, 3, 0 | 6) | (true, 1, 0) => "network",
         (false, 3, 1 | 7) | (true, 1, 3) => "host",
@@ -255,8 +263,12 @@ pub fn undelivered(b: &[u8]) -> Option<Undelivered> {
         let ip = |at: usize| Some(IpAddr::from(<[u8; 16]>::try_from(sent.get(at..at + 16)?).ok()?));
         (*sent.get(6)?, ip(8)?, ip(24)?, sent.get(40..)?)
     } else {
+        let header = usize::from(*sent.first()? & 15) * 4;
+        if header < 20 {
+            return None;
+        }
         let ip = |at: usize| Some(IpAddr::from(<[u8; 4]>::try_from(sent.get(at..at + 4)?).ok()?));
-        (*sent.get(9)?, ip(12)?, ip(16)?, sent.get(usize::from(sent[0] & 15) * 4..)?)
+        (*sent.get(9)?, ip(12)?, ip(16)?, sent.get(header..)?)
     };
     let transport = match protocol {
         6 => Transport::Tcp,

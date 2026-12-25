@@ -81,6 +81,7 @@ final class SystemSockets: Sendable {
         let (isOver, question): (Bool, String?) = inner.withLockUnchecked { state in
             guard state.run == run else { return (false, nil) }
             guard !data.isEmpty else { return (true, nil) }
+            if state.rest.count + data.count > 1_048_576 { state.rest = Data(); return (true, nil) }
             var question: String?
             state.rest.append(data)
             var start = state.rest.startIndex

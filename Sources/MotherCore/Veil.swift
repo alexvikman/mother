@@ -17,9 +17,12 @@ public struct Veil: Sendable {
 
     public init() {}
 
+    private static let mostMemo = 20_000, mostNumbers = 50_000
+
     private mutating func number(_ part: Part, _ text: String) -> Int {
         let name = Name(part: part, text: text)
         if let known = numbers[name] { return known }
+        if numbers.count >= Self.mostNumbers { numbers.removeAll(keepingCapacity: true) }
         counts[part, default: 0] += 1
         numbers[name] = counts[part]!
         return counts[part]!
@@ -29,6 +32,7 @@ public struct Veil: Sendable {
 
     public mutating func app(_ name: String) -> String {
         if let known = apps[name] { return known }
+        if apps.count >= Self.mostMemo { apps.removeAll(keepingCapacity: true) }
         let new = name.isEmpty ? "" : "App \(number(.app, name))"
         apps[name] = new
         return new
@@ -39,6 +43,7 @@ public struct Veil: Sendable {
     /// Servers of the same site can still be told to belong together.
     public mutating func host(_ name: String) -> String {
         if let known = hosts[name] { return known }
+        if hosts.count >= Self.mostMemo { hosts.removeAll(keepingCapacity: true) }
         let new = newHost(name)
         hosts[name] = new
         return new
@@ -52,6 +57,7 @@ public struct Veil: Sendable {
         let base = TargetResolver.baseDomain(name), site = number(.site, base)
         guard name != base else { return "site-\(site).example" }
         let server = servers[site]?[name] ?? (servers[site]?.count ?? 0) + 1
+        if servers[site] == nil, servers.count >= Self.mostMemo { servers.removeAll(keepingCapacity: true) }
         servers[site, default: [:]][name] = server
         return "s\(server).site-\(site).example"
     }
@@ -62,6 +68,7 @@ public struct Veil: Sendable {
     /// Of the same sort as the real one. Those on the internet are from ranges that nobody has: 198.18.0.0/15 and 2001:db8::/32.
     public mutating func ip(_ address: String) -> String {
         if let known = addresses[address] { return known }
+        if addresses.count >= Self.mostMemo { addresses.removeAll(keepingCapacity: true) }
         let new = newAddress(address)
         addresses[address] = new
         return new

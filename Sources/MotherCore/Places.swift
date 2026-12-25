@@ -40,7 +40,7 @@ public struct Device: Sendable, Identifiable, Equatable {
     /// It has made up the address of its card, as phones do, so nothing tells who made it.
     public internal(set) var isHiding = false
     public var isRouter = false
-    public var id: String { "\(network)\t\(name)" }
+    public var id: String { "\(network)\t\(name.isEmpty ? address : name)" }
     /// What is known about it besides its name. Empty when that is nothing.
     public var about: String { [isRouter ? "Router" : "", maker.isEmpty ? "" : isRouter ? "made by \(maker)" : "Made by \(maker)"].filter { !$0.isEmpty }.joined(separator: ", ") }
     /// The short kind of address says the most.

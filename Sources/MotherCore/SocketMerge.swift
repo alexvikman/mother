@@ -6,12 +6,14 @@ public struct SocketMerge: Sendable {
     public typealias News = (readings: [SocketReading], removed: [UInt64])
     private struct Key: Hashable { let started: UInt64, transport: Transport }
 
-    /// What Mother sees by itself, by when it was made, and the other way around.
-    private var own: [Key: UInt64] = [:], made: [UInt64: Key] = [:]
+    /// Active sockets Mother sees by itself (by creation tick and transport), and the other way around.
+    private var own: [Key: Set<UInt64>] = [:], made: [UInt64: Key] = [:]
+    /// Recently ended sockets still holding their key during `patience`.
+    private var cooling: [Key: Int] = [:]
     /// Those that the helper was first with keep the number they got then.
     private var numbers: [UInt64: UInt64] = [:]
     /// From the helper and nobody else.
-    private var system: [Key: UInt64] = [:], others: [UInt64: Key] = [:]
+    private var system: [Key: UInt64] = [:], others: [UInt64: Key] = [:], unkeyed: Set<UInt64> = []
     /// Those that have ended lately, as the helper may not have said so yet.
     private var ended: [(key: Key, time: Double)] = []
     static let patience = 10.0
@@ -25,7 +27,7 @@ public struct SocketMerge: Sendable {
             if made[r.id] == nil, r.started > 0 {
                 let key = Key(started: r.started, transport: r.transport)
                 made[r.id] = key
-                own[key] = r.id
+                own[key, default: []].insert(r.id)
                 if let number = system.removeValue(forKey: key) { others[number] = nil; numbers[r.id] = number }
             }
             r.id = numbers[r.id] ?? r.id
@@ -33,22 +35,38 @@ public struct SocketMerge: Sendable {
         }
         for id in mine.removed {
             removed.append(numbers.removeValue(forKey: id) ?? id)
-            if let key = made.removeValue(forKey: id) { ended.append((key, time)) }
+            if let key = made.removeValue(forKey: id) {
+                own[key]?.remove(id)
+                if own[key]?.isEmpty == true { own[key] = nil }
+                cooling[key, default: 0] += 1
+                ended.append((key, time))
+            }
         }
         for var r in theirs.readings {
-            let key = Key(started: r.started, transport: r.transport)
-            guard own[key] == nil else { continue }
-            if others[r.id] == nil { others[r.id] = key; system[key] = r.id }
+            if r.started > 0 {
+                let key = Key(started: r.started, transport: r.transport)
+                guard own[key] == nil, cooling[key] == nil else { continue }
+                if others[r.id] == nil { others[r.id] = key; system[key] = r.id }
+            } else {
+                unkeyed.insert(r.id)
+            }
             r.isSystem = true
             readings.append(r)
         }
         for id in theirs.removed {
-            guard let key = others.removeValue(forKey: id) else { continue }
-            system[key] = nil
-            removed.append(id)
+            if let key = others.removeValue(forKey: id) {
+                if system[key] == id { system[key] = nil }
+                removed.append(id)
+            } else if unkeyed.remove(id) != nil {
+                removed.append(id)
+            }
         }
         while let first = ended.first, time - first.time > Self.patience {
-            own[first.key] = nil
+            if let remaining = cooling[first.key], remaining > 1 {
+                cooling[first.key] = remaining - 1
+            } else {
+                cooling[first.key] = nil
+            }
             ended.removeFirst()
         }
         return (readings, removed)

@@ -41,6 +41,19 @@ import Testing
         _ = m.take(([], []), ([], []), time: 12)
         #expect(ids(m.take(([], []), ([socket(91, made: 10)], []), time: 13)) == [91])
     }
+
+    @Test func sharedCreationTickAndZeroStartedSocketsDoNotCollide() {
+        var m = SocketMerge()
+        // Two sockets created on the same 24 MHz tick; closing one must not expose a duplicate while the other stays live.
+        _ = m.take(([socket(1, made: 10), socket(2, made: 10)], []), ([socket(91, made: 10)], []), time: 0)
+        _ = m.take(([socket(2, made: 10)], [1]), ([socket(91, made: 10)], []), time: 1)
+        let afterPatience = m.take(([socket(2, made: 10)], []), ([socket(91, made: 10)], []), time: 15)
+        #expect(ids(afterPatience) == [2])
+        // System sockets with started == 0 pass through independently without colliding.
+        let zeros = m.take(([], []), ([socket(201, made: 0), socket(202, made: 0)], []), time: 16)
+        #expect(ids(zeros) == [201, 202])
+        #expect(m.take(([], []), ([], [201]), time: 17).removed == [201])
+    }
 }
 
 @Suite struct SystemSocketsTests {

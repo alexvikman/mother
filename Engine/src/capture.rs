@@ -85,7 +85,17 @@ pub fn serve(owner: u32) -> io::Result<()> {
     sandbox::enter()?;
 
     // Without a network there is nothing to read yet, but one may come.
-    run(opened.into_iter().filter_map(|(device, name)| prepare(device, name)).collect(), spares)
+    let (mut sources, mut unknown) = (vec![], vec![]);
+    for (device, name) in opened {
+        match prepare(device, name.clone()) {
+            Ok(source) => sources.push(source),
+            Err(device) => {
+                unknown.push(name);
+                spares.push(device);
+            }
+        }
+    }
+    run(sources, spares, unknown)
 }
 
 /// Held until the process ends. `/var/run` can only be written to by root, and is emptied when the Mac starts.
@@ -146,32 +156,33 @@ fn attach(device: &OwnedFd, interface: &str) -> io::Result<()> {
     control(device, BIOCSETIF, &mut request)
 }
 
-/// Sets the filter that fits the kind of network. `None` for kinds we do not know.
-fn prepare(device: OwnedFd, interface: String) -> Option<Source> {
+/// Sets the filter that fits the kind of network. Returns the device back on unsupported link types or errors so spares are not lost.
+fn prepare(device: OwnedFd, interface: String) -> Result<Source, OwnedFd> {
     let mut kind = 0u32;
-    control(&device, BIOCGDLT, &mut kind).ok()?;
+    if control(&device, BIOCGDLT, &mut kind).is_err() {
+        return Err(device);
+    }
     let link = match kind {
         0 => 4,    // Tunnels
         1 => 14,   // Ethernet and Wi-Fi
         12 => 0,   // Bare IP
-        _ => return None,
+        _ => return Err(device),
     };
     let mut instructions = filter::program(link as u32);
     let mut program = libc::bpf_program { bf_len: instructions.len() as u32, bf_insns: instructions.as_mut_ptr() };
-    control(&device, BIOCSETF, &mut program).ok()?;
-    control(&device, BIOCIMMEDIATE, &mut 1u32).ok()?;
+    if control(&device, BIOCSETF, &mut program).is_err() || control(&device, BIOCIMMEDIATE, &mut 1u32).is_err() {
+        return Err(device);
+    }
     let mut size = BUFFER;
     let _ = control(&device, BIOCGBLEN, &mut size);
-    Some(Source { device, interface, link, buf_len: size as usize })
+    Ok(Source { device, interface, link, buf_len: size as usize })
 }
 
-fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
+fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<String>) -> io::Result<()> {
     let start = Instant::now();
     let mut analysis = Analysis::default();
     let mut buffer = vec![0u8; BUFFER as usize];
     let (mut sources_changed, mut checked) = (true, f64::NEG_INFINITY);
-    // Kinds of networks we cannot read. Trying again would only use up the spares.
-    let mut unknown: Vec<String> = vec![];
     let mut devices: Vec<RawFd> = Vec::with_capacity(sources.len() + SPARES);
     let mut gone: Vec<usize> = Vec::new();
     loop {
@@ -189,11 +200,14 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>) -> io::Result<()> {
                 let Some(device) = spares.pop() else { break };
                 if attach(&device, name).is_ok() {
                     match prepare(device, name.clone()) {
-                        Some(source) => {
+                        Ok(source) => {
                             sources.push(source);
                             sources_changed = true;
                         }
-                        None => unknown.push(name.clone()),
+                        Err(device) => {
+                            unknown.push(name.clone());
+                            spares.push(device);
+                        }
                     }
                 } else {
                     spares.push(device);
@@ -422,7 +436,7 @@ mod tests {
         // As when a VPN is turned on later.
         let sources: Vec<Source> = devices.into_iter().zip(names).filter_map(|(device, name)| {
             attach(&device, &name).unwrap();
-            prepare(device, name)
+            prepare(device, name).ok()
         }).collect();
         assert!(!sources.is_empty());
         let (mut buffer, mut length) = (vec![0u8; BUFFER as usize], 0);

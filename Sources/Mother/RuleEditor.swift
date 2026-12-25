@@ -160,9 +160,11 @@ final class RuleEditorModel: ObservableObject {
         isTrying = true
         trying = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, let trial = await self?.attempt(item), !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self else { return }
+            let trial = await self.attempt(item)
+            guard !Task.isCancelled else { return }
             self.trial = trial
-            isTrying = false
+            self.isTrying = false
         }
     }
     func stop() { trying?.cancel() }
@@ -391,7 +393,9 @@ final class RuleSheet {
         sheet.contentView = view
     }
 
-    func show(over window: NSWindow) { window.beginSheet(sheet) }
+    func show(over window: NSWindow, onClose: @escaping () -> Void = {}) {
+        window.beginSheet(sheet) { _ in onClose() }
+    }
 
     /// Without showing it.
     func picture(after seconds: Double) -> NSBitmapImageRep {

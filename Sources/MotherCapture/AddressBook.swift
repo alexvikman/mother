@@ -21,7 +21,7 @@ public final class AddressBook: Sendable {
     private static func standard(_ name: String) -> AddressBook? {
         let built = URL(filePath: FileManager.default.currentDirectoryPath).appending(path: "Data/\(name).mmdb")
         let places = [Bundle.main.resourceURL?.appending(path: "\(name).mmdb"), built].compactMap { $0 }
-        return places.lazy.compactMap { try? Data(contentsOf: $0, options: .alwaysMapped) }.compactMap(AddressBook.init).first
+        return places.lazy.compactMap { try? Data(contentsOf: $0) }.compactMap(AddressBook.init).first
     }
 
     public init?(_ data: Data) {

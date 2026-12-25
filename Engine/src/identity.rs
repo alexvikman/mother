@@ -164,14 +164,32 @@ fn read_line(connection: RawFd) -> io::Result<String> {
     let mut line = vec![];
     loop {
         let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let timeout_ms = left.as_millis().max(1).min(i32::MAX as u128) as libc::c_int;
         let mut waiting = libc::pollfd { fd: connection, events: libc::POLLIN, revents: 0 };
         // SAFETY: one item, and one byte to fill.
-        let byte = unsafe {
-            if left.is_zero() || libc::poll(&mut waiting, 1, left.as_millis() as _) <= 0 {
-                return Err(ErrorKind::TimedOut.into());
+        let polled = unsafe { libc::poll(&mut waiting, 1, timeout_ms) };
+        if polled < 0 {
+            if Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
             }
+            return Err(Error::last_os_error());
+        }
+        if polled == 0 {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let byte = unsafe {
             let mut byte = MaybeUninit::<u8>::uninit();
-            if libc::read(connection, byte.as_mut_ptr().cast(), 1) != 1 {
+            let n = libc::read(connection, byte.as_mut_ptr().cast(), 1);
+            if n < 0 {
+                if Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Error::last_os_error());
+            }
+            if n != 1 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
             byte.assume_init()

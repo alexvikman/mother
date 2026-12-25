@@ -43,6 +43,9 @@ pub fn ip_packet(b: &[u8]) -> Option<IpPacket<'_>> {
     match b.first()? >> 4 {
         4 => {
             let header = usize::from(b[0] & 15) * 4;
+            if header < 20 {
+                return None;
+            }
             let total = usize::from(be16(b, 2)?);
             // Zero when the network card cuts up large packets after we have seen them.
             let end = if total == 0 { b.len() } else { total.min(b.len()) };
@@ -65,16 +68,22 @@ pub fn parse(b: &[u8]) -> Option<Packet<'_>> {
     let from = SocketAddr::new(from, be16(body, 0)?);
     let to = SocketAddr::new(to, be16(body, 2)?);
     match protocol {
-        6 => Some(Packet {
-            transport: Transport::Tcp,
-            from,
-            to,
-            sequence: be32(body, 4)?,
-            is_reset: body.get(13)? & 4 != 0,
-            is_welcome: body.get(13)? & 0x12 == 0x12,
-            is_last: body.get(13)? & 1 != 0,
-            content: body.get(usize::from(body.get(12)? >> 4) * 4..)?,
-        }),
+        6 => {
+            let data_offset = usize::from(body.get(12)? >> 4) * 4;
+            if data_offset < 20 {
+                return None;
+            }
+            Some(Packet {
+                transport: Transport::Tcp,
+                from,
+                to,
+                sequence: be32(body, 4)?,
+                is_reset: body.get(13)? & 4 != 0,
+                is_welcome: body.get(13)? & 0x12 == 0x12,
+                is_last: body.get(13)? & 1 != 0,
+                content: body.get(data_offset..)?,
+            })
+        }
         17 => Some(Packet { transport: Transport::Udp, from, to, sequence: 0, is_reset: false, is_welcome: false, is_last: false, content: body.get(8..)? }),
         _ => None,
     }

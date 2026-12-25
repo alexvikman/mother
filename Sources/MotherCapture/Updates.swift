@@ -335,10 +335,15 @@ enum SSHSignature {
         return Data(base64Encoded: String(parts[1])).flatMap(key)
     }
 
-    /// The last 64 bytes, which are the signature itself.
+    /// The 64-byte Ed25519 signature blob, parsed structurally rather than sliced from the end.
     static func bare(_ armored: String) -> Data? {
         let text = armored.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
-        return Data(base64Encoded: text).flatMap { $0.count > 64 ? Data($0.suffix(64)) : nil }
+        guard let all = Data(base64Encoded: text), all.starts(with: Data("SSHSIG".utf8)) else { return nil }
+        var reader = Reader(rest: all.dropFirst(6))
+        guard reader.number() == 1, reader.piece() != nil, reader.piece() != nil, reader.piece() != nil, reader.piece() != nil,
+              var inner = reader.piece().map(Reader.init), reader.rest.isEmpty,
+              inner.piece() == Data("ssh-ed25519".utf8), let signature = inner.piece(), signature.count == 64, inner.rest.isEmpty else { return nil }
+        return signature
     }
 
     static func isValid(_ armored: String, for message: Data, namespace: String, keys: [String]) -> Bool {
@@ -346,9 +351,9 @@ enum SSHSignature {
         guard let all = Data(base64Encoded: text), all.starts(with: Data("SSHSIG".utf8)) else { return false }
         var reader = Reader(rest: all.dropFirst(6))
         guard reader.number() == 1, let signer = reader.piece().flatMap(key), let purpose = reader.piece(), let reserved = reader.piece(),
-              let method = reader.piece(), var inner = reader.piece().map(Reader.init), purpose == Data(namespace.utf8),
+              let method = reader.piece(), var inner = reader.piece().map(Reader.init), reader.rest.isEmpty, purpose == Data(namespace.utf8),
               keys.contains(where: { key(line: $0) == signer }),
-              inner.piece() == Data("ssh-ed25519".utf8), let signature = inner.piece() else { return false }
+              inner.piece() == Data("ssh-ed25519".utf8), let signature = inner.piece(), inner.rest.isEmpty else { return false }
         let digest: Data
         switch method {
         case Data("sha512".utf8): digest = Data(SHA512.hash(data: message))

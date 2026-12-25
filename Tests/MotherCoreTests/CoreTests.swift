@@ -287,4 +287,48 @@ import Testing
         #expect((0..<trend.count).map { trend[$0] } == [3, 4, 5])
         #expect(trend.last == 5)
     }
+
+    @Test func isNearbyChecksExactIPv6PrefixesAndRejectsMalformedIPv4() {
+        for near in ["10.0.0.1", "192.168.1.1", "172.16.0.1", "100.64.0.1", "fe80::1", "febf::1", "fc00::1", "fd12::1", "ff02::1"] {
+            #expect(Flow.isNearby(near), "\(near)")
+        }
+        for far in ["fe::1", "fc::1", "fc1::1", "fd::1", "ff::1", "fe00::1", "fe7f::1", "10..0.0.1", "192.168..1", "::1", "1.1.1.1"] {
+            #expect(!Flow.isNearby(far), "\(far)")
+        }
+    }
+
+    @Test func trackerClampsNegativeDeltasAndHandlesStaleHistoryCache() {
+        var t = ConnectionTracker()
+        t.handle(.opened(Flow(id: 1, app: "Safari", pid: 10, host: "example.com", ip: "1.1.1.1")))
+        var high = FlowStats(); high.bytesIn = 1000; high.bytesOut = 500; high.packetsIn = 10; high.packetsOut = 5
+        var low = FlowStats(); low.bytesIn = 200; low.bytesOut = 100; low.packetsIn = 2; low.packetsOut = 1
+        t.handle(.updated(1, high))
+        t.handle(.updated(1, low))
+        let total = t.processes["Safari"]!.total
+        #expect(total.down == 1000 && total.up == 500 && t.packets == 15)
+
+        var bigger = ConnectionTracker(), cache = HistoryCache()
+        for i: UInt64 in 1...5 {
+            bigger.handle(.opened(flow(i, "App")))
+            bigger.handle(.closed(i, .finished))
+        }
+        bigger.advance(ConnectionTracker.linger + 1)
+        _ = bigger.sortedWithHistory(by: .process, descending: false, where: ConnectionFilter(), cache: &cache)
+        // Reusing a cache with cache.archived > archived must recompute instead of trapping in suffix(_:).
+        let fresh = t.sortedWithHistory(by: .process, descending: false, where: ConnectionFilter(), cache: &cache)
+        #expect(fresh.map(\.id) == [1])
+    }
+
+    @Test func annotatorDoesNotEvictNewFlowWhenOldFlowOnSameTupleCloses() {
+        var a = Annotator()
+        let f1 = Flow(id: 1, app: "curl", pid: 1, transport: .udp, host: nil, ip: "1.1.1.1", port: 443, localIP: "10.0.0.2", localPort: 50000)
+        let f2 = Flow(id: 2, app: "curl", pid: 1, transport: .udp, host: nil, ip: "1.1.1.1", port: 443, localIP: "10.0.0.2", localPort: 50000)
+        let key = Endpoints(.udp, "10.0.0.2", 50000, "1.1.1.1", 443)
+        _ = a.take([.opened(f1)], [], time: 0)
+        _ = a.take([.opened(f2)], [], time: 1)
+        // Closing flow 1 after flow 2 reused the same 4-tuple must not mark flow 2 as ended.
+        _ = a.take([.closed(1, .finished)], [], time: 2)
+        let late = a.take([], [.name(key, "example.com", .quic)], time: 20)
+        #expect(late.contains { if case .identified(2, let id) = $0 { return id.host == "example.com" }; return false })
+    }
 }

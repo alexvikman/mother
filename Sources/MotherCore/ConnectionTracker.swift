@@ -333,14 +333,14 @@ public struct ConnectionTracker: Sendable {
             if item.stats.state == .connecting, stats.state != .connecting, item.flow.transport == .tcp {
                 handshakes.append(Handshake(time: clock, flow: item.flow, outcome: nil))
             }
-            let used = Usage(down: stats.bytesIn - item.stats.bytesIn, up: stats.bytesOut - item.stats.bytesOut)
+            let used = Usage(down: max(stats.bytesIn - item.stats.bytesIn, 0), up: max(stats.bytesOut - item.stats.bytesOut, 0))
             self.used += used
             item.counted += used
             item.resent += max(stats.resentBytes - item.stats.resentBytes, 0)
             processes[item.flow.app]?.total += used
             processes[item.flow.app]?.destinations[item.flow.destination]?.usage += used
             processes[item.flow.app]?.pids[item.flow.pid]? += used
-            packets += stats.packetsIn - item.stats.packetsIn + stats.packetsOut - item.stats.packetsOut
+            packets += max(stats.packetsIn - item.stats.packetsIn, 0) + max(stats.packetsOut - item.stats.packetsOut, 0)
             if item.flow.transport == .tcp {
                 item.followRoom(stats, at: clock)
                 item.followLatency(stats)
@@ -526,6 +526,9 @@ public struct ConnectionTracker: Sendable {
         mark(&flow)
         if flow.listed?.isHarmful == true { harmful.append((clock, flow)) }
         connections[flow.id] = Connection(flow: flow, status: status, openedAt: clock - age, openedOn: date - age)
+        if processes[flow.app] == nil, processes.count >= 2_000 {
+            processes = processes.filter { $0.value.open > 0 }
+        }
         processes[flow.app, default: ProcessSummary(name: flow.app)].add(flow)
     }
 
@@ -579,7 +582,7 @@ public struct ConnectionTracker: Sendable {
     /// The same, with the history mixed in. Ended connections never change, so their part is only sorted when it has to be.
     public func sortedWithHistory(by key: SortKey, descending: Bool, where filter: ConnectionFilter, cache: inout HistoryCache) -> [Connection] {
         let order = SortOrder(key: key, descending: descending)
-        if cache.trimmed != trimmed || cache.order != order || cache.filter != filter {
+        if cache.trimmed != trimmed || cache.archived > archived || cache.order != order || cache.filter != filter {
             cache.items = history.filter(filter.matches).sorted(by: order.precedes)
         } else if cache.archived != archived {
             // Only what has ended since last time needs a place.

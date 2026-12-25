@@ -45,6 +45,7 @@ public final class ProgramInspector {
         new.signature = signed.signature; new.identifier = signed.identifier; new.isHardened = signed.isHardened; new.looseEntitlements = signed.looseEntitlements
         new.isProtected = Self.isProtected(path)
         new.package = Self.package(of: path)
+        if known.count >= 4_096 { known.removeAll(keepingCapacity: true) }
         known[path] = new
         return new
     }

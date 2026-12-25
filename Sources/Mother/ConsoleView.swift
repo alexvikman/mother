@@ -49,6 +49,16 @@ final class ConsoleView: MTKView, MTKViewDelegate {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            traffic?.invalidate(); traffic = nil
+            rain?.invalidate(); rain = nil
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            observers.removeAll()
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window, observers.isEmpty else { return }
@@ -168,6 +178,9 @@ final class ConsoleView: MTKView, MTKViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.isDisjoint(with: [.command, .control]) else {
+            return super.keyDown(with: event)
+        }
         let key: Key
         switch event.keyCode {
         case 36, 76: key = .enter
@@ -183,7 +196,7 @@ final class ConsoleView: MTKView, MTKViewDelegate {
         case 115: key = .home
         case 119: key = .end
         default:
-            guard event.modifierFlags.isDisjoint(with: [.command, .control]), let text = event.characters else {
+            guard let text = event.characters else {
                 return super.keyDown(with: event)
             }
             return text.forEach { model.press(.character($0)) }

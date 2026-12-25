@@ -43,14 +43,22 @@ final class Database {
         defer { sqlite3_reset(statement); sqlite3_clear_bindings(statement) }
         for (i, value) in values.enumerated() {
             let place = Int32(i + 1)
+            let code: Int32
             switch value {
             // SQLite makes its own copy.
-            case .text(let text): sqlite3_bind_text(statement, place, text, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            case .number(let number): sqlite3_bind_double(statement, place, number)
-            case .integer(let number): sqlite3_bind_int64(statement, place, number)
-            case .data(let data): _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, place, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-            case .none: sqlite3_bind_null(statement, place)
+            case .text(let text): code = sqlite3_bind_text(statement, place, text, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            case .number(let number): code = sqlite3_bind_double(statement, place, number)
+            case .integer(let number): code = sqlite3_bind_int64(statement, place, number)
+            case .data(let data):
+                if data.isEmpty {
+                    var empty: UInt8 = 0
+                    code = sqlite3_bind_blob(statement, place, &empty, 0, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                } else {
+                    code = data.withUnsafeBytes { sqlite3_bind_blob(statement, place, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+                }
+            case .none: code = sqlite3_bind_null(statement, place)
             }
+            guard code == SQLITE_OK else { throw trouble }
         }
         while true {
             switch sqlite3_step(statement) {

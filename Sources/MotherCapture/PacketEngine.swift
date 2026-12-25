@@ -166,6 +166,7 @@ public final class PacketEngine: Sendable {
             var question: String?
             guard state.run == run else { return (nil, nil) }
             if data.isEmpty { return (.failed("The helper stopped."), nil) }
+            if state.rest.count + data.count > 1_048_576 { state.rest = Data(); return (.failed("The helper sent an unexpectedly long line."), nil) }
             state.rest.append(data)
             var start = state.rest.startIndex
             while let end = state.rest[start...].firstIndex(of: 10) {

@@ -26,6 +26,7 @@ public final class MCPServer {
 
     /// Until the assistant hangs up.
     public func run(renewal: Renewal? = Renewal()) {
+        signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.contains(Renewal.mark) {
             // The new version may be able to do more than the one before.
             for list in ["tools", "prompts"] { say(write(["method": "notifications/\(list)/list_changed"])) }
@@ -35,7 +36,21 @@ public final class MCPServer {
         }
     }
 
-    private func say(_ message: String) { FileHandle.standardOutput.write(Data((message + "\n").utf8)) }
+    private func say(_ message: String) {
+        let data = Data((message + "\n").utf8)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.write(STDOUT_FILENO, base + sent, data.count - sent)
+                if n > 0 { sent += n }
+                else if n < 0, errno == EINTR { continue }
+                else { return }
+            }
+        }
+    }
+
+    private static let maxLineBytes = 16 * 1024 * 1024
 
     /// Calls `beforeNext` when a new message has come but nothing of it has been read, so that a new version can read it instead.
     func read(from file: Int32, beforeNext: () -> Void, take: (String) -> Void) {
@@ -50,10 +65,15 @@ public final class MCPServer {
             let length = Darwin.read(file, &part, part.count)
             if length < 0, errno == EINTR || errno == EAGAIN { continue }
             guard length > 0 else { break }
+            if waiting.count + length > Self.maxLineBytes { return }
             waiting += part[..<length]
-            while let end = waiting.firstIndex(of: 10) {
-                take(String(decoding: waiting[..<end], as: UTF8.self))
-                waiting = Data(waiting[(end + 1)...])
+            var start = waiting.startIndex
+            while let end = waiting[start...].firstIndex(of: 10) {
+                take(String(decoding: waiting[start..<end], as: UTF8.self))
+                start = end + 1
+            }
+            if start > waiting.startIndex {
+                waiting = start == waiting.endIndex ? Data() : Data(waiting[start...])
             }
         }
         if !waiting.isEmpty { take(String(decoding: waiting, as: UTF8.self)) }

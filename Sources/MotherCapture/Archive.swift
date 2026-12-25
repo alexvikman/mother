@@ -158,8 +158,14 @@ public final class Archive: @unchecked Sendable {
         return new
     }
 
+    private let activeReaders = DispatchGroup()
+    private let readerGate = OSAllocatedUnfairLock(initialState: false)
+
     private func removeFiles() throws {
         database = nil
+        readerGate.withLock { $0 = true }
+        defer { readerGate.withLock { $0 = false } }
+        _ = activeReaders.wait(timeout: .now() + 5)
         for end in ["", "-wal", "-shm"] where FileManager.default.fileExists(atPath: path + end) { try FileManager.default.removeItem(atPath: path + end) }
     }
 
@@ -424,11 +430,19 @@ public final class Archive: @unchecked Sendable {
         let days = days
         var oldest = now - Double(days > 0 ? min(days, Self.mostDays) : Self.mostDays) * 86400
         func forget() throws {
-            for (table, column) in [("connections", "seen"), ("lookups", "time"), ("programs", "last"), ("places", "last"), ("origins", "last")] {
-                try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
+            let oldestHour = Int64(oldest / 3600)
+            // Keep programs/places/origins referenced by the oldest surviving hour bucket.
+            let entityCutoff = Double(oldestHour) * 3600
+            try database.together {
+                for (table, column) in [("connections", "seen"), ("lookups", "time")] {
+                    try database.run("DELETE FROM \(table) WHERE \(column) < ?", [.number(oldest)])
+                }
+                for table in ["programs", "places", "origins"] {
+                    try database.run("DELETE FROM \(table) WHERE last < ?", [.number(entityCutoff)])
+                }
+                try database.run("DELETE FROM hours WHERE hour < ?", [.integer(oldestHour)])
+                try database.run("DELETE FROM seen WHERE last < ?", [.number(oldest)])
             }
-            try database.run("DELETE FROM hours WHERE hour < ?", [.integer(Int64(oldest / 3600))])
-            try database.run("DELETE FROM seen WHERE last < ?", [.number(oldest)])
             try database.execute("PRAGMA incremental_vacuum")
             ids.removeAll()
         }
@@ -456,8 +470,8 @@ public final class Archive: @unchecked Sendable {
     /// The latest connections from before, oldest first, for showing after a restart. Nothing happens if the file could not be opened yet.
     public func latest(_ count: Int, clock: Double, then: @escaping @Sendable ([Connection]) -> Void) {
         queue.async {
-            guard let sealer = self.sealer else { return }
-            then((try? ArchiveReader(self.path, sealer))?.latest(count, before: self.session, clock: clock) ?? [])
+            guard let reader = self.reader() else { return }
+            then(reader.latest(count, before: self.session, clock: clock))
         }
     }
 
@@ -488,7 +502,20 @@ public final class Archive: @unchecked Sendable {
     var key: Sealer? { state.withLock { $0.sealer } }
 
     /// Nil when nothing is saved, or not yet.
-    func reader() -> ArchiveReader? { state.withLock { $0.sealer }.flatMap { try? ArchiveReader(path, $0) } }
+    func reader() -> ArchiveReader? {
+        guard let sealer = state.withLock({ $0.sealer }) else { return nil }
+        let entered = readerGate.withLock { erasing -> Bool in
+            guard !erasing else { return false }
+            activeReaders.enter()
+            return true
+        }
+        guard entered else { return nil }
+        guard let reader = try? ArchiveReader(path, sealer, onClose: { [activeReaders] in activeReaders.leave() }) else {
+            activeReaders.leave()
+            return nil
+        }
+        return reader
+    }
 
     public struct Summary: Sendable { public let since: Double?, bytes: Int }
     public func summary() -> Summary {
@@ -502,6 +529,7 @@ public final class Archive: @unchecked Sendable {
 final class ArchiveReader {
     private let database: Database
     private let sealer: Sealer
+    private let onClose: (@Sendable () -> Void)?
     private var session: Int64 = 0
     private var opened: [String: [Int: [String]]] = [:]
     private var services: [Int: Service?] = [:]
@@ -512,15 +540,18 @@ final class ArchiveReader {
     private var originColumn: String { present.contains("origin") ? "origin" : "NULL" }
 
     /// Nil when nothing has been saved.
-    init?(_ path: String, _ sealer: Sealer) throws {
+    init?(_ path: String, _ sealer: Sealer, onClose: (@Sendable () -> Void)? = nil) throws {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         self.sealer = sealer
+        self.onClose = onClose
         database = try Database(path, readOnly: true)
         var found: Set<String> = []
         try database.run("SELECT name FROM pragma_table_info('connections')") { found.insert($0.text(0)); return true }
         present = found
         try database.execute("CREATE TEMP TABLE live(flow INTEGER, pid INTEGER, udp INTEGER, local_port INTEGER, peer INTEGER)")
     }
+
+    deinit { onClose?() }
 
     static func peer(_ f: Flow, _ sealer: Sealer) -> Int64 { sealer.number([f.ip, "\(f.port)"], "peer") }
 

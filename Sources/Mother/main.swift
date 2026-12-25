@@ -87,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let shown, let window, window.attachedSheet == nil else { return }
             let sheet = RuleSheet(item, shown, over: window)
             self?.rule = sheet
-            sheet.show(over: window)
+            sheet.show(over: window) { [weak self] in self?.rule = nil }
         }
         if let model = (window.contentView as? ConsoleView)?.model, !model.isSimulated {
             model.hideNames(Preferences.hidesNames)
@@ -382,6 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func showMother(_ sender: Any?) {
+        hidesAfterFullScreen = false
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
     }
@@ -411,6 +412,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func windowDidExitFullScreen(_ notification: Notification) {
         if hidesAfterFullScreen { hidesAfterFullScreen = false; window?.orderOut(nil) }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        hidesAfterFullScreen = false
     }
 
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
@@ -457,9 +462,16 @@ func makeMenu() -> NSMenu {
         .separator(),
         NSMenuItem(title: "Record Packets for Wireshark…", action: #selector(AppDelegate.toggleRecording), keyEquivalent: "r"),
     ]))
+    let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+    redo.keyEquivalentModifierMask = [.command, .shift]
     main.addItem(menu("Edit", [
+        NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"),
+        redo,
+        .separator(),
+        NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
         NSMenuItem(title: "Copy", action: #selector(ConsoleView.copy(_:)), keyEquivalent: "c"),
         NSMenuItem(title: "Paste", action: #selector(ConsoleView.paste), keyEquivalent: "v"),
+        NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"),
     ]))
     main.addItem(menu("Window", [
         NSMenuItem(title: "Close", action: #selector(NSWindow.performClose), keyEquivalent: "w"),

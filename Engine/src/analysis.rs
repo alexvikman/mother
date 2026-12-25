@@ -481,8 +481,9 @@ impl Analysis {
         };
         if let Some(offer) = offer {
             let key = self.ends(p);
+            let asking = self.is_asking(p);
             let Some(shell) = self.shells.get_mut(&key) else { return };
-            if p.from.port() > p.to.port() { shell.client = Some(offer) } else { shell.server = Some(offer) }
+            if asking { shell.client = Some(offer) } else { shell.server = Some(offer) }
             if let (Some(client), Some(server)) = (&shell.client, &shell.server) {
                 if let Some(a) = protocols::ssh_agreement(client, server) {
                     self.line("shell", p.transport, key.0, key.1, &[&a.cipher, &a.weak.join(",")]);
@@ -543,7 +544,8 @@ impl Analysis {
         }
         if p.content.get(..4).is_some_and(|start| protocols::HTTP_METHODS.iter().any(|m| start == *m)) {
             if let Some(host) = http_host(p.content) {
-                self.line("name", p.transport, p.from, p.to, &[&host, "http"]);
+                let (local, remote) = self.local_remote(p.from, p.to);
+                self.line("name", p.transport, local, remote, &[&host, "http"]);
             }
             if self.is_asking(p) && protocols::http_has_password(p.content) {
                 self.say(p, "password", "HTTP", time);
@@ -576,6 +578,11 @@ impl Analysis {
         self.finish(key, inspected.hello, &meta, &[], time);
     }
 
+    /// Orders endpoints as `(local, remote)` when the destination is this computer and the sender is not.
+    fn local_remote(&self, a: SocketAddr, b: SocketAddr) -> (SocketAddr, SocketAddr) {
+        if self.own.contains(&b.ip()) && !self.own.contains(&a.ip()) { (b, a) } else { (a, b) }
+    }
+
     /// What the server chose. `key` goes from the app to the server.
     fn secure(&mut self, key: Pair, c: &tls::Choice) {
         let asking = self.asking.remove(&key);
@@ -592,7 +599,7 @@ impl Analysis {
             flaws.push("compressed");
         }
         // Someone who connects to a server on this computer is the app, but not this computer.
-        let (local, remote) = if self.own.contains(&key.2.ip()) && !self.own.contains(&key.1.ip()) { (key.2, key.1) } else { (key.1, key.2) };
+        let (local, remote) = self.local_remote(key.1, key.2);
         self.line("secure", key.0, local, remote, &[&format!("{:04x}", c.version), &format!("{:04x}", c.cipher), &format!("{:04x}", c.group), &flaws.join(",")]);
     }
 
@@ -623,19 +630,20 @@ impl Analysis {
 
     fn finish(&mut self, key: Pair, hello: tls::Hello, meta: &ClientMeta, called: &[u8], time: f64) {
         let already_named = self.hellos.get(&key).is_some_and(|w| w.named);
+        let (local, remote) = self.local_remote(key.1, key.2);
         match hello {
             tls::Hello::Partial => return,
             // Stands in for the real name, which is encrypted.
             tls::Hello::Server(Some(name)) if name == "cloudflare-ech.com" => {
                 if !already_named {
-                    self.line("hidden", key.0, key.1, key.2, &[]);
+                    self.line("hidden", key.0, local, remote, &[]);
                 }
             }
             // An address is no name, but could be made to look like where the connection goes.
             tls::Hello::Server(Some(name)) if name.parse::<IpAddr>().is_ok() => {}
             tls::Hello::Server(Some(name)) => {
                 if !already_named {
-                    self.line("name", key.0, key.1, key.2, &[&name, meta.how]);
+                    self.line("name", key.0, local, remote, &[&name, meta.how]);
                 }
             }
             tls::Hello::Server(None) => {}
@@ -645,7 +653,7 @@ impl Analysis {
             }
         }
         if let Some(fp) = &meta.ja4 {
-            self.line("ja4", key.0, key.1, key.2, &[fp]);
+            self.line("ja4", key.0, local, remote, &[fp]);
         }
         if !self.asking.contains_key(&key) {
             Self::make_room(&mut self.asking, &self.own);
@@ -1233,5 +1241,27 @@ mod tests {
         a.take(&tcp(false, 50000, 443, 100 + split as u32, PUSH, &rec[split..]), 1.1);
         assert_eq!(a.lines.iter().filter(|l| l.starts_with("name\t")).count(), 1);
         assert_eq!(a.lines.iter().filter(|l| l.starts_with("ja4\t")).count(), 1);
+    }
+
+    #[test]
+    fn incoming_tls_and_http_normalize_local_and_remote_endpoints() {
+        let mut a = Analysis::default();
+        // Destination in testing::tcp is 9.9.9.9; treat it as this computer so the packet is incoming.
+        a.set_own(["9.9.9.9".parse().unwrap()].into());
+        a.take(&tcp(false, 54321, 443, 1, PUSH, &client_hello("local.example.com", 0)), 1.0);
+        let name = a.lines.iter().find(|l| l.starts_with("name\t")).unwrap();
+        let ja4 = a.lines.iter().find(|l| l.starts_with("ja4\t")).unwrap();
+        assert!(name.starts_with("name\ttcp\t9.9.9.9\t443\t10.0.0.2\t54321\tlocal.example.com\ttls"), "{name}");
+        assert!(ja4.starts_with("ja4\ttcp\t9.9.9.9\t443\t10.0.0.2\t54321\t"), "{ja4}");
+    }
+
+    #[test]
+    fn rejects_short_ipv4_and_tcp_headers() {
+        let mut short_ip = tcp(false, 50000, 443, 1, PUSH, b"hello");
+        short_ip[0] = 0x40; // IHL = 0 (< 5)
+        assert!(crate::packet::ip_packet(&short_ip).is_none());
+        let mut short_tcp = tcp(false, 50000, 443, 1, PUSH, b"hello");
+        short_tcp[20 + 12] = 0x40; // TCP data offset = 4 (< 5)
+        assert!(crate::packet::parse(&short_tcp).is_none());
     }
 }

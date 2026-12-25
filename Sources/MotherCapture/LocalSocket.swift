@@ -155,18 +155,33 @@ enum LocalSocket {
     static func listen(_ path: String) -> FileHandle? {
         guard let address = address(path), let handle = make(), connect(path) == nil else { return nil }
         unlink(path) // Left by one that has ended
-        guard with(address, { Darwin.bind(handle.fileDescriptor, $0, $1) }), chmod(path, 0o600) == 0, Darwin.listen(handle.fileDescriptor, 8) == 0 else { return nil }
+        guard with(address, { Darwin.bind(handle.fileDescriptor, $0, $1) }) else { return nil }
+        guard chmod(path, 0o600) == 0, Darwin.listen(handle.fileDescriptor, 8) == 0 else {
+            unlink(path)
+            return nil
+        }
         return handle
     }
 
-    static func accept(_ listener: FileHandle) -> FileHandle? {
-        let file = Darwin.accept(listener.fileDescriptor, nil, nil)
-        guard file >= 0 else { return nil }
+    enum Accept {
+        case client(FileHandle)
+        case rejected
+        case failed(Int32)
+    }
+
+    static func acceptResult(_ listenerFD: Int32) -> Accept {
+        let file = Darwin.accept(listenerFD, nil, nil)
+        guard file >= 0 else { return .failed(errno) }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
         _ = fcntl(file, F_SETFD, FD_CLOEXEC)
         var yes: Int32 = 1, user: uid_t = 0, group: gid_t = 0
         setsockopt(file, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        return getpeereid(file, &user, &group) == 0 && user == getuid() ? handle : nil
+        return getpeereid(file, &user, &group) == 0 && user == getuid() ? .client(handle) : .rejected
+    }
+
+    static func accept(_ listener: FileHandle) -> FileHandle? {
+        if case .client(let handle) = acceptResult(listener.fileDescriptor) { return handle }
+        return nil
     }
 
     static func patience(_ handle: FileHandle, seconds: Int) {
@@ -205,24 +220,35 @@ public final class InquiryDesk: @unchecked Sendable {
         self.suggests = suggests
         self.key = key
         self.wantsIn = wantsIn
+        let listenerFD = listener.fileDescriptor
         let worker = Worker()
         let thread = Thread { [weak self] in
             while true {
-                guard let client = LocalSocket.accept(listener) else {
-                    if errno == EBADF || self == nil { return }
-                    usleep(100_000) // Such as when too many files are open
+                switch LocalSocket.acceptResult(listenerFD) {
+                case .client(let client):
+                    guard let self else { return }
+                    // One at a time, as each is over in a moment.
+                    let box = Box(), done = DispatchSemaphore(value: 0)
+                    Task(executorPreference: worker) { box.watch = await watch(); done.signal() }
+                    done.wait()
+                    self.serve(client, box.watch!)
+                case .rejected:
+                    if self == nil { return }
                     continue
+                case .failed(let code):
+                    if code == EINTR { continue }
+                    if code == EBADF || code == EINVAL || self == nil { return }
+                    usleep(100_000) // Such as when too many files are open
                 }
-                guard let self else { return }
-                // One at a time, as each is over in a moment.
-                let box = Box(), done = DispatchSemaphore(value: 0)
-                Task(executorPreference: worker) { box.watch = await watch(); done.signal() }
-                done.wait()
-                self.serve(client, box.watch!)
             }
         }
         thread.name = "mother.inquiry"
         thread.start()
+    }
+
+    deinit {
+        Darwin.shutdown(listener.fileDescriptor, SHUT_RDWR)
+        try? listener.close()
     }
     private final class Box: @unchecked Sendable { var watch: Watch? }
     /// A thread of its own. The shared ones are few, and can all be taken by something that waits for an answer from here.
@@ -243,6 +269,7 @@ public final class InquiryDesk: @unchecked Sendable {
         while !question.contains(10), question.count < Self.longestQuestion, ContinuousClock.now < end {
             // Takes what there is. FileHandle would wait until all 4096 bytes had come.
             let length = read(client.fileDescriptor, &part, part.count)
+            if length < 0, errno == EINTR { continue }
             guard length > 0 else { return }
             question += part[..<length]
         }
@@ -253,6 +280,7 @@ public final class InquiryDesk: @unchecked Sendable {
         var sent = 0
         while sent < data.count, ContinuousClock.now < last {
             let length = data.withUnsafeBytes { write(client.fileDescriptor, $0.baseAddress! + sent, min(data.count - sent, 65_536)) }
+            if length < 0, errno == EINTR { continue }
             guard length > 0 else { return }
             sent += length
         }

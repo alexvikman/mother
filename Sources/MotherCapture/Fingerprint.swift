@@ -82,7 +82,9 @@ enum HelperDoor {
         var rest = Data(), part = [UInt8](repeating: 0, count: 1024)
         while ContinuousClock.now < end {
             let length = read(connection.fileDescriptor, &part, part.count)
+            if length < 0, errno == EINTR { continue }
             guard length > 0 else { break }
+            if rest.count + length > 1_048_576 { return .trouble("The helper sent an unexpectedly long response") }
             rest.append(contentsOf: part[..<length])
             while let stop = rest.firstIndex(of: 10) {
                 let words = String(decoding: rest[rest.startIndex..<stop], as: UTF8.self).split(separator: "\t", omittingEmptySubsequences: false)

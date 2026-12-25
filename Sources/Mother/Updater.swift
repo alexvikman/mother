@@ -180,13 +180,16 @@ final class Updater {
                 try await Updates.install(release, over: app) { part in Task { @MainActor in bar.doubleValue = part } }
                 Preferences.installingVersion = release.version
                 try Updates.openAfterQuitting(app)
-                window.endSheet(alert.window)
+                if alert.window.sheetParent == window { window.endSheet(alert.window) }
                 NSApp.terminate(nil)
             } catch {
-                window.endSheet(alert.window)
+                if alert.window.sheetParent == window { window.endSheet(alert.window) }
                 let wasCancelled = Task.isCancelled
                 change(.found(release), wasCancelled ? nil : error.localizedDescription)
-                if !wasCancelled { tell("Mother could not be updated", error.localizedDescription) }
+                if !wasCancelled {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { [weak self = self] in self?.tell("Mother could not be updated", message) }
+                }
             }
         }
     }

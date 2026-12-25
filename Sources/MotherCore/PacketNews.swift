@@ -217,7 +217,7 @@ public enum PacketNews: Sendable, Equatable {
             guard parts.count == 5, let proto = Int(parts[2]), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
             self = .rawProtocol(RawProtocolActivity(ip: String(parts[1]), proto: proto, packets: packets, bytes: bytes))
         default:
-            guard parts.count >= 6, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
+            guard parts.count >= 6, !parts[4].isEmpty, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, String(parts[2]), local, String(parts[4]), remote)
             switch parts[0] {
             case "reset": self = .reset(ends)
@@ -392,7 +392,8 @@ public struct Annotator: Sendable {
             for (id, var item) in sockets where !item.seen.contains(name) && item.seen.count <= Peer.most {
                 item.seen.append(name)
                 loose[key.localPort]?[id] = item
-                let first = item.seen[0].split(separator: " ")
+                let first = item.seen[0].split(separator: " ", omittingEmptySubsequences: false)
+                guard first.count >= 2 else { continue }
                 let peer = Peer(ip: String(first[0]), port: UInt16(first[1]) ?? 0, others: item.seen.count - 1, place: place(String(first[0])))
                 result.append(.identified(id, Identity(host: item.seen.count == 1 ? names[key.remoteIP] : nil, peer: peer)))
             }
@@ -434,8 +435,8 @@ public struct Annotator: Sendable {
             remember(flow, Endpoints(flow))
             result.append(.existing(flow, stats, age: age))
         case .closed(let id, let reason):
-            if let key = ends[id] {
-                flows[key]?.endedAt = time
+            if let key = ends.removeValue(forKey: id) {
+                if flows[key]?.id == id { flows[key]?.endedAt = time }
                 loose[key.localPort]?[id] = nil
                 if loose[key.localPort]?.isEmpty == true { loose[key.localPort] = nil }
             }
@@ -460,6 +461,9 @@ public struct Annotator: Sendable {
     }
 
     private mutating func remember(_ flow: Flow, _ key: Endpoints) {
+        if let previous = flows[key], previous.id != flow.id, ends[previous.id] == key {
+            ends[previous.id] = nil
+        }
         flows[key] = Known(id: flow.id, hasName: flow.host != nil)
         ends[flow.id] = key
         if flow.transport == .udp, flow.ip.isEmpty { loose[flow.localPort, default: [:]][flow.id] = Loose(pid: flow.pid, localIP: flow.localIP) }

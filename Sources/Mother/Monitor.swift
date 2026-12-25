@@ -216,6 +216,8 @@ final class Monitor {
     private var sinceReading = 0.0, harmfulUntil = -Double.infinity, icmpUntil = -Double.infinity, rawUntil = -Double.infinity
     private var sinceScanCheck = 0
     private var toldHarmful: Set<String> = [], toldThreats: Set<String> = [], checkedInjection: Set<Int32> = []
+    private var historyGeneration = 0
+    private var habitsTask: Task<Void, Never>?, logTask: Task<Void, Never>?
     private(set) var route: Route?
     private var tracing: Task<Void, Never>?
     /// What is being explained. Without an explanation, it is being looked up.
@@ -456,11 +458,14 @@ final class Monitor {
         if habitsDay != today, !isLearning {
             (isLearning, habits, habitsDay, habitsMinute) = (true, nil, today, minute)
             archive.save(live, open: true)
-            Task { [weak self] in
+            let generation = historyGeneration
+            habitsTask?.cancel()
+            habitsTask = Task { [weak self] in
                 let log = await archive.useLog()
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.historyGeneration == generation else { return }
                 let now = live.date
                 let new = await Task.detached { log.map { Habits($0, days: UseLog.days(Habits.days + 1, until: now)) } }.value
+                guard !Task.isCancelled, self.historyGeneration == generation else { return }
                 isLearning = false
                 habits = new
             }
@@ -551,6 +556,10 @@ final class Monitor {
 
     /// Takes away what was restored, after the file has been erased.
     func forgetHistory() {
+        historyGeneration += 1
+        habitsTask?.cancel(); habitsTask = nil; isLearning = false
+        logTask?.cancel(); logTask = nil; isFetchingLog = false
+        trying?.cancel(); trying = nil
         snapshot = nil
         live.clear()
         historyCache = HistoryCache()
@@ -561,6 +570,8 @@ final class Monitor {
         logVersion += 1
         sinceLog = .infinity
         told = []
+        toldHarmful.removeAll()
+        toldThreats.removeAll()
         novelty = Novelty()
         knownPrograms = KnownPrograms([], now: live.date)
         usage.forget()
@@ -660,22 +671,22 @@ final class Monitor {
         }
         for (time, flow) in live.harmful.reversed() {
             guard time > harmfulUntil else { break }
-            if toldHarmful.insert("\(flow.app) \(flow.destination)").inserted { tell([.harmful(flow, date: live.date)]) }
+            if rememberHarmful("\(flow.app) \(flow.destination)") { tell([.harmful(flow, date: live.date)]) }
         }
         harmfulUntil = max(harmfulUntil, live.harmful.last?.time ?? harmfulUntil)
         for (time, item) in live.icmpActivity.reversed() {
             guard time > icmpUntil else { break }
-            if toldThreats.insert("icmp \(item.ip)").inserted { tell([.icmp(item, date: live.date)]) }
+            if rememberThreat("icmp \(item.ip)") { tell([.icmp(item, date: live.date)]) }
         }
         icmpUntil = max(icmpUntil, live.icmpActivity.last?.time ?? icmpUntil)
         for (time, item) in live.rawProtocols.reversed() {
             guard time > rawUntil else { break }
-            if toldThreats.insert("raw \(item.ip) \(item.proto)").inserted { tell([.rawProtocol(item, date: live.date)]) }
+            if rememberThreat("raw \(item.ip) \(item.proto)") { tell([.rawProtocol(item, date: live.date)]) }
         }
         rawUntil = max(rawUntil, live.rawProtocols.last?.time ?? rawUntil)
         for c in live.openConnections {
             let f = c.flow
-            if f.isHostMismatch, toldThreats.insert("mismatch \(f.app) \(f.destination)").inserted {
+            if f.isHostMismatch, rememberThreat("mismatch \(f.app) \(f.destination)") {
                 tell([.hostMismatch(f, date: live.date)])
             }
             if f.host == nil, live.clock - c.openedAt >= 3 {
@@ -688,7 +699,7 @@ final class Monitor {
                     // Track each program's cipher/extension TLS profile in Novelty (persisted in SQLite) with 1-day learning.
                     let profile = "\(ja4.prefix(1))_\(parts[1])_\(parts[2])"
                     let seen = Seen(.fingerprint, KnownPrograms.place(f.path), profile)
-                    if novelty.isNew(seen, at: live.date), toldThreats.insert("ja4 \(seen.scope) \(profile)").inserted {
+                    if novelty.isNew(seen, at: live.date), rememberThreat("ja4 \(seen.scope) \(profile)") {
                         tell([.newFingerprint(f, ja4: ja4, date: live.date)])
                     }
                 }
@@ -698,7 +709,7 @@ final class Monitor {
                 Task { [weak self] in
                     let facts = await ProgramDesk.shared.facts(f.path, f.pid)
                     guard let self, !facts.injectedBy.isEmpty else { return }
-                    if toldThreats.insert("inject \(f.path) \(facts.injectedBy.joined(separator: ","))").inserted {
+                    if rememberThreat("inject \(f.path) \(facts.injectedBy.joined(separator: ","))") {
                         tell([.injected(f.app, path: f.path, variables: facts.injectedBy, date: live.date)])
                     }
                 }
@@ -709,7 +720,7 @@ final class Monitor {
             sinceScanCheck = 0
             let recent = live.watched.filter { live.clock - $0.openedAt <= 65 }
             for scan in SecurityCheck.scans(in: recent) {
-                if toldThreats.insert("scan \(scan.kind.rawValue) \(scan.app) \(scan.target)").inserted {
+                if rememberThreat("scan \(scan.kind.rawValue) \(scan.app) \(scan.target)") {
                     tell([.scan(scan, date: live.date)])
                 }
             }
@@ -724,11 +735,21 @@ final class Monitor {
         tell(usage.take(readings, surroundings.state.places, day: Self.day(live.date), at: live.date))
     }
 
+    private func rememberHarmful(_ key: String) -> Bool {
+        if toldHarmful.count >= 5_000 { toldHarmful.removeAll(keepingCapacity: true) }
+        return toldHarmful.insert(key).inserted
+    }
+
+    private func rememberThreat(_ key: String) -> Bool {
+        if toldThreats.count >= 5_000 { toldThreats.removeAll(keepingCapacity: true) }
+        return toldThreats.insert(key).inserted
+    }
+
     /// Alerts when a supply-chain-sensitive tool (interpreter, shell, package manager) contacts a new external domain or IP.
     private func checkDestination(_ flow: Flow) {
         guard hasRecalled, let dest = Alert.destinationMark(for: flow) else { return }
         novelty.begin(dest.seen.kind, dest.seen.scope, at: live.date)
-        if novelty.isNew(dest.seen, at: live.date), toldThreats.insert("dest \(dest.seen.scope) \(dest.label)").inserted {
+        if novelty.isNew(dest.seen, at: live.date), rememberThreat("dest \(dest.seen.scope) \(dest.label)") {
             tell([.newDestination(flow, destination: dest.label, date: live.date)])
         }
     }
@@ -816,9 +837,11 @@ final class Monitor {
         isFetchingLog = true
         // What is open has only been saved up to five minutes ago.
         archive.save(live, open: true)
-        Task { [weak self] in
+        let generation = historyGeneration
+        logTask?.cancel()
+        logTask = Task { [weak self] in
             let new = await archive.useLog()
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.historyGeneration == generation else { return }
             isFetchingLog = false
             past = new ?? UseLog()
             logVersion += 1
@@ -1380,8 +1403,8 @@ final class Monitor {
         case .connection(let id): connection = id; group = nil; show(.details)
         case .group(let app): fold(app)
         case .process(let name):
-            let name = name.lowercased()
-            setFilter("process:" + (name.contains(" ") ? "\"\(name)\"" : name))
+            closePanel()
+            setFilter("process:\(Alert.quoted(name.lowercased()))")
             show(.overview)
         case .own: editRule()
         case .measured(let app):
@@ -1515,7 +1538,7 @@ final class Monitor {
     }
 
     private func toggleFinding(of item: Finding.Evidence) {
-        guard let finding = findings().first(where: { $0.evidence.contains(item) }) else { return }
+        guard let finding = findings(window: window).first(where: { $0.evidence.contains(item) }) else { return }
         toggleFinding(finding.title)
     }
 
@@ -1917,9 +1940,10 @@ final class Monitor {
         guard tab == .rules, trying == nil, sinceTrials >= 300 || watchlist.all.contains(where: { !(trials[$0.id]?.item.isSame(as: $0) ?? false) }) else { return }
         sinceTrials = 0
         let items = watchlist.all
+        let generation = historyGeneration
         trying = Task { [weak self] in
             let new = await self?.trials(of: items)
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.historyGeneration == generation else { return }
             trying = nil
             for trial in new ?? [] { trials[trial.item.id] = trial }
             isDirty = true

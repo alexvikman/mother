@@ -187,29 +187,44 @@ public struct Flow: Sendable, Identifiable, Equatable {
         var octet = 0, digits = 0, partCount = 0
         var p0: UInt8 = 0, p1: UInt8 = 0
         var hasColon = false, validV4 = true
-        var firstByte: UInt8 = 0, secondByte: UInt8 = 0, index = 0
+        var firstHextet: UInt16 = 0, firstHexDigits = 0, firstHextetValid = true
         for byte in ip.utf8 {
-            if index == 0 { firstByte = byte }
-            else if index == 1 { secondByte = byte }
-            index += 1
             if byte == 58 { // ':'
                 hasColon = true
                 validV4 = false
-            } else if validV4 {
-                if byte == 46 { // '.'
-                    if digits > 0 {
-                        if partCount == 0 { p0 = UInt8(octet) }
-                        else if partCount == 1 { p1 = UInt8(octet) }
-                        partCount += 1
-                        if partCount >= 4 { validV4 = false }
-                        octet = 0; digits = 0
+            } else {
+                if !hasColon && firstHextetValid {
+                    let nibble: UInt16? = switch byte {
+                    case 48...57: UInt16(byte - 48)
+                    case 65...70: UInt16(byte - 55)
+                    case 97...102: UInt16(byte - 87)
+                    default: nil
                     }
-                } else if byte >= 48 && byte <= 57 {
-                    octet = octet * 10 + Int(byte - 48)
-                    digits += 1
-                    if octet > 255 { validV4 = false }
-                } else {
-                    validV4 = false
+                    if let nibble, firstHexDigits < 4 {
+                        firstHextet = (firstHextet << 4) | nibble
+                        firstHexDigits += 1
+                    } else {
+                        firstHextetValid = false
+                    }
+                }
+                if validV4 {
+                    if byte == 46 { // '.'
+                        if digits == 0 {
+                            validV4 = false
+                        } else {
+                            if partCount == 0 { p0 = UInt8(octet) }
+                            else if partCount == 1 { p1 = UInt8(octet) }
+                            partCount += 1
+                            if partCount >= 4 { validV4 = false }
+                            octet = 0; digits = 0
+                        }
+                    } else if byte >= 48 && byte <= 57 {
+                        octet = octet * 10 + Int(byte - 48)
+                        digits += 1
+                        if octet > 255 { validV4 = false }
+                    } else {
+                        validV4 = false
+                    }
                 }
             }
         }
@@ -224,9 +239,9 @@ public struct Flow: Sendable, Identifiable, Equatable {
             default: false
             }
         }
-        guard hasColon, index >= 2 else { return false }
-        let a = firstByte | 0x20, b = secondByte | 0x20
-        return a == 0x66 && (b == 0x65 || b == 0x63 || b == 0x64 || b == 0x66)
+        guard hasColon, firstHextetValid, firstHexDigits > 0 else { return false }
+        // Link-local (fe80::/10), unique local (fc00::/7), or multicast (ff00::/8).
+        return (firstHextet & 0xffc0) == 0xfe80 || (firstHextet & 0xfe00) == 0xfc00 || (firstHextet & 0xff00) == 0xff00
     }
 
     public var address: String {
