@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Mother">
+  <defs>
+    <filter id="tile-shadow" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000000" flood-opacity="0.34"/>
+    </filter>
+    <filter id="shield-shadow" x="-20%" y="-16%" width="140%" height="138%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.62"/>
+    </filter>
+    <filter id="soft-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+
+    <linearGradient id="tile-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252A30"/>
+      <stop offset="46%" stop-color="#161A1F"/>
+      <stop offset="100%" stop-color="#0D1014"/>
+    </linearGradient>
+
+    <radialGradient id="ambient-emerald" cx="512" cy="488" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34F59E" stop-opacity="0.38"/>
+      <stop offset="48%" stop-color="#1CA870" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0D1014" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="tile-rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+    </linearGradient>
+
+    <linearGradient id="shield-glass-rim" x1="512" y1="198" x2="512" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCECE9" stop-opacity="0.62"/>
+      <stop offset="34%" stop-color="#95B0B0" stop-opacity="0.38"/>
+      <stop offset="70%" stop-color="#697F82" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#B7CECA" stop-opacity="0.50"/>
+    </linearGradient>
+
+    <radialGradient id="rim-emerald-tint" cx="652" cy="336" r="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#52FFAE" stop-opacity="0.38"/>
+      <stop offset="48%" stop-color="#28C780" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#28C780" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="shield-outer-stroke" x1="512" y1="198" x2="512" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.80"/>
+      <stop offset="35%" stop-color="#C9EFE4" stop-opacity="0.38"/>
+      <stop offset="70%" stop-color="#A5C8C0" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.54"/>
+    </linearGradient>
+
+    <radialGradient id="cavity-bg" cx="522" cy="466" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#183830"/>
+      <stop offset="56%" stop-color="#102120"/>
+      <stop offset="100%" stop-color="#0A1215"/>
+    </radialGradient>
+
+    <linearGradient id="glass-sheen" x1="340" y1="220" x2="540" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="sweep-wedge" x1="696" y1="322" x2="418" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38F8A2" stop-opacity="0.56"/>
+      <stop offset="42%" stop-color="#2AE08E" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#1EC07A" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="sweep-bloom" cx="636" cy="376" r="195" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#56FFB0" stop-opacity="0.34"/>
+      <stop offset="52%" stop-color="#28D688" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#28D688" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="inner-rim-stroke" x1="512" y1="236" x2="512" y2="784" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="50%" stop-color="#6AE0AE" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <radialGradient id="green-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#3EF297" stop-opacity="0.56"/>
+      <stop offset="45%" stop-color="#3EF297" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#3EF297" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="blue-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38A5FF" stop-opacity="0.58"/>
+      <stop offset="45%" stop-color="#38A5FF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38A5FF" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="green-dot-fill" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#B8FFDA"/>
+      <stop offset="45%" stop-color="#45F59A"/>
+      <stop offset="100%" stop-color="#2CE084"/>
+    </radialGradient>
+
+    <radialGradient id="blue-dot-fill" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#BCE3FF"/>
+      <stop offset="45%" stop-color="#42A9FF"/>
+      <stop offset="100%" stop-color="#258CEB"/>
+    </radialGradient>
+
+    <path id="tile-path" d="M 285.4 100 H 738.6 C 841 100 924 183 924 285.4 V 738.6 C 924 841 841 924 738.6 924 H 285.4 C 183 924 100 841 100 738.6 V 285.4 C 100 183 183 100 285.4 100 Z"/>
+
+    <path id="outer-shield" d="M 494 210 C 506 200 518 200 530 210 C 598 260 676 282 748 290 C 774 294 786 314 786 344 C 786 456 772 544 736 616 C 698 694 622 768 532 814 C 518 822 506 822 492 814 C 402 768 326 694 288 616 C 252 544 238 456 238 344 C 238 314 250 294 276 290 C 348 282 426 260 494 210 Z"/>
+
+    <path id="inner-shield" d="M 496.25 249.25 C 506.75 240.5 517.25 240.5 527.75 249.25 C 587.25 293 655.5 312.25 718.5 319.25 C 741.25 322.75 751.75 340.25 751.75 366.5 C 751.75 464.5 739.5 541.5 708 604.5 C 674.75 672.75 608.25 737.5 529.5 777.75 C 517.25 784.75 506.75 784.75 494.5 777.75 C 415.75 737.5 349.25 672.75 316 604.5 C 284.5 541.5 272.25 464.5 272.25 366.5 C 272.25 340.25 282.75 322.75 305.5 319.25 C 368.5 312.25 436.75 293 496.25 249.25 Z"/>
+
+    <clipPath id="clip-tile"><use href="#tile-path"/></clipPath>
+    <clipPath id="clip-outer-shield"><use href="#outer-shield"/></clipPath>
+    <clipPath id="clip-inner-shield"><use href="#inner-shield"/></clipPath>
+  </defs>
+
+  <!-- 1. Obsidian-graphite squircle tile -->
+  <use href="#tile-path" fill="url(#tile-bg)" filter="url(#tile-shadow)"/>
+  <g clip-path="url(#clip-tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#ambient-emerald)"/>
+
+    <!-- 2. Frosted liquid-glass shield frame -->
+    <g filter="url(#shield-shadow)">
+      <use href="#outer-shield" fill="#0B0E11"/>
+    </g>
+    <use href="#outer-shield" fill="url(#shield-glass-rim)"/>
+    <use href="#outer-shield" fill="url(#rim-emerald-tint)"/>
+    <g clip-path="url(#clip-outer-shield)">
+      <use href="#outer-shield" fill="none" stroke="url(#shield-outer-stroke)" stroke-width="10"/>
+    </g>
+
+    <!-- 3. Recessed smoky-glass radar cavity -->
+    <use href="#inner-shield" fill="url(#cavity-bg)"/>
+    <g clip-path="url(#clip-inner-shield)">
+      <!-- Subtle curved upper-left glass reflection -->
+      <ellipse cx="470" cy="350" rx="230" ry="150" fill="url(#glass-sheen)"/>
+
+      <!-- Luminous radar sweep sector -->
+      <path d="M 512 500 L 778 243 A 370 370 0 0 0 316 186 Z" fill="url(#sweep-wedge)"/>
+      <rect x="240" y="210" width="544" height="580" fill="url(#sweep-bloom)"/>
+
+      <!-- Concentric radar rings with soft glow -->
+      <circle cx="512" cy="500" r="182" fill="none" stroke="#2EE893" stroke-opacity="0.24" stroke-width="20"/>
+      <circle cx="512" cy="500" r="182" fill="none" stroke="#45EBA0" stroke-opacity="0.76" stroke-width="10.5"/>
+      <circle cx="512" cy="500" r="112" fill="none" stroke="#2EE893" stroke-opacity="0.20" stroke-width="18"/>
+      <circle cx="512" cy="500" r="112" fill="none" stroke="#45EBA0" stroke-opacity="0.64" stroke-width="8.5"/>
+
+      <!-- Crisp glowing leading radar beam -->
+      <line x1="512" y1="500" x2="742" y2="278" stroke="#34F59E" stroke-opacity="0.38" stroke-width="22" stroke-linecap="round" filter="url(#soft-glow)"/>
+      <line x1="512" y1="500" x2="742" y2="278" stroke="#A6FFD4" stroke-opacity="0.96" stroke-width="9" stroke-linecap="round"/>
+      <circle cx="512" cy="500" r="8" fill="#D2FFEA" fill-opacity="0.96"/>
+
+      <!-- Three glowing signal nodes (two green download/healthy, one blue upload) -->
+      <circle cx="423.7" cy="431.0" r="48" fill="url(#green-glow)"/>
+      <circle cx="423.7" cy="431.0" r="19.5" fill="url(#green-dot-fill)"/>
+
+      <circle cx="434.2" cy="580.6" r="48" fill="url(#green-glow)"/>
+      <circle cx="434.2" cy="580.6" r="19.5" fill="url(#green-dot-fill)"/>
+
+      <circle cx="589.8" cy="580.6" r="48" fill="url(#blue-glow)"/>
+      <circle cx="589.8" cy="580.6" r="19.5" fill="url(#blue-dot-fill)"/>
+    </g>
+
+    <!-- Crisp inner rim edge -->
+    <g clip-path="url(#clip-inner-shield)">
+      <use href="#inner-shield" fill="none" stroke="url(#inner-rim-stroke)" stroke-width="5.5"/>
+    </g>
+
+    <!-- Top bevel highlight on outer tile -->
+    <use href="#tile-path" fill="none" stroke="url(#tile-rim)" stroke-width="7"/>
+  </g>
+</svg>

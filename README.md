@@ -1,3 +1,5 @@
+<img src="Resources/AppIcon.svg" width="88" height="88" alt="Mother">
+
 # Mother
 
 A visual network monitor and firewall for macOS.
@@ -483,7 +485,7 @@ build/Mother.app/Contents/MacOS/Mother --stats  # fps, GPU, CPU and memory every
 .build/release/Mother --snapshot out.png --size 1512x945 --seconds 70 --keys "n /safari enter b"
 ```
 
-The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`. Add `--settings` to `--snapshot` to see Settings with made-up contents, where `--keys down` goes to the next section, `--scale 1` to draw as on a display that is not Retina, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
+The icon is drawn by `swift scripts/icon.swift Resources/AppIcon.icns`, with matching vector assets in `Resources/AppIcon.svg` and `Resources/MenuBarIcon.svg`. Add `--settings` to `--snapshot` to see Settings with made-up contents, where `--keys down` goes to the next section, `--scale 1` to draw as on a display that is not Retina, `--live` for real traffic instead of simulated, and `--news file` with lines as from `mother-engine` to try names without the helper. `--snapshot` renders without a window and prints how long layout and drawing take. `--keys` takes named keys or text to type, separated by spaces. Add `--no-focus` when measuring: the window stays on top, as a covered window draws nothing, but the keyboard is left where it is.
 
 - `Sources/MotherCore`: connections, filters, rules, commands and the traffic simulator. No UI or system dependencies.
 - `Sources/MotherCapture`: reads real traffic from the kernel, talks to the packet engine, saves the history, exports and records, inspects programs, answers MCP questions, reads which network the Mac is on, traces routes, and fetches lists and updates.
