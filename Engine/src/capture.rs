@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn spares_cover_multiple_dynamic_interfaces() {
-        assert!(SPARES >= 8);
+        const { assert!(SPARES >= 8) };
         let mk = |device: usize, name: &str| Source { device, interface: name.to_owned(), link: 4, buf_len: 1024 };
         let mut sources = vec![];
         let mut spares: Vec<usize> = (0..SPARES).collect();
