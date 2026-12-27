@@ -3,15 +3,20 @@
 use std::net::IpAddr;
 
 /// Runs an ignored test in a process of its own, as there is no way out of the sandbox.
+#[cfg(test)]
 pub fn alone(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--ignored", "--nocapture"]).output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && text.contains("1 passed"), "{text}");
 }
 
+#[allow(dead_code)]
 pub const ACK: u8 = 0x10;
+#[allow(dead_code)]
 pub const PUSH: u8 = 0x18;
+#[allow(dead_code)]
 pub const RESET: u8 = 0x14;
+#[allow(dead_code)]
 pub const FINISH: u8 = 0x11;
 
 const A4: [u8; 4] = [10, 0, 0, 2];

@@ -1,13 +1,34 @@
 import Darwin
 import Foundation
 import MotherCore
+import os
 import Security
 
 /// Finds out what programs are: who signed them, where they came from and what starts them.
 /// Everything is read on this Mac. Nothing is looked up on the internet.
-public final class ProgramInspector {
-    private struct OnDisk { var signature = Signature.unknown, identifier = "", exists = false, changed: Double?, isProtected = true, isHardened = true, looseEntitlements: [String] = [], stamp = "", package: ProgramFacts.Package? }
-    private var known: [String: OnDisk] = [:]
+public final class ProgramInspector: Sendable {
+    private struct OnDisk: Sendable { var signature = Signature.unknown, identifier = "", exists = false, changed: Double?, isProtected = true, isHardened = true, looseEntitlements: [String] = [], stamp = "", package: ProgramFacts.Package? }
+    private let known = OSAllocatedUnfairLock(initialState: [String: OnDisk]())
+
+    /// Pre-parsed static code-signing requirements so repeated validations never recompile requirement strings.
+    private struct CachedRequirements: @unchecked Sendable {
+        let apple: SecRequirement?
+        let appStore: SecRequirement?
+        let developerID: SecRequirement?
+        let notarized: SecRequirement?
+
+        init() {
+            func compile(_ text: String) -> SecRequirement? {
+                var req: SecRequirement?
+                return SecRequirementCreateWithString(text as CFString, [], &req) == errSecSuccess ? req : nil
+            }
+            apple = compile("anchor apple")
+            appStore = compile("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9]")
+            developerID = compile("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]")
+            notarized = compile("notarized")
+        }
+    }
+    private static let requirements = CachedRequirements()
 
     public init() {}
 
@@ -39,15 +60,18 @@ public final class ProgramInspector {
         var info = stat()
         guard stat(path, &info) == 0 else { return OnDisk() }
         let changed = Double(info.st_mtimespec.tv_sec), stamp = "\(info.st_ino) \(info.st_size) \(changed) \(info.st_ctimespec.tv_sec)"
-        if let old = known[path], old.stamp == stamp { return old }
+        if let old = known.withLock({ $0[path] }), old.stamp == stamp { return old }
         var new = OnDisk(exists: true, changed: changed, stamp: stamp)
         let signed = Self.codeInfo(path)
         new.signature = signed.signature; new.identifier = signed.identifier; new.isHardened = signed.isHardened; new.looseEntitlements = signed.looseEntitlements
         new.isProtected = Self.isProtected(path)
         new.package = Self.package(of: path)
-        if known.count >= 4_096 { known.removeAll(keepingCapacity: true) }
-        known[path] = new
-        return new
+        let entry = new
+        known.withLock { cache in
+            if cache.count >= 4_096 { cache.removeAll(keepingCapacity: true) }
+            cache[path] = entry
+        }
+        return entry
     }
 
     /// Homebrew keeps a copy of its recipe beside what it has installed, as in Cellar/gh/2.0/.brew/gh.rb.
@@ -152,21 +176,20 @@ public final class ProgramInspector {
         case errSecCSSignatureFailed, errSecCSBadResource, errSecCSSignatureInvalid, errSecCSSignatureNotVerifiable: return (.broken, identifier, isHardened, loose)
         default: return (.unknown, identifier, isHardened, loose)
         }
-        func fulfils(_ text: String) -> Bool {
-            var requirement: SecRequirement?
-            guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess else { return false }
+        func fulfils(_ requirement: SecRequirement?) -> Bool {
+            guard let requirement else { return false }
             return SecStaticCodeCheckValidity(code, quick, requirement) == errSecSuccess
         }
         if flags & SecCodeSignatureFlags.adhoc.rawValue != 0 { return (.adHoc, identifier, isHardened, loose) }
-        if fulfils("anchor apple") { return (.apple, identifier, isHardened, loose) }
+        if fulfils(requirements.apple) { return (.apple, identifier, isHardened, loose) }
         var name = ((info[kSecCodeInfoCertificates] as? [SecCertificate])?.first).flatMap { SecCertificateCopySubjectSummary($0) as String? } ?? "unknown"
         // "Developer ID Application: Example Inc (TEAM)" says more than is needed.
         if let colon = name.range(of: ": ") { name = String(name[colon.upperBound...]) }
-        if fulfils("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9]") {
+        if fulfils(requirements.appStore) {
             return (.appStore(info[kSecCodeInfoTeamIdentifier] as? String ?? name), identifier, isHardened, loose)
         }
         // Only a Developer ID is meant for programs that are given to others.
-        if fulfils("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]") { return (.developer(name, notarized: fulfils("notarized")), identifier, isHardened, loose) }
+        if fulfils(requirements.developerID) { return (.developer(name, notarized: fulfils(requirements.notarized)), identifier, isHardened, loose) }
         return (.other(name), identifier, isHardened, loose)
     }
 

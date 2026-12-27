@@ -136,6 +136,18 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+/// Whether an HTTP request body (form-encoded or JSON) contains a plaintext password field.
+pub fn body_has_password(raw_body: &[u8]) -> bool {
+    if raw_body.is_empty() {
+        return false;
+    }
+    let body = raw_body[..raw_body.len().min(4096)].to_ascii_lowercase();
+    const FIELDS: [&[u8]; 4] = [b"password", b"passwd", b"pwd", b"pass"];
+    let form = body.split(|&c| c == b'&').any(|part| FIELDS.iter().any(|f| part.strip_prefix(*f).is_some_and(|v| v.len() > 1 && v[0] == b'=')));
+    let json = [b"\"password\":".as_slice(), b"\"passwd\":", b"\"pwd\":"].iter().any(|f| body.windows(f.len()).any(|w| w == *f));
+    form || json
+}
+
 /// Whether a web request has a password in it: in the header made for that, or in a form.
 pub fn http_has_password(b: &[u8]) -> bool {
     let end = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(b.len());
@@ -146,14 +158,7 @@ pub fn http_has_password(b: &[u8]) -> bool {
         return true;
     }
     let Some(raw_body) = b.get(end + 4..) else { return false };
-    if raw_body.is_empty() {
-        return false;
-    }
-    let body = raw_body.to_ascii_lowercase();
-    const FIELDS: [&[u8]; 4] = [b"password", b"passwd", b"pwd", b"pass"];
-    let form = body.split(|&c| c == b'&').any(|part| FIELDS.iter().any(|f| part.strip_prefix(*f).is_some_and(|v| v.len() > 1 && v[0] == b'=')));
-    let json = [b"\"password\":".as_slice(), b"\"passwd\":", b"\"pwd\":"].iter().any(|f| body.windows(f.len()).any(|w| w == *f));
-    form || json
+    body_has_password(raw_body)
 }
 
 /// The number of a web answer that tells of something wrong.

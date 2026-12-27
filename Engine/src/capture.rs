@@ -329,7 +329,7 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
 }
 
 /// Splits what was read into packets, passing each captured slice and its original wire length.
-fn records(mut b: &[u8], mut each: impl FnMut(&[u8], usize)) {
+pub(crate) fn records(mut b: &[u8], mut each: impl FnMut(&[u8], usize)) {
     while b.len() >= 18 {
         let number = |at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().expect("four bytes")) as usize;
         let captured = number(8);

@@ -191,12 +191,17 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 10, L("little"), L("mqtt?")); // The greeting of MySQL
     a.label("mqtt?");
     a.op(LD_B_IND, link);
-    a.jump(JEQ, 0x10, Next, L("drop"));
+    a.jump(JEQ, 0x10, Next, L("http_body?"));
     for at in [4, 5] {
         a.op(LD_W_IND, link + at); // Depends on how many bytes the length takes
         a.jump(JEQ, u32::from_be_bytes(*b"MQTT"), L("little"), Next);
     }
-    a.op(RET, 0);
+    a.label("http_body?");
+    // Split HTTP POST bodies on port 80 arrive in a pushed continuation segment without an HTTP method prefix.
+    a.op(LD_MEM, 0);
+    a.jump(JSET, 0x08, Next, L("drop"));
+    a.op(LD_MEM, 1);
+    a.jump(JEQ, 80, L("little"), L("drop"));
     a.label("answer");
     a.op(LD_B_IND, link + 9);
     a.jump(JEQ, u32::from(b'4'), L("little"), Next);
@@ -218,7 +223,10 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_H_IND, link);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 5353, L("keep"), Next); // Devices on the local network that say what they are called
-    a.jump(JEQ, 443, Next, L("receiver"));
+    a.jump(JEQ, 443, L("quic_srv"), Next);
+    a.jump(JEQ, 853, L("quic_srv"), Next); // DNS-over-QUIC
+    a.jump(JEQ, 8443, L("quic_srv"), L("receiver"));
+    a.label("quic_srv");
     a.op(LD_B_IND, link + 8);
     a.op(AND, 0xf0);
     a.jump(JEQ, 0xc0, L("keep"), Next); // The first answer over QUIC
@@ -226,7 +234,10 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.label("receiver");
     a.op(LD_H_IND, link + 2);
     a.jump(JEQ, 53, L("keep"), Next);
-    a.jump(JEQ, 443, Next, L("tunnel?"));
+    a.jump(JEQ, 443, L("quic_cli"), Next);
+    a.jump(JEQ, 853, L("quic_cli"), Next); // DNS-over-QUIC
+    a.jump(JEQ, 8443, L("quic_cli"), L("tunnel?"));
+    a.label("quic_cli");
     a.op(LD_B_IND, link + 8);
     a.op(AND, 0xc0);
     a.jump(JEQ, 0xc0, L("keep"), Next); // QUIC, while the connection is being made
@@ -340,6 +351,11 @@ mod tests {
             assert!(keeps(&udp(v6, 50000, 53, b"query")));
             assert!(keeps(&udp(v6, 53, 50000, b"answer")));
             assert!(keeps(&udp(v6, 50000, 443, &[0xc3, 0, 0, 0, 1])));
+            assert!(keeps(&udp(v6, 50000, 853, &[0xc3, 0, 0, 0, 1])));
+            assert!(keeps(&udp(v6, 50000, 8443, &[0xc3, 0, 0, 0, 1])));
+            assert!(keeps(&udp(v6, 853, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 8443, 50000, &[0xd1, 0x6b])));
+            assert!(keeps(&tcp(v6, 50000, 80, 1, PUSH, b"user=a&password=secret")));
+            assert!(!keeps(&tcp(v6, 50000, 80, 1, ACK, b"bulk upload without push")));
 
             assert!(keeps(&tcp(v6, 443, 50000, 1, 0x12, b"")) && !keeps(&tcp(v6, 50000, 443, 1, 0x02, b"")));
             assert!(keeps(&tcp(v6, 50000, 443, 1, 0x02, &hello))); // Sent along with the question

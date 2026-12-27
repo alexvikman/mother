@@ -346,11 +346,28 @@ pub fn server_hello_message(m: &[u8]) -> Option<Choice> {
 }
 
 /// Why one side gave up, when that is said without encryption. Saying goodbye is not giving up.
+/// Walks up to 8 coalesced TLS records so a fatal alert immediately following ServerHello or ChangeCipherSpec is caught.
 pub fn alert(b: &[u8]) -> Option<u8> {
-    match b {
-        [0x15, 3, 0..=4, 0, 2, 2, code, ..] if !matches!(code, 0 | 90 | 100) => Some(*code),
-        _ => None,
+    let mut at = 0usize;
+    for _ in 0..8 {
+        let rest = b.get(at..)?;
+        if rest.len() < 5 || !matches!(rest[0], 0x14..=0x17) || rest[1] != 3 || rest[2] > 4 {
+            return None;
+        }
+        let len = usize::from(be16(rest, 3)?);
+        if rest[0] == 0x15 && len == 2 {
+            let level = *rest.get(5)?;
+            let code = *rest.get(6)?;
+            if level == 2 && !matches!(code, 0 | 90 | 100) {
+                return Some(code);
+            }
+        }
+        at = at.checked_add(5)?.checked_add(len)?;
+        if at >= b.len() {
+            return None;
+        }
     }
+    None
 }
 
 /// A name fit to show: lower case, and only characters that names are made of.

@@ -267,12 +267,21 @@ public final class Inquiry {
         return from...to
     }
 
+    private static let dateFormatterKey = "mother.inquiry.dateFormatter"
+
     /// Local time, unless it says otherwise. A day alone lasts until midnight when it is the end.
     static func date(_ text: String, isEnd: Bool) -> Double? {
         if let exact = try? Date(text, strategy: .iso8601) { return exact.timeIntervalSince1970 }
         if let exact = try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) { return exact.timeIntervalSince1970 }
-        let reader = DateFormatter()
-        reader.locale = Locale(identifier: "en_US_POSIX")
+        let dict = Thread.current.threadDictionary
+        let reader: DateFormatter
+        if let cached = dict[dateFormatterKey] as? DateFormatter {
+            reader = cached
+        } else {
+            reader = DateFormatter()
+            reader.locale = Locale(identifier: "en_US_POSIX")
+            dict[dateFormatterKey] = reader
+        }
         for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
             reader.dateFormat = format
             if let time = reader.date(from: text) { return time.timeIntervalSince1970 }
@@ -697,8 +706,35 @@ public final class Inquiry {
 
     /// What others have named should not be able to pass for anything but a name.
     static func clean(_ text: String) -> String {
-        let safe = text.unicodeScalars.map { $0.properties.generalCategory == .control || $0.properties.generalCategory == .format ? "?" : Character($0) }
-        return String(safe.prefix(400))
+        // Fast path: most strings are printable ASCII within the 400-scalar cap and need zero reallocation.
+        var count = 0
+        var needsRewrite = false
+        for s in text.unicodeScalars {
+            if count == 400 {
+                needsRewrite = true
+                break
+            }
+            if s.value < 0x20 || s.value == 0x7f || (s.value >= 0x80 && (s.properties.generalCategory == .control || s.properties.generalCategory == .format)) {
+                needsRewrite = true
+                break
+            }
+            count += 1
+        }
+        if !needsRewrite { return text }
+        var out = ""
+        out.reserveCapacity(min(text.utf8.count, 400))
+        var emitted = 0
+        for s in text.unicodeScalars {
+            if emitted == 400 { break }
+            let cat = s.properties.generalCategory
+            if cat == .control || cat == .format {
+                out.append("?")
+            } else {
+                out.unicodeScalars.append(s)
+            }
+            emitted += 1
+        }
+        return out
     }
 
     /// Everything in an answer, so that nothing can be forgotten: programs choose what they are called too.

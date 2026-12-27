@@ -156,7 +156,7 @@ enum LocalSocket {
         guard let address = address(path), let handle = make(), connect(path) == nil else { return nil }
         unlink(path) // Left by one that has ended
         guard with(address, { Darwin.bind(handle.fileDescriptor, $0, $1) }) else { return nil }
-        guard chmod(path, 0o600) == 0, Darwin.listen(handle.fileDescriptor, 8) == 0 else {
+        guard chmod(path, 0o600) == 0, Darwin.listen(handle.fileDescriptor, SOMAXCONN) == 0 else {
             unlink(path)
             return nil
         }
@@ -201,6 +201,8 @@ public final class InquiryDesk: @unchecked Sendable {
     private let key: @Sendable () -> Sealer?
     private let wantsIn: @Sendable (Asker) -> Void
     private let suggests: @Sendable (Proposal) -> Void
+    private let serveQueue = DispatchQueue(label: "mother.inquiry.serve", attributes: .concurrent)
+    private let serveSlots = DispatchSemaphore(value: 8)
 
     /// `watch` is asked for on any thread. `wantsIn` is called when a program asks and the user has not said whether it may.
     /// `suggests` is called when one that may suggests a rule, until the user has answered. Nil when it is not possible to listen.
@@ -233,8 +235,13 @@ public final class InquiryDesk: @unchecked Sendable {
                 switch LocalSocket.acceptResult(listenerFD) {
                 case .client(let client):
                     guard let self else { return }
-                    // Read, authenticate, and verify permissions before taking a MainActor watch snapshot.
-                    self.serve(client, fetchWatch)
+                    // Dispatch onto a bounded concurrent pool so one slow or stalled caller cannot
+                    // head-of-line block fast concurrent MCP queries.
+                    self.serveSlots.wait()
+                    self.serveQueue.async { [weak self] in
+                        defer { self?.serveSlots.signal() }
+                        self?.serve(client, fetchWatch)
+                    }
                 case .rejected:
                     if self == nil { return }
                     continue

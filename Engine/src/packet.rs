@@ -56,7 +56,36 @@ pub fn ip_packet(b: &[u8]) -> Option<IpPacket<'_>> {
             let length = usize::from(be16(b, 4)?);
             let end = if length == 0 { b.len() } else { (40 + length).min(b.len()) };
             let ip = |at: usize| Some(Ipv6Addr::from(<[u8; 16]>::try_from(b.get(at..at + 16)?).ok()?));
-            Some(IpPacket { protocol: *b.get(6)?, from: ip(8)?.into(), to: ip(24)?.into(), body: b.get(40..end)? })
+            let mut protocol = *b.get(6)?;
+            let mut offset = 40usize;
+            // Walk up to 4 standard IPv6 extension headers (Hop-by-Hop, Routing, Fragment, Destination Options).
+            for _ in 0..4 {
+                match protocol {
+                    0 | 43 | 60 => {
+                        let next = *b.get(offset)?;
+                        let ext_len = (usize::from(*b.get(offset + 1)?) + 1) * 8;
+                        offset = offset.checked_add(ext_len)?;
+                        if offset > end {
+                            return None;
+                        }
+                        protocol = next;
+                    }
+                    44 => {
+                        let next = *b.get(offset)?;
+                        let frag = be16(b, offset + 2)?;
+                        if frag & 0xfff8 != 0 {
+                            return None; // Non-initial fragment carries no transport header.
+                        }
+                        offset = offset.checked_add(8)?;
+                        if offset > end {
+                            return None;
+                        }
+                        protocol = next;
+                    }
+                    _ => break,
+                }
+            }
+            Some(IpPacket { protocol, from: ip(8)?.into(), to: ip(24)?.into(), body: b.get(offset..end)? })
         }
         _ => None,
     }

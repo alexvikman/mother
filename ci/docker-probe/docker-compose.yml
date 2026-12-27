@@ -1,0 +1,95 @@
+name: mother-docker-probe
+
+networks:
+  lab:
+    driver: bridge
+    internal: true
+
+services:
+  web:
+    build: .
+    image: mother-docker-probe:local
+    environment:
+      PROBE_ROLE: web
+      LAB_PASS: ${MOTHER_DOCKER_PASS}
+    networks:
+      - lab
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 && nc -z 127.0.0.1 443"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  dns:
+    image: mother-docker-probe:local
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      PROBE_ROLE: dns
+    networks:
+      - lab
+    healthcheck:
+      test: ["CMD-SHELL", "dig +time=1 +tries=1 @127.0.0.1 web.mother.test A +short | grep -qE '^[0-9]+\\.'"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  openssh:
+    image: mother-docker-probe:local
+    depends_on:
+      - web
+    environment:
+      PROBE_ROLE: openssh
+      LAB_PASS: ${MOTHER_DOCKER_PASS}
+    networks:
+      - lab
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  openssh-legacy:
+    image: mother-docker-probe:local
+    depends_on:
+      - web
+    environment:
+      PROBE_ROLE: openssh-legacy
+      LAB_PASS: ${MOTHER_DOCKER_PASS}
+    networks:
+      - lab
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  services:
+    image: mother-docker-probe:local
+    depends_on:
+      - web
+    environment:
+      PROBE_ROLE: services
+      LAB_PASS: ${MOTHER_DOCKER_PASS}
+    networks:
+      - lab
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379 && nc -z 127.0.0.1 1883 && nc -z 127.0.0.1 5432 && nc -z 127.0.0.1 3306"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  client:
+    image: mother-docker-probe:local
+    profiles: ["run"]
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      PROBE_ROLE: client
+      LAB_PASS: ${MOTHER_DOCKER_PASS}
+    volumes:
+      - ${MOTHER_DOCKER_OUT_DIR}:/run/probe-out
+    networks:
+      - lab

@@ -8,11 +8,15 @@ mod dns;
 mod filter;
 mod identity;
 mod packet;
+#[cfg(feature = "probe")]
+mod pcap;
+#[cfg(feature = "probe")]
+mod probe;
 mod protocols;
 mod quic;
 mod sandbox;
 mod sockets;
-#[cfg(test)]
+#[cfg(any(test, feature = "probe"))]
 mod testing;
 mod tls;
 
@@ -22,6 +26,10 @@ pub const VERSION: u32 = 11;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "probe")]
+    if arguments.first().is_some_and(|a| a == "--probe") {
+        std::process::exit(probe::run_cli(&arguments[1..]));
+    }
     let owner = match &arguments[..] {
         [verb, owner] if verb == "serve" => owner.parse().ok(),
         _ => None,

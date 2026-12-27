@@ -488,6 +488,8 @@ func makeMenu() -> NSMenu {
 
 if CommandLine.arguments.contains("--mcp") {
     MCPServer().run()
+} else if CommandLine.arguments.contains("--probe") {
+    exit(Probe.run(CommandLine.arguments))
 } else if CommandLine.arguments.contains("--snapshot") {
     do {
         try Headless.run(CommandLine.arguments)

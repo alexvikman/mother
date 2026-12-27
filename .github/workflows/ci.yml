@@ -52,10 +52,15 @@ jobs:
           rustup default "$TOOLCHAIN"
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked --manifest-path Engine/Cargo.toml -- -D warnings
+        run: |
+          cargo clippy --all-targets --locked --manifest-path Engine/Cargo.toml -- -D warnings
+          cargo clippy --all-targets --locked --features probe --manifest-path Engine/Cargo.toml -- -D warnings
 
       - name: Test
         run: scripts/test.sh
+
+      - name: Headless probe
+        run: scripts/probe.sh
 
       # Reads real packets, and sees the system's own sockets, after the helper has given up its rights and shut itself in.
       - name: Test the helper as root
@@ -110,7 +115,7 @@ jobs:
 
       # shellcheck comes with the runner.
       - name: shellcheck
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh ci/docker-probe/*.sh
 
   supply-chain:
     name: Supply-chain & secrets

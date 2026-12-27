@@ -119,6 +119,8 @@ pub struct Analysis {
     raw_protos: HashMap<(String, IpAddr, u8), RawProto>,
     /// Unusual L2 EtherTypes by interface, EtherType and destination MAC.
     l2_flows: HashMap<(String, u16, [u8; 6]), L2Flow>,
+    /// Recent HTTP POST/PUT/PATCH requests whose body may arrive in the next TCP segment.
+    http_posts: HashMap<(SocketAddr, SocketAddr), f64>,
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
@@ -172,11 +174,29 @@ impl Analysis {
         self.look(interface, None, bytes, time);
     }
 
+    /// Evicts expired entries first; if the table is still at capacity, drops the oldest half
+    /// instead of wiping all legitimate in-flight state at once.
+    fn bound_map<K: Eq + std::hash::Hash + Clone, V>(map: &mut HashMap<K, V>, limit: usize, now: f64, max_age: f64, ts: impl Fn(&V) -> f64) {
+        if map.len() < limit {
+            return;
+        }
+        map.retain(|_, v| now - ts(v) < max_age);
+        if map.len() < limit {
+            return;
+        }
+        let mut entries: Vec<(f64, K)> = map.iter().map(|(k, v)| (ts(v), k.clone())).collect();
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let drop_count = entries.len() / 2;
+        for (_, key) in entries.into_iter().take(drop_count) {
+            map.remove(&key);
+        }
+    }
+
     /// Tracks non-IP, non-ARP Ethernet frames with unusual EtherTypes (e.g. covert L2 channels or raw NIC tools).
     pub fn l2(&mut self, interface: &str, dst: [u8; 6], ethertype: u16, wire_len: usize, time: f64) {
         let key = (interface.to_owned(), ethertype, dst);
-        if self.l2_flows.len() >= MOST_WAITING && !self.l2_flows.contains_key(&key) {
-            self.l2_flows.clear();
+        if !self.l2_flows.contains_key(&key) {
+            Self::bound_map(&mut self.l2_flows, MOST_WAITING, time, 60.0, |v| v.since);
         }
         let entry = self.l2_flows.entry(key).or_insert(L2Flow { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
         if time - entry.since >= 60.0 {
@@ -220,9 +240,7 @@ impl Analysis {
             Transport::Tcp if p.is_welcome => self.opened(&p),
             Transport::Tcp => {
                 if p.is_last {
-                    if self.done.len() >= MOST_WAITING {
-                        self.done.clear();
-                    }
+                    Self::bound_map(&mut self.done, MOST_WAITING, time, 30.0, |&since| since);
                     self.done.insert((p.from, p.to), time);
                 }
                 self.tcp(&p, time);
@@ -242,6 +260,7 @@ impl Analysis {
         self.icmp.retain(|_, f| time - f.since < 60.0);
         self.raw_protos.retain(|_, r| time - r.since < 60.0);
         self.l2_flows.retain(|_, l| time - l.since < 60.0);
+        self.http_posts.retain(|_, since| time - *since < HELLO_PATIENCE);
         let silent: Vec<_> = self.tunnels.iter().filter(|(_, since)| time - **since >= TUNNEL_PATIENCE).map(|(k, _)| *k).collect();
         for key in silent {
             self.tunnels.remove(&key);
@@ -321,8 +340,8 @@ impl Analysis {
         if self.introduced.get(&ip).is_some_and(|(known, when)| *known == card || time - when < CONFLICT) {
             return;
         }
-        if self.introduced.len() >= MOST_WAITING {
-            self.introduced.clear();
+        if !self.introduced.contains_key(&ip) {
+            Self::bound_map(&mut self.introduced, MOST_WAITING, time, CONFLICT, |&(_, when)| when);
         }
         self.introduced.insert(ip, (card, time));
         self.lines.push(format!("card\t{address}\t{}", card_name(card)));
@@ -380,8 +399,8 @@ impl Analysis {
         if (ip.protocol == 1 && matches!(ip.body.first(), Some(8 | 0))) || (ip.protocol == 58 && matches!(ip.body.first(), Some(128 | 129))) {
             let payload = ip.body.len().saturating_sub(8);
             let key = (interface.to_owned(), remote);
-            if self.icmp.len() >= MOST_WAITING && !self.icmp.contains_key(&key) {
-                self.icmp.clear();
+            if !self.icmp.contains_key(&key) {
+                Self::bound_map(&mut self.icmp, MOST_WAITING, time, 60.0, |v| v.since);
             }
             let entry = self.icmp.entry(key).or_insert(IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: f64::NEG_INFINITY });
             if time - entry.since >= 60.0 {
@@ -403,8 +422,8 @@ impl Analysis {
             return;
         }
         let key = (interface.to_owned(), remote, ip.protocol);
-        if self.raw_protos.len() >= MOST_WAITING && !self.raw_protos.contains_key(&key) {
-            self.raw_protos.clear();
+        if !self.raw_protos.contains_key(&key) {
+            Self::bound_map(&mut self.raw_protos, MOST_WAITING, time, 60.0, |v| v.since);
         }
         let entry = self.raw_protos.entry(key).or_insert(RawProto { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
         if time - entry.since >= 60.0 {
@@ -444,10 +463,11 @@ impl Analysis {
     /// Remembers something about a connection, and returns whether it is news. Everything remembered goes through here, as
     /// strangers could otherwise fill the memory.
     fn note(&mut self, from: SocketAddr, to: SocketAddr, what: &'static str, time: f64) -> bool {
-        if self.said.len() >= MOST_WAITING {
-            self.said.clear();
+        let key = (from, to, what);
+        if !self.said.contains_key(&key) {
+            Self::bound_map(&mut self.said, MOST_WAITING, time, 60.0, |&when| when);
         }
-        self.said.insert((from, to, what), time).is_none_or(|before| time - before >= 60.0)
+        self.said.insert(key, time).is_none_or(|before| time - before >= 60.0)
     }
 
     /// `local` is the end that is this computer, as far as the packet can tell.
@@ -467,9 +487,10 @@ impl Analysis {
             return;
         }
         let (local, remote) = (p.from, p.to);
-        if self.peers.get(&(local, remote)).is_some_and(|said| time - said < PEER_INTERVAL) || self.peers.len() >= MOST_WAITING {
+        if self.peers.get(&(local, remote)).is_some_and(|said| time - said < PEER_INTERVAL) {
             return;
         }
+        Self::bound_map(&mut self.peers, MOST_WAITING, time, PEER_INTERVAL, |&when| when);
         self.peers.insert((local, remote), time);
         self.line("peer", p.transport, local, remote, &[]);
     }
@@ -480,9 +501,7 @@ impl Analysis {
             // Strangers that knock get no answer, and that is no fault.
             Some(Step::Asks(_)) if !self.own.is_empty() && !self.own.contains(&p.from.ip()) => {}
             Some(Step::Asks(kind)) => {
-                if self.tunnels.len() >= MOST_WAITING {
-                    self.tunnels.clear();
-                }
+                Self::bound_map(&mut self.tunnels, MOST_WAITING, time, TUNNEL_PATIENCE, |&since| since);
                 self.tunnels.entry((p.from, p.to, kind)).or_insert(time);
             }
             Some(Step::Answers(kind)) => {
@@ -512,8 +531,8 @@ impl Analysis {
             if version.starts_with("1.") && version != "1.99" {
                 self.line("shell", p.transport, local, remote, &["", "SSH 1"]);
             }
-            if self.shells.len() >= MOST_WAITING {
-                self.shells.clear();
+            if !self.shells.contains_key(&(local, remote)) {
+                Self::bound_map(&mut self.shells, MOST_WAITING, time, 30.0, |s| s.since);
             }
             self.shells.entry((local, remote)).or_insert_with(|| Shell { since: time, ..Default::default() });
             protocols::ssh_offer(rest)
@@ -574,6 +593,12 @@ impl Analysis {
             if let Some(choice) = tls::server_hello(p.content) {
                 self.secure((p.transport, p.to, p.from), &choice);
             }
+            if let Some(code) = tls::alert(p.content) {
+                let (local, remote) = self.ends(p);
+                if self.note(local, remote, "alert", time) {
+                    self.line("alert", p.transport, local, remote, &[&code.to_string(), if p.from == local { "here" } else { "there" }]);
+                }
+            }
             return;
         }
         if let Some(code) = tls::alert(p.content) {
@@ -588,10 +613,29 @@ impl Analysis {
                 let (local, remote) = self.local_remote(p.from, p.to);
                 self.line("name", p.transport, local, remote, &[&host, "http"]);
             }
-            if self.is_asking(p) && protocols::http_has_password(p.content) {
-                self.say(p, "password", "HTTP", time);
+            if self.is_asking(p) {
+                if protocols::http_has_password(p.content) {
+                    self.http_posts.remove(&(p.from, p.to));
+                    self.say(p, "password", "HTTP", time);
+                } else if matches!(p.content.get(..4), Some(b"POST" | b"PUT " | b"PATC")) {
+                    Self::bound_map(&mut self.http_posts, MOST_WAITING, time, HELLO_PATIENCE, |&since| since);
+                    self.http_posts.insert((p.from, p.to), time);
+                }
             }
             return;
+        }
+        if self.http_posts.get(&(p.from, p.to)).is_some_and(|&since| time - since < HELLO_PATIENCE) {
+            if let Some(host) = http_host_line(p.content) {
+                let (local, remote) = self.local_remote(p.from, p.to);
+                if self.note(local, remote, "http-host", time) {
+                    self.line("name", p.transport, local, remote, &[&host, "http"]);
+                }
+            }
+            if self.is_asking(p) && (protocols::http_has_password(p.content) || protocols::body_has_password(p.content)) {
+                self.http_posts.remove(&(p.from, p.to));
+                self.say(p, "password", "HTTP", time);
+                return;
+            }
         }
         if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&1) {
             // The same beginning sent again takes nothing away from what has come since.
@@ -725,8 +769,8 @@ impl Analysis {
         }
         let Some(m) = dns::parse(p.content) else { return };
         if !m.is_answer {
-            if self.questions.len() >= MOST_WAITING {
-                self.questions.clear();
+            if !self.questions.contains_key(&(p.from, p.to, m.id)) {
+                Self::bound_map(&mut self.questions, MOST_WAITING, time, DNS_PATIENCE, |q| q.since);
             }
             // Asked again: the time counts from the first.
             self.questions.entry((p.from, p.to, m.id)).or_insert(Question { since: time, name: m.name, kind: m.kind });
@@ -768,12 +812,24 @@ fn sender(b: &[u8]) -> Option<IpAddr> {
 
 fn http_host(b: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(&b[..b.len().min(4096)]);
-    let host = text.split("\r\n").skip(1).find_map(|line| {
-        let (field, value) = line.split_once(':')?;
-        field.eq_ignore_ascii_case("host").then(|| value.trim().to_owned())
-    })?;
-    let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host.as_str(), |h| h.0);
-    // An address is no news.
+    let host = text.split("\r\n").skip(1).find_map(parse_host_header)?;
+    clean_http_host(&host)
+}
+
+fn http_host_line(b: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(&b[..b.len().min(4096)]);
+    let host = text.split("\r\n").find_map(parse_host_header)?;
+    clean_http_host(&host)
+}
+
+fn parse_host_header(line: &str) -> Option<String> {
+    let (field, value) = line.split_once(':')?;
+    field.eq_ignore_ascii_case("host").then(|| value.trim().to_owned())
+}
+
+fn clean_http_host(host: &str) -> Option<String> {
+    let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |h| h.0);
+    // An address is no name.
     if name.parse::<std::net::IpAddr>().is_ok() { None } else { tls::clean(name) }
 }
 
