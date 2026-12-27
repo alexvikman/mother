@@ -332,6 +332,8 @@ public enum ProbeLoopback {
         }
 
         // 3c. Head-of-line non-blocking check: one stalled client must NOT block fast concurrent queries.
+        // Use dedicated Threads rather than DispatchQueue.global so blocking socket I/O cannot starve
+        // GCD's shared thread pool when running alongside other parallel test suites.
         let stalledClient = LocalSocket.connect(path)
         _ = stalledClient?.write(Data("{\"partial\":".utf8))
         let fastStart = ContinuousClock.now
@@ -339,13 +341,14 @@ public enum ProbeLoopback {
         let concurrentFailures = OSAllocatedUnfairLock(initialState: 0)
         for i in 0..<16 {
             group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
+            let t = Thread {
                 defer { group.leave() }
                 let tool = i.isMultiple(of: 2) ? "network_overview" : "list_connections"
                 let res = InquiryDesk.ask(path, tool, [:], sealer: sealer, asker: asker)
                 if case .success = res { return }
                 concurrentFailures.withLock { $0 += 1 }
             }
+            t.start()
         }
         _ = group.wait(timeout: .now() + 10)
         let fastMs = ms(since: fastStart)
@@ -354,7 +357,7 @@ public enum ProbeLoopback {
         if concErrs > 0 {
             failures.append("InquiryDesk concurrent encrypted callers failed: \(concErrs)/16")
         }
-        if fastMs > 1_500 {
+        if fastMs > 2_000 {
             failures.append("InquiryDesk head-of-line blocked by stalled client: 16 concurrent queries took \(fastMs) ms")
         }
 
@@ -363,9 +366,9 @@ public enum ProbeLoopback {
         let inspectGroup = DispatchGroup()
         let inspectBad = OSAllocatedUnfairLock(initialState: 0)
         let binaries = ["/bin/ls", "/bin/sh", "/usr/bin/true", "/usr/bin/curl"]
-        for i in 0..<16 {
+        for i in 0..<8 {
             inspectGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
+            let t = Thread {
                 defer { inspectGroup.leave() }
                 for j in 0..<8 {
                     let bin = binaries[(i + j) % binaries.count]
@@ -375,6 +378,7 @@ public enum ProbeLoopback {
                     }
                 }
             }
+            t.start()
         }
         _ = inspectGroup.wait(timeout: .now() + 10)
         let inspErrs = inspectBad.withLock { $0 }

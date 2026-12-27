@@ -195,14 +195,35 @@ public final class InquiryDesk: @unchecked Sendable {
     static let standard = NSHomeDirectory() + "/Library/Application Support/Mother/ask.sock"
     static let longestQuestion = 64 * 1024
 
+    private final class ConcurrencyGate: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var active = 0
+        private let limit: Int
+
+        init(limit: Int) { self.limit = limit }
+
+        func acquire() {
+            condition.lock()
+            while active >= limit { condition.wait() }
+            active += 1
+            condition.unlock()
+        }
+
+        func release() {
+            condition.lock()
+            active -= 1
+            condition.signal()
+            condition.unlock()
+        }
+    }
+
     private let listener: FileHandle
     private let inquiry: Inquiry
     private let archive: Archive?, permits: Permits, proposals: Proposals
     private let key: @Sendable () -> Sealer?
     private let wantsIn: @Sendable (Asker) -> Void
     private let suggests: @Sendable (Proposal) -> Void
-    private let serveQueue = DispatchQueue(label: "mother.inquiry.serve", attributes: .concurrent)
-    private let serveSlots = DispatchSemaphore(value: 8)
+    private let serveGate = ConcurrencyGate(limit: 8)
 
     /// `watch` is asked for on any thread. `wantsIn` is called when a program asks and the user has not said whether it may.
     /// `suggests` is called when one that may suggests a rule, until the user has answered. Nil when it is not possible to listen.
@@ -235,13 +256,16 @@ public final class InquiryDesk: @unchecked Sendable {
                 switch LocalSocket.acceptResult(listenerFD) {
                 case .client(let client):
                     guard let self else { return }
-                    // Dispatch onto a bounded concurrent pool so one slow or stalled caller cannot
-                    // head-of-line block fast concurrent MCP queries.
-                    self.serveSlots.wait()
-                    self.serveQueue.async { [weak self] in
-                        defer { self?.serveSlots.signal() }
+                    // Use a dedicated bounded worker thread rather than GCD's shared thread pool so blocking
+                    // socket reads cannot starve other queues or head-of-line block fast concurrent MCP queries.
+                    let gate = self.serveGate
+                    gate.acquire()
+                    let workerThread = Thread { [weak self] in
+                        defer { gate.release() }
                         self?.serve(client, fetchWatch)
                     }
+                    workerThread.name = "mother.inquiry.client"
+                    workerThread.start()
                 case .rejected:
                     if self == nil { return }
                     continue
