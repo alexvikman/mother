@@ -140,9 +140,18 @@ public struct Veil: Sendable {
 
     public mutating func cover(_ c: Conflict) -> Conflict { Conflict(ip: ip(c.ip), devices: c.devices.map { "Device \(number(.device, $0))" }) }
 
-    public mutating func cover(_ i: IcmpActivity) -> IcmpActivity { IcmpActivity(ip: ip(i.ip), packets: i.packets, bytes: i.bytes, maxPayload: i.maxPayload) }
+    public mutating func cover(_ i: IcmpActivity) -> IcmpActivity { IcmpActivity(ip: ip(i.ip), packets: i.packets, bytes: i.bytes, maxPayload: i.maxPayload, interface: i.interface) }
 
-    public mutating func cover(_ r: RawProtocolActivity) -> RawProtocolActivity { RawProtocolActivity(ip: ip(r.ip), proto: r.proto, packets: r.packets, bytes: r.bytes) }
+    public mutating func cover(_ r: RawProtocolActivity) -> RawProtocolActivity { RawProtocolActivity(ip: ip(r.ip), proto: r.proto, packets: r.packets, bytes: r.bytes, interface: r.interface) }
+
+    public mutating func cover(_ l: L2Activity) -> L2Activity {
+        let dst = l.destination.lowercased() == "ff:ff:ff:ff:ff:ff" ? l.destination : "Device \(number(.device, l.destination))"
+        return L2Activity(etherType: l.etherType, destination: dst, packets: l.packets, bytes: l.bytes, interface: l.interface)
+    }
+
+    public mutating func cover(_ u: UnmatchedPacket) -> UnmatchedPacket {
+        UnmatchedPacket(transport: u.transport, remoteIP: ip(u.remoteIP), remotePort: u.remotePort, interface: u.interface)
+    }
 
     public mutating func cover(_ link: LocalLink) -> LocalLink {
         let client = app(link.clientApp), server = app(link.serverApp)

@@ -427,16 +427,34 @@ public struct SecurityCheck {
             signs.append(Sign(level: .medium, title: "Two devices use the same address on the local network", app: "", path: "", evidence: ["\(conflict.ip): \(conflict.devices.joined(separator: " and "))"],
                               meaning: "Someone who wants to listen in pretends to be the router like this. A wrong setting in the network, or a device that answers for one that sleeps, looks the same. Compare with the router's address."))
         }
-        for item in Dictionary(tracker.icmpActivity.map { ($0.item.ip, $0.item) }, uniquingKeysWith: { a, b in b.bytes > a.bytes ? b : a }).values {
+        let nonMotherReaders = readers.filter { !$0.isMother }
+        for entry in Dictionary(tracker.icmpActivity.map { ("\($0.item.interface)\t\($0.item.ip)", $0) }, uniquingKeysWith: { a, b in b.item.bytes > a.item.bytes ? b : a }).values {
+            let item = entry.item
             let level: Sign.Level = item.maxPayload > 256 || item.bytes >= 16_384 ? .high : .medium
+            let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+            var evidence = ["\(item.ip)\(via): \(item.packets) packets, \(Self.megabytes(Double(item.bytes))), largest payload \(item.maxPayload) bytes"]
+            evidence += correlatedReaders(for: item.interface, at: entry.date, in: nonMotherReaders)
             signs.append(Sign(level: level, title: "Unusual amount of data carried in ICMP (ping)", app: "", path: "",
-                              evidence: ["\(item.ip): \(item.packets) packets, \(Self.megabytes(Double(item.bytes))), largest payload \(item.maxPayload) bytes"],
+                              evidence: evidence,
                               meaning: "Normal ping packets carry 56 bytes. Large or sustained ICMP payloads are used to smuggle data past firewalls without opening TCP or UDP connections."))
         }
-        for item in Dictionary(tracker.rawProtocols.map { ("\($0.item.ip)\t\($0.item.proto)", $0.item) }, uniquingKeysWith: { a, b in b.bytes > a.bytes ? b : a }).values {
+        for entry in Dictionary(tracker.rawProtocols.map { ("\($0.item.interface)\t\($0.item.ip)\t\($0.item.proto)", $0) }, uniquingKeysWith: { a, b in b.item.bytes > a.item.bytes ? b : a }).values {
+            let item = entry.item
+            let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+            var evidence = ["\(item.ip)\(via): \(item.name), \(item.packets) packets, \(Self.megabytes(Double(item.bytes)))"]
+            evidence += correlatedReaders(for: item.interface, at: entry.date, in: nonMotherReaders)
             signs.append(Sign(level: .medium, title: "Traffic using an unusual IP protocol (\(item.name))", app: "", path: "",
-                              evidence: ["\(item.ip): \(item.name), \(item.packets) packets, \(Self.megabytes(Double(item.bytes)))"],
+                              evidence: evidence,
                               meaning: "Ordinary apps use TCP and UDP. Raw IP protocols such as GRE or IP-in-IP are used for tunnels and can bypass normal socket monitoring."))
+        }
+        for entry in Dictionary(tracker.l2Activity.map { ("\($0.item.interface)\t\($0.item.etherType)\t\($0.item.destination)", $0) }, uniquingKeysWith: { a, b in b.item.bytes > a.item.bytes ? b : a }).values {
+            let item = entry.item
+            let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+            var evidence = ["\(item.name) to \(item.destination)\(via): \(item.packets) packets, \(Self.megabytes(Double(item.bytes)))"]
+            evidence += correlatedReaders(for: item.interface, at: entry.date, in: nonMotherReaders)
+            signs.append(Sign(level: .medium, title: "Traffic using an unusual link-layer protocol (\(item.name))", app: "", path: "",
+                              evidence: evidence,
+                              meaning: "Ordinary network traffic uses IPv4, IPv6 and ARP. Non-standard Ethernet EtherTypes are used by hardware utilities and raw packet tools, and can carry covert traffic without IP sockets."))
         }
         for scan in Self.scans(in: tracker.watched) {
             let f = facts(scan.path, 0), kind = Self.kind(scan.app)
@@ -608,12 +626,73 @@ public struct SecurityCheck {
         let r = group.last { $0.isOpen } ?? group[0], f = facts(r.path, r.isOpen ? r.pid : 0), kind = Self.kind(r.process), sent = group.reduce(0) { $0 + $1.sent }
         let isKnown = f.signature.isTrusted && !Self.shells.contains(kind) && !Self.interpreters.contains(kind) && !r.path.isEmpty
         var evidence = [r.isOpen ? "Listens on \(r.places)" : "Has stopped", "Signature: \(f.signature.description)"]
-        if sent > 0 { evidence.append("Has sent \(sent) \(sent == 1 ? "packet" : "packets") that do not show up as connections. Where to is not known") }
+        let correlated = correlatedWireActivity(for: group)
+        if sent > 0 {
+            let byInterface = group.reduce(into: [String: UInt64]()) { map, item in
+                for (iface, s) in item.sends where s.count > 0 { map[iface, default: 0] += s.count }
+            }
+            let whereSent = byInterface.isEmpty ? "" : " on \(byInterface.keys.sorted().joined(separator: ", "))"
+            if correlated.isEmpty {
+                evidence.append("Has sent \(sent) raw \(sent == 1 ? "packet" : "packets")\(whereSent) outside normal sockets (macOS does not expose destinations for raw BPF writes; no wire anomaly correlated on the same interface)")
+            } else {
+                evidence.append("Has sent \(sent) raw \(sent == 1 ? "packet" : "packets")\(whereSent) outside normal sockets (macOS does not attribute raw BPF writes to a PID)")
+                evidence += correlated
+            }
+        }
         if r.path.isEmpty { evidence.append("The program that opened it is gone, but something still uses it") }
         if !f.script.isEmpty { evidence.append("Runs \(f.script)") }
         if !f.ancestors.isEmpty { evidence.append("Started by \(f.ancestors.joined(separator: " < "))") }
         return Sign(level: isKnown ? .low : sent > 0 && !Self.homebrew(r.path) ? .high : .medium, title: "Goes straight to the network card", app: r.app, path: r.path, evidence: evidence,
-                    meaning: "It can read what all programs send and receive, apart from what is encrypted, and needs no open port to take orders. It takes administrator rights. Tools for examining networks, some VPNs, virtual machines and parts of macOS do this.")
+                    meaning: "It can read what all programs send and receive, apart from what is encrypted, and send raw packets without opening a socket. It takes administrator rights. Tools for examining networks, some VPNs, virtual machines and parts of macOS do this.")
+    }
+
+    /// Time window (seconds) for correlating BPF raw sends with contemporary wire anomalies on the same interface.
+    public static let rawCorrelationWindow = 30.0
+
+    /// Contemporary wire anomalies on the same interface and time window as a process's increasing BPF `sent` counter.
+    /// Always labelled as correlated (not proven kernel PID attribution).
+    public func correlatedWireActivity(for group: [PacketReader]) -> [String] {
+        func matches(_ interface: String, _ date: Double) -> Bool {
+            guard !interface.isEmpty else { return false }
+            return group.contains { $0.sentNear(date, on: interface, within: Self.rawCorrelationWindow) }
+        }
+        var lines: [String] = []
+        var seen = Set<String>()
+        func add(_ key: String, _ line: String) {
+            if seen.insert(key).inserted, lines.count < 8 { lines.append(line) }
+        }
+        for entry in tracker.rawProtocols where matches(entry.item.interface, entry.date) {
+            let item = entry.item
+            add("raw:\(item.interface):\(item.ip):\(item.proto)",
+                "Correlated (same interface \(item.interface) and time window, not kernel-attributed PID): unusual IP protocol \(item.name) to \(item.ip) (\(item.packets) packets)")
+        }
+        for entry in tracker.icmpActivity where matches(entry.item.interface, entry.date) {
+            let item = entry.item
+            add("icmp:\(item.interface):\(item.ip)",
+                "Correlated (same interface \(item.interface) and time window, not kernel-attributed PID): unusual ICMP traffic with \(item.ip) (\(item.packets) packets, max \(item.maxPayload) B)")
+        }
+        for entry in tracker.l2Activity where matches(entry.item.interface, entry.date) {
+            let item = entry.item
+            add("l2:\(item.interface):\(item.etherType):\(item.destination)",
+                "Correlated (same interface \(item.interface) and time window, not kernel-attributed PID): unusual L2 \(item.name) to \(item.destination) (\(item.packets) packets)")
+        }
+        for entry in tracker.unmatchedPackets where matches(entry.item.interface, entry.date) {
+            let item = entry.item
+            add("unmatched:\(item.interface):\(item.transport.rawValue):\(item.remoteIP):\(item.remotePort)",
+                "Correlated (same interface \(item.interface) and time window, not kernel-attributed PID): outgoing \(item.transport.rawValue) to \(item.remoteIP):\(item.remotePort) with no matching socket")
+        }
+        return lines
+    }
+
+    private func correlatedReaders(for interface: String, at date: Double, in readers: [PacketReader]) -> [String] {
+        guard !interface.isEmpty else { return [] }
+        let matching = readers.filter { $0.sentNear(date, on: interface, within: Self.rawCorrelationWindow) }
+        var seen = Set<String>()
+        return matching.compactMap { r in
+            let key = "\(r.app)\t\(r.pid)"
+            guard seen.insert(key).inserted else { return nil }
+            return "Correlated (same interface \(interface) and time window, not kernel-attributed PID): \(r.app) (PID \(r.pid)) sent raw packets on \(interface)"
+        }
     }
 
     private func look(at item: StartupItem, isOnline: Bool) -> Sign? {

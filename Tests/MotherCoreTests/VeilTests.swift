@@ -44,6 +44,10 @@ import Testing
         }
         t.handle(.noticed(1, .password("FTP")))
         t.handle(.conflict(Conflict(ip: "192.168.1.7", devices: ["22:33:44:55:66:77"])))
+        t.handle(.icmp(IcmpActivity(ip: "9.9.9.9", packets: 40, bytes: 12_000, maxPayload: 300, interface: "en0")))
+        t.handle(.rawProtocol(RawProtocolActivity(ip: "9.9.9.9", proto: 47, packets: 5, bytes: 600, interface: "en0")))
+        t.handle(.l2(L2Activity(etherType: 0x88b5, destination: "22:33:44:55:66:77", packets: 8, bytes: 960, interface: "en0")))
+        t.handle(.unmatched(UnmatchedPacket(transport: .udp, remoteIP: "9.9.9.9", remotePort: 9999, interface: "en0")))
         t.handle(.closed(2, .reset))
         t.handle(.blocked(flow(6, "Safari", "ads.acme.com", "9.9.9.9")))
         t.handle(.closed(5, .finished))

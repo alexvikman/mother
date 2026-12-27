@@ -8,6 +8,8 @@ struct PacketAccess {
     struct Device: Equatable { let pid: Int32, interface: String, sent: UInt64 }
 
     private var open: [Int32: PacketReader] = [:], ended: [PacketReader] = []
+    /// Last observed `sent` counter per open PID and interface, used to detect active sending increases.
+    private var previousSent: [Int32: [String: UInt64]] = [:]
     private let names = ProcessNames()
     /// Nil until the kernel has answered.
     private(set) var all: [PacketReader]?
@@ -19,6 +21,7 @@ struct PacketAccess {
         let now = Dictionary(grouping: devices, by: \.pid)
         for (pid, old) in open where now[pid] == nil {
             open[pid] = nil
+            previousSent[pid] = nil
             var old = old
             old.isOpen = false
             ended.append(old)
@@ -32,6 +35,15 @@ struct PacketAccess {
                 if r.isMother { r.app = "Mother's helper" }
             }
             r.interfaces = Set(devices.map(\.interface).filter { !$0.isEmpty }).sorted()
+            var byInterface: [String: UInt64] = [:]
+            for device in devices where !device.interface.isEmpty {
+                byInterface[device.interface, default: 0] += device.sent
+            }
+            let prev = previousSent[pid] ?? [:]
+            for (iface, count) in byInterface {
+                r.noteSent(count, on: iface, at: date, increased: count > (prev[iface] ?? 0))
+            }
+            previousSent[pid] = byInterface
             // The count starts over when it turns to another interface.
             r.sent = max(r.sent, devices.reduce(0) { $0 + $1.sent })
             r.last = date

@@ -213,7 +213,7 @@ final class Monitor {
     private var surroundings = { var s = Surroundings(); s.makers = { Makers.standard.name(of: $0) }; return s }(), usage = NetworkUsage()
     var devices: [Device] { hidesNames ? surroundings.devices.map { veil.cover($0) } : surroundings.devices }
     private let reader: NetworkReader?
-    private var sinceReading = 0.0, harmfulUntil = -Double.infinity, icmpUntil = -Double.infinity, rawUntil = -Double.infinity
+    private var sinceReading = 0.0, harmfulUntil = -Double.infinity, icmpUntil = -Double.infinity, rawUntil = -Double.infinity, l2Until = -Double.infinity
     private var sinceScanCheck = 0
     private var toldHarmful: Set<String> = [], toldThreats: Set<String> = [], checkedInjection: Set<Int32> = []
     private var historyGeneration = 0
@@ -674,16 +674,21 @@ final class Monitor {
             if rememberHarmful("\(flow.app) \(flow.destination)") { tell([.harmful(flow, date: live.date)]) }
         }
         harmfulUntil = max(harmfulUntil, live.harmful.last?.time ?? harmfulUntil)
-        for (time, item) in live.icmpActivity.reversed() {
+        for (time, _, item) in live.icmpActivity.reversed() {
             guard time > icmpUntil else { break }
             if rememberThreat("icmp \(item.ip)") { tell([.icmp(item, date: live.date)]) }
         }
         icmpUntil = max(icmpUntil, live.icmpActivity.last?.time ?? icmpUntil)
-        for (time, item) in live.rawProtocols.reversed() {
+        for (time, _, item) in live.rawProtocols.reversed() {
             guard time > rawUntil else { break }
             if rememberThreat("raw \(item.ip) \(item.proto)") { tell([.rawProtocol(item, date: live.date)]) }
         }
         rawUntil = max(rawUntil, live.rawProtocols.last?.time ?? rawUntil)
+        for (time, _, item) in live.l2Activity.reversed() {
+            guard time > l2Until else { break }
+            if rememberThreat("l2 \(item.etherType) \(item.destination)") { tell([.l2(item, date: live.date)]) }
+        }
+        l2Until = max(l2Until, live.l2Activity.last?.time ?? l2Until)
         for c in live.openConnections {
             let f = c.flow
             if f.isHostMismatch, rememberThreat("mismatch \(f.app) \(f.destination)") {

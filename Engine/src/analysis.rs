@@ -91,6 +91,14 @@ struct RawProto {
     told: f64,
 }
 
+/// Recent Ethernet frames with an unusual non-IP, non-ARP EtherType.
+struct L2Flow {
+    since: f64,
+    packets: u32,
+    bytes: u64,
+    told: f64,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     hellos: HashMap<Pair, Waiting>,
@@ -105,10 +113,12 @@ pub struct Analysis {
     shells: HashMap<(SocketAddr, SocketAddr), Shell>,
     /// Tunnels that have been asked for, from and to, and when.
     tunnels: HashMap<(SocketAddr, SocketAddr, Vpn), f64>,
-    /// ICMP Echo activity by remote address.
-    icmp: HashMap<IpAddr, IcmpFlow>,
-    /// Non-TCP/UDP/ICMP IP protocols by remote address and IP protocol number.
-    raw_protos: HashMap<(IpAddr, u8), RawProto>,
+    /// ICMP Echo activity by interface and remote address.
+    icmp: HashMap<(String, IpAddr), IcmpFlow>,
+    /// Non-TCP/UDP/ICMP IP protocols by interface, remote address and IP protocol number.
+    raw_protos: HashMap<(String, IpAddr, u8), RawProto>,
+    /// Unusual L2 EtherTypes by interface, EtherType and destination MAC.
+    l2_flows: HashMap<(String, u16, [u8; 6]), L2Flow>,
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
@@ -140,25 +150,53 @@ const PEER_INTERVAL: f64 = 5.0;
 impl Analysis {
     /// What came over Ethernet or Wi-Fi, where `card` is what sent it. Others can write this computer's address as the sender
     /// of a packet, and the kernel shows it to us before it throws it away. It must not be taken for something sent from here.
+    #[cfg(test)]
     pub fn take_from(&mut self, card: [u8; 6], bytes: &[u8], time: f64) {
+        self.take_from_on("", card, bytes, time);
+    }
+
+    pub fn take_from_on(&mut self, interface: &str, card: [u8; 6], bytes: &[u8], time: f64) {
         if !self.cards.is_empty() && !self.cards.contains(&card) && sender(bytes).is_some_and(|ip| self.own.contains(&ip)) {
             return;
         }
-        self.look(Some(card), bytes, time);
+        self.look(interface, Some(card), bytes, time);
     }
 
     /// `time` is in seconds and only compared with itself.
+    #[cfg(test)]
     pub fn take(&mut self, bytes: &[u8], time: f64) {
-        self.look(None, bytes, time);
+        self.take_on("", bytes, time);
     }
 
-    fn look(&mut self, card: Option<[u8; 6]>, bytes: &[u8], time: f64) {
+    pub fn take_on(&mut self, interface: &str, bytes: &[u8], time: f64) {
+        self.look(interface, None, bytes, time);
+    }
+
+    /// Tracks non-IP, non-ARP Ethernet frames with unusual EtherTypes (e.g. covert L2 channels or raw NIC tools).
+    pub fn l2(&mut self, interface: &str, dst: [u8; 6], ethertype: u16, wire_len: usize, time: f64) {
+        let key = (interface.to_owned(), ethertype, dst);
+        if self.l2_flows.len() >= MOST_WAITING && !self.l2_flows.contains_key(&key) {
+            self.l2_flows.clear();
+        }
+        let entry = self.l2_flows.entry(key).or_insert(L2Flow { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
+        if time - entry.since >= 60.0 {
+            *entry = L2Flow { since: time, packets: 0, bytes: 0, told: entry.told };
+        }
+        entry.packets = entry.packets.saturating_add(1);
+        entry.bytes = entry.bytes.saturating_add(wire_len as u64);
+        if (entry.packets >= 3 || entry.bytes >= 512) && time - entry.told >= 60.0 {
+            entry.told = time;
+            self.lines.push(format!("l2\t{ethertype:04x}\t{}\t{}\t{}\t{interface}", card_name(dst), entry.packets, entry.bytes));
+        }
+    }
+
+    fn look(&mut self, interface: &str, card: Option<[u8; 6]>, bytes: &[u8], time: f64) {
         if let Some(u) = protocols::undelivered(bytes) {
             return self.undelivered(&u);
         }
         let Some(p) = parse(bytes) else {
             if let Some(ip) = ip_packet(bytes) {
-                self.other_ip(&ip, time);
+                self.other_ip(interface, &ip, time);
             }
             return;
         };
@@ -203,6 +241,7 @@ impl Analysis {
         self.shells.retain(|_, s| time - s.since < 30.0);
         self.icmp.retain(|_, f| time - f.since < 60.0);
         self.raw_protos.retain(|_, r| time - r.since < 60.0);
+        self.l2_flows.retain(|_, l| time - l.since < 60.0);
         let silent: Vec<_> = self.tunnels.iter().filter(|(_, since)| time - **since >= TUNNEL_PATIENCE).map(|(k, _)| *k).collect();
         for key in silent {
             self.tunnels.remove(&key);
@@ -331,7 +370,7 @@ impl Analysis {
     }
 
     /// Tracks ICMP Echo traffic (which can carry hidden data) and unusual IP protocols outside TCP and UDP.
-    fn other_ip(&mut self, ip: &IpPacket<'_>, time: f64) {
+    fn other_ip(&mut self, interface: &str, ip: &IpPacket<'_>, time: f64) {
         let (from_here, to_here) = (self.own.contains(&ip.from), self.own.contains(&ip.to));
         if !self.own.is_empty() && from_here == to_here {
             return;
@@ -340,10 +379,11 @@ impl Analysis {
         // ICMPv4 Echo (8/0) or ICMPv6 Echo (128/129).
         if (ip.protocol == 1 && matches!(ip.body.first(), Some(8 | 0))) || (ip.protocol == 58 && matches!(ip.body.first(), Some(128 | 129))) {
             let payload = ip.body.len().saturating_sub(8);
-            if self.icmp.len() >= MOST_WAITING && !self.icmp.contains_key(&remote) {
+            let key = (interface.to_owned(), remote);
+            if self.icmp.len() >= MOST_WAITING && !self.icmp.contains_key(&key) {
                 self.icmp.clear();
             }
-            let entry = self.icmp.entry(remote).or_insert(IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: f64::NEG_INFINITY });
+            let entry = self.icmp.entry(key).or_insert(IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: f64::NEG_INFINITY });
             if time - entry.since >= 60.0 {
                 *entry = IcmpFlow { since: time, packets: 0, bytes: 0, max_payload: 0, told: entry.told };
             }
@@ -354,7 +394,7 @@ impl Analysis {
             let is_heavy = entry.packets >= 30 && entry.bytes >= 8192;
             if (is_large || is_heavy) && time - entry.told >= 30.0 {
                 entry.told = time;
-                self.lines.push(format!("icmp\t{remote}\t{}\t{}\t{}", entry.packets, entry.bytes, entry.max_payload));
+                self.lines.push(format!("icmp\t{remote}\t{}\t{}\t{}\t{interface}", entry.packets, entry.bytes, entry.max_payload));
             }
             return;
         }
@@ -362,10 +402,11 @@ impl Analysis {
         if matches!(ip.protocol, 0 | 1 | 2 | 6 | 17 | 50 | 58) {
             return;
         }
-        if self.raw_protos.len() >= MOST_WAITING && !self.raw_protos.contains_key(&(remote, ip.protocol)) {
+        let key = (interface.to_owned(), remote, ip.protocol);
+        if self.raw_protos.len() >= MOST_WAITING && !self.raw_protos.contains_key(&key) {
             self.raw_protos.clear();
         }
-        let entry = self.raw_protos.entry((remote, ip.protocol)).or_insert(RawProto { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
+        let entry = self.raw_protos.entry(key).or_insert(RawProto { since: time, packets: 0, bytes: 0, told: f64::NEG_INFINITY });
         if time - entry.since >= 60.0 {
             *entry = RawProto { since: time, packets: 0, bytes: 0, told: entry.told };
         }
@@ -373,7 +414,7 @@ impl Analysis {
         entry.bytes = entry.bytes.saturating_add(ip.body.len() as u64);
         if (entry.packets >= 3 || entry.bytes >= 512) && time - entry.told >= 60.0 {
             entry.told = time;
-            self.lines.push(format!("rawproto\t{remote}\t{}\t{}\t{}", ip.protocol, entry.packets, entry.bytes));
+            self.lines.push(format!("rawproto\t{remote}\t{}\t{}\t{}\t{interface}", ip.protocol, entry.packets, entry.bytes));
         }
     }
 
@@ -1080,19 +1121,34 @@ mod tests {
         a.set_own(["10.0.0.2".parse().unwrap()].into());
         // Normal 56-byte ping stays silent.
         let small = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 1][..], &[0x41; 56]].concat(), false);
-        a.take(&small, 0.0);
+        a.take_on("en0", &small, 0.0);
         assert!(a.lines.is_empty());
-        // Large ICMP payload (e.g. tunnel) is reported.
+        // Large ICMP payload (e.g. tunnel) is reported with its interface.
         let large = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 2][..], &[0x42; 300]].concat(), false);
-        a.take(&large, 1.0);
-        assert_eq!(a.lines, ["icmp\t9.9.9.9\t2\t356\t300"]);
-        // Unusual IP protocol (GRE = 47) is reported after 3 packets.
+        a.take_on("en0", &large, 1.0);
+        assert_eq!(a.lines, ["icmp\t9.9.9.9\t2\t356\t300\ten0"]);
+        // Unusual IP protocol (GRE = 47) is reported after 3 packets with its interface.
         a.lines.clear();
         let gre = ip(false, 47, &[0; 64], false);
         for i in 0..3 {
-            a.take(&gre, 2.0 + i as f64);
+            a.take_on("utun4", &gre, 2.0 + i as f64);
         }
-        assert_eq!(a.lines, ["rawproto\t9.9.9.9\t47\t3\t192"]);
+        assert_eq!(a.lines, ["rawproto\t9.9.9.9\t47\t3\t192\tutun4"]);
+        // Unusual L2 EtherType is reported after 3 frames or >= 512 bytes, rate-limited to 60s.
+        a.lines.clear();
+        let dst = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        a.l2("en0", dst, 0x88b5, 64, 10.0);
+        a.l2("en0", dst, 0x88b5, 64, 11.0);
+        assert!(a.lines.is_empty());
+        a.l2("en0", dst, 0x88b5, 64, 12.0);
+        a.l2("en0", dst, 0x88b5, 64, 13.0);
+        assert_eq!(a.lines, ["l2\t88b5\tff:ff:ff:ff:ff:ff\t3\t192\ten0"]);
+        // Single large frame (>= 512 bytes) triggers immediately.
+        a.lines.clear();
+        a.l2("en0", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff], 0x0842, 600, 15.0);
+        assert_eq!(a.lines, ["l2\t0842\taa:bb:cc:dd:ee:ff\t1\t600\ten0"]);
+        a.clean_up(100.0);
+        assert!(a.l2_flows.is_empty());
     }
 
     #[test]

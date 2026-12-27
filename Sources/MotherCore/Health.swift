@@ -215,14 +215,15 @@ extension ConnectionTracker {
                        evidence: addresses.values.sorted { $0.ip < $1.ip }.map { .init(app: "", subject: $0.ip, detail: $0.devices.joined(separator: " and "), filter: "") }, isOccasional: true)
     }
 
-    /// Nil when no unusual ICMP or raw IP protocol traffic has been seen.
+    /// Nil when no unusual ICMP, raw IP protocol or unusual link-layer traffic has been seen.
     private func icmpFinding(_ since: Double, _ window: String) -> Finding? {
-        let icmp = icmpActivity.filter { $0.time >= since }, raw = rawProtocols.filter { $0.time >= since }
-        guard !icmp.isEmpty || !raw.isEmpty else { return nil }
+        let icmp = icmpActivity.filter { $0.time >= since }, raw = rawProtocols.filter { $0.time >= since }, l2 = l2Activity.filter { $0.time >= since }
+        guard !icmp.isEmpty || !raw.isEmpty || !l2.isEmpty else { return nil }
         let evidence = icmp.map { Finding.Evidence(app: "", subject: $0.item.ip, detail: "ICMP: \($0.item.packets) packets, max \($0.item.maxPayload) B", filter: "") }
             + raw.map { Finding.Evidence(app: "", subject: $0.item.ip, detail: "\($0.item.name): \($0.item.packets) packets", filter: "") }
+            + l2.map { Finding.Evidence(app: "", subject: $0.item.name, detail: "to \($0.item.destination): \($0.item.packets) packets", filter: "") }
         return Finding(title: "Unusual IP traffic", severity: .warning, verdict: "Seen",
-                       summary: "\(Self.count(icmp.count + raw.count, "event")) outside normal TCP and UDP", window: window,
+                       summary: "\(Self.count(icmp.count + raw.count + l2.count, "event")) outside normal TCP and UDP", window: window,
                        evidence: evidence, isOccasional: true)
     }
 

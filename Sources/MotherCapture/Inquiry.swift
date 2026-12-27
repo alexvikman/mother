@@ -322,7 +322,7 @@ public final class Inquiry {
             "Login items (SMAppService), configuration profiles and browser extensions",
             "The contents of encrypted traffic, such as what a trusted app like a browser sends",
             "Malware with control over the kernel, which can hide from every program on the Mac. Whether the kernel is protected is checked, but one that has been taken over can lie about that too",
-            "Where packets go that a program sends straight through the network card. That a program does so is seen",
+            "Which process sent a specific raw packet written straight to the network card: macOS does not attach a PID to raw BPF writes. Mother sees BPF senders per interface and correlates contemporary wire anomalies on the same interface and time window as correlated context, not proven PID attribution",
         ]
         if w.readers == nil { cannot.append("Which programs read packets straight from the network card, as macOS does not say") }
         if w.protection == nil { cannot.append("Whether the protections of the kernel are on") }
@@ -655,9 +655,17 @@ public final class Inquiry {
 
     private func listening(_ w: Watch) -> Object {
         var answer: Object = ["ports": ports(w.listeners)]
+        let check = SecurityCheck(tracker: w.tracker, listeners: w.listeners, startup: [], readers: w.readers ?? []) { _, _ in ProgramFacts() }
         answer["straight_to_the_network_card"] = w.readers?.prefix(50).map { r -> Object in
-            ["app": r.app, "process": r.process, "pid": Int(r.pid), "listens_on": r.interfaces, "packets_sent": r.sent, "is_open": r.isOpen, "first_seen": Self.time(r.first),
-             "signed_by": inspector.facts(r.path, 0).signature.description, "is_mothers_own_helper": r.isMother]
+            var o: Object = ["app": r.app, "process": r.process, "pid": Int(r.pid), "listens_on": r.interfaces, "packets_sent": r.sent, "is_open": r.isOpen, "first_seen": Self.time(r.first),
+                             "signed_by": inspector.facts(r.path, 0).signature.description, "is_mothers_own_helper": r.isMother]
+            let byInterface = r.sends.values.filter { $0.count > 0 }.reduce(into: [String: UInt64]()) { $0[$1.interface] = $1.count }
+            if !byInterface.isEmpty { o["sent_by_interface"] = byInterface }
+            if !r.isMother {
+                let correlated = check.correlatedWireActivity(for: [r])
+                if !correlated.isEmpty { o["correlated_wire_activity"] = correlated }
+            }
+            return o
         }
         if !w.localLinks.isEmpty {
             answer["local_tunnels"] = w.localLinks.prefix(50).map {

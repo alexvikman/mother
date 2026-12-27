@@ -62,7 +62,9 @@ public struct KernelCapture {
         }
         if now - askedForResolvers > 5 {
             askedForResolvers = now
-            annotator.resolvers = Self.resolvers()
+            let ifMap = Self.ownInterfaces()
+            annotator.interfaceByIP = ifMap
+            annotator.resolvers = Self.resolvers(own: Set(ifMap.keys))
         }
         let news = engine.drain() + news
         for case .device(let ip, let name) in news where called.count < 1000 { called[ip] = name }
@@ -82,7 +84,7 @@ public struct KernelCapture {
 
     /// The servers that macOS asks about names, from all networks and VPNs. Empty when they cannot be told, or when one is a program on
     /// this Mac, as that one asks others in its turn.
-    private static func resolvers(in folder: String = "/etc/resolver") -> Set<String> {
+    private static func resolvers(in folder: String = "/etc/resolver", own: Set<String>) -> Set<String> {
         guard let store = SCDynamicStoreCreate(nil, "Mother" as CFString, nil, nil),
               let all = SCDynamicStoreCopyMultiple(store, nil, ["State:/Network/(Global|Service/[^/]+)/DNS"] as CFArray) as? [String: [String: Any]] else { return [] }
         var found = Set(all.values.flatMap { $0["ServerAddresses"] as? [String] ?? [] })
@@ -93,7 +95,7 @@ public struct KernelCapture {
                 if parts.count > 1, parts[0] == "nameserver" { found.insert(String(parts[1])) }
             }
         }
-        return resolvers(found, own: ownAddresses())
+        return resolvers(found, own: own)
     }
 
     static func resolvers(_ found: Set<String>, own: Set<String>) -> Set<String> {
@@ -112,17 +114,20 @@ public struct KernelCapture {
 
     private static func string(_ room: [CChar]) -> String { String(decoding: room.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self) }
 
-    private static func ownAddresses() -> Set<String> {
-        var list: UnsafeMutablePointer<ifaddrs>?, found: Set<String> = []
-        guard getifaddrs(&list) == 0 else { return [] }
+    /// Maps each normalized local IPv4/IPv6 address on this Mac to its interface name (e.g. `en0`, `utun4`).
+    private static func ownInterfaces() -> [String: String] {
+        var list: UnsafeMutablePointer<ifaddrs>?, found: [String: String] = [:]
+        guard getifaddrs(&list) == 0 else { return [:] }
         defer { freeifaddrs(list) }
         var next = list
         while let item = next {
             next = item.pointee.ifa_next
             guard let address = item.pointee.ifa_addr, [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { continue }
             var room = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &room, socklen_t(room.count), nil, 0, NI_NUMERICHOST) == 0, let address = plain(string(room)) else { continue }
-            found.insert(address)
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &room, socklen_t(room.count), nil, 0, NI_NUMERICHOST) == 0,
+                  let ip = plain(string(room)) else { continue }
+            let iface = item.pointee.ifa_name.map { String(cString: $0) } ?? ""
+            if !iface.isEmpty { found[ip] = iface }
         }
         return found
     }

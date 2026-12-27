@@ -349,17 +349,17 @@ public struct Conflict: Sendable, Equatable {
 
 /// Unusual ICMP Echo traffic (large payloads or sustained volume) reported by the packet engine.
 public struct IcmpActivity: Sendable, Equatable {
-    public let ip: String, packets: Int, bytes: Int, maxPayload: Int
-    public init(ip: String, packets: Int, bytes: Int, maxPayload: Int) {
-        self.ip = ip; self.packets = packets; self.bytes = bytes; self.maxPayload = maxPayload
+    public let ip: String, packets: Int, bytes: Int, maxPayload: Int, interface: String
+    public init(ip: String, packets: Int, bytes: Int, maxPayload: Int, interface: String = "") {
+        self.ip = ip; self.packets = packets; self.bytes = bytes; self.maxPayload = maxPayload; self.interface = interface
     }
 }
 
 /// Unusual IP protocol traffic outside TCP, UDP and ICMP (such as GRE or IP-in-IP tunnels).
 public struct RawProtocolActivity: Sendable, Equatable {
-    public let ip: String, proto: Int, packets: Int, bytes: Int
-    public init(ip: String, proto: Int, packets: Int, bytes: Int) {
-        self.ip = ip; self.proto = proto; self.packets = packets; self.bytes = bytes
+    public let ip: String, proto: Int, packets: Int, bytes: Int, interface: String
+    public init(ip: String, proto: Int, packets: Int, bytes: Int, interface: String = "") {
+        self.ip = ip; self.proto = proto; self.packets = packets; self.bytes = bytes; self.interface = interface
     }
     public var name: String {
         switch proto {
@@ -371,6 +371,33 @@ public struct RawProtocolActivity: Sendable, Equatable {
         case 132: "SCTP"
         default: "IP protocol \(proto)"
         }
+    }
+}
+
+/// Unusual non-IP, non-ARP Ethernet frame traffic reported by the packet engine.
+public struct L2Activity: Sendable, Equatable {
+    public let etherType: UInt16, destination: String, packets: Int, bytes: Int, interface: String
+    public init(etherType: UInt16, destination: String, packets: Int, bytes: Int, interface: String = "") {
+        self.etherType = etherType; self.destination = destination; self.packets = packets; self.bytes = bytes; self.interface = interface
+    }
+    public var hex: String { String(format: "0x%04x", etherType) }
+    public var name: String {
+        switch etherType {
+        case 0x0842: "Wake-on-LAN (\(hex))"
+        case 0x88a2: "ATA over Ethernet (\(hex))"
+        case 0x88b5, 0x88b6: "IEEE local experimental (\(hex))"
+        case 0x88e5: "MACsec (\(hex))"
+        default: "EtherType \(hex)"
+        }
+    }
+}
+
+/// Outgoing TCP/UDP packet activity on an interface that never matched any known kernel socket.
+/// Used only for interface+time correlation with contemporary raw BPF senders, never flagged alone.
+public struct UnmatchedPacket: Sendable, Equatable {
+    public let transport: Transport, remoteIP: String, remotePort: UInt16, interface: String
+    public init(transport: Transport, remoteIP: String, remotePort: UInt16, interface: String = "") {
+        self.transport = transport; self.remoteIP = remoteIP; self.remotePort = remotePort; self.interface = interface
     }
 }
 
@@ -392,4 +419,6 @@ public enum FlowEvent: Sendable {
     case conflict(Conflict)
     case icmp(IcmpActivity)
     case rawProtocol(RawProtocolActivity)
+    case l2(L2Activity)
+    case unmatched(UnmatchedPacket)
 }

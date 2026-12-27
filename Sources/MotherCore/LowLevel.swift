@@ -3,18 +3,54 @@ import Foundation
 /// A program that reads or sends packets straight through the network card, without a connection of its own. It takes administrator rights, and
 /// can see what all other programs send and receive.
 public struct PacketReader: Sendable, Equatable {
+    /// Raw-packet sending activity observed on one network interface via `debug.bpf_stats`.
+    public struct RawSend: Sendable, Equatable {
+        public let interface: String
+        public var count: UInt64
+        /// Wall-clock timestamps (seconds since 1970) when `sent` was observed increasing on this interface.
+        public var times: [Double]
+
+        public init(interface: String, count: UInt64, times: [Double] = []) {
+            self.interface = interface; self.count = count; self.times = times
+        }
+    }
+
     public var app: String, process: String, path: String
     public let pid: Int32
     /// Those it listens to now. Empty when it has opened the way in but not chosen any.
     public var interfaces: [String] = []
-    /// How many packets it has sent past the ordinary connections. Where they went is not known.
+    /// How many packets it has sent past the ordinary connections. macOS does not attribute destinations to raw BPF writes.
     public var sent: UInt64 = 0
+    /// Per-interface raw sending counters and timestamps when `sent` increased.
+    public var sends: [String: RawSend] = [:]
     /// When it was first and last seen, in seconds since 1970.
     public var first: Double, last: Double
     public var isOpen = true
 
     public init(app: String, process: String, path: String, pid: Int32, date: Double) {
         self.app = app; self.process = process; self.path = path; self.pid = pid; first = date; last = date
+    }
+
+    /// Records raw packet sending observed on `interface` at wall-clock `date`.
+    public mutating func noteSent(_ count: UInt64, on interface: String, at date: Double, increased: Bool) {
+        guard !interface.isEmpty else { return }
+        var entry = sends[interface] ?? RawSend(interface: interface, count: 0)
+        entry.count = max(entry.count, count)
+        if increased {
+            if let previous = entry.times.last, date - previous < 2 {
+                entry.times[entry.times.count - 1] = date
+            } else {
+                entry.times.append(date)
+                if entry.times.count > 120 { entry.times.removeFirst() }
+            }
+        }
+        sends[interface] = entry
+    }
+
+    /// Whether this process had an observed BPF `sent` increase on `interface` within `window` seconds of `date`.
+    public func sentNear(_ date: Double, on interface: String, within window: Double = 30) -> Bool {
+        guard !interface.isEmpty, let entry = sends[interface], entry.count > 0 else { return false }
+        return entry.times.contains { abs(date - $0) <= window }
     }
 
     /// Only an administrator can put something where the helper is.

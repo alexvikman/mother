@@ -392,4 +392,27 @@ import Testing
         #expect(Inquiry.date("2026-01-31T22:00:00.123Z", isEnd: false) != nil)
         #expect(Inquiry.date("2026-01-31T22:00:00.000+01:00", isEnd: true) != nil)
     }
+
+    @Test func explainsRawPacketCorrelationLimitsInSecurityCheckAndOpenPorts() throws {
+        var t = ConnectionTracker(step: 1, seesPackets: true)
+        t.date = 1_700_000_000
+        t.handle(.rawProtocol(RawProtocolActivity(ip: "9.9.9.9", proto: 47, packets: 6, bytes: 700, interface: "en0")))
+        var reader = PacketReader(app: "craft", process: "craft", path: "/tmp/craft", pid: 42, date: 1_700_000_001)
+        reader.interfaces = ["en0"]
+        reader.sent = 12
+        reader.noteSent(12, on: "en0", at: 1_700_000_001, increased: true)
+        var w = Watch(tracker: t, listeners: [], interfaces: [], engine: .reading(["en0"]), source: "a test")
+        w.readers = [reader]
+
+        let security = try ask("security_check", [:], w)
+        let cannotSee = try #require(security["cannot_see"] as? [String])
+        #expect(cannotSee.contains { $0.contains("does not attach a PID to raw BPF writes") && $0.contains("not proven PID attribution") })
+
+        let ports = try ask("list_open_ports", [:], w)
+        let cards = try #require(ports["straight_to_the_network_card"] as? [[String: Any]])
+        let first = try #require(cards.first)
+        #expect((first["sent_by_interface"] as? [String: Int])?["en0"] == 12)
+        let correlated = try #require(first["correlated_wire_activity"] as? [String])
+        #expect(correlated.contains { $0.contains("Correlated (same interface en0") && $0.contains("GRE") })
+    }
 }

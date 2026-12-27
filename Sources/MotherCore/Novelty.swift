@@ -162,15 +162,24 @@ extension Alert {
     }
 
     public static func icmp(_ item: IcmpActivity, date: Double) -> Alert {
-        Alert(.threat, title: "Unusual data carried in ICMP (ping) with \(item.ip)",
-              text: "\(item.packets) packets carrying \(item.bytes) bytes, largest payload \(item.maxPayload) bytes. Normal ping carries 56 bytes.",
+        let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+        return Alert(.threat, title: "Unusual data carried in ICMP (ping) with \(item.ip)",
+              text: "\(item.packets) packets carrying \(item.bytes) bytes\(via), largest payload \(item.maxPayload) bytes. Normal ping carries 56 bytes.",
               subject: item.ip, date: date)
     }
 
     public static func rawProtocol(_ item: RawProtocolActivity, date: Double) -> Alert {
-        Alert(.threat, title: "Unusual IP protocol (\(item.name)) with \(item.ip)",
-              text: "\(item.packets) packets (\(item.bytes) bytes) outside TCP and UDP. Raw IP protocols can bypass ordinary socket monitoring.",
+        let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+        return Alert(.threat, title: "Unusual IP protocol (\(item.name)) with \(item.ip)",
+              text: "\(item.packets) packets (\(item.bytes) bytes)\(via) outside TCP and UDP. Raw IP protocols can bypass ordinary socket monitoring.",
               subject: "\(item.name) · \(item.ip)", date: date)
+    }
+
+    public static func l2(_ item: L2Activity, date: Double) -> Alert {
+        let via = item.interface.isEmpty ? "" : " on \(item.interface)"
+        return Alert(.threat, title: "Unusual link-layer protocol (\(item.name))",
+              text: "\(item.packets) frames (\(item.bytes) bytes) to \(item.destination)\(via) outside IPv4, IPv6 and ARP. Raw Ethernet frames can bypass normal socket monitoring.",
+              subject: "\(item.name) · \(item.destination)", date: date)
     }
 
     public static func hostMismatch(_ flow: Flow, date: Double) -> Alert {

@@ -490,4 +490,75 @@ import Testing
         #expect(protection.signs.contains { $0.title == "A network volume is mounted (smbfs)" })
         #expect(protection.marks.count == 2)
     }
+
+    @Test func correlatesBpfSendersWithWireAnomaliesAndUnusualL2() throws {
+        var annotator = Annotator()
+        annotator.interfaceByIP = ["10.0.0.2": "en0"]
+
+        let icmp = try #require(PacketNews(line: "icmp\t9.9.9.9\t40\t12000\t300\ten0"))
+        let raw = try #require(PacketNews(line: "rawproto\t9.9.9.9\t47\t5\t600\ten0"))
+        let l2 = try #require(PacketNews(line: "l2\t88b5\taa:bb:cc:dd:ee:ff\t12\t1440\ten0"))
+        let otherIface = try #require(PacketNews(line: "rawproto\t8.8.8.8\t4\t4\t500\tutun4"))
+        let strayUdp = try #require(PacketNews(line: "peer\tudp\t10.0.0.2\t55555\t9.9.9.9\t9999"))
+
+        var tracker = ConnectionTracker(step: 1, seesPackets: true)
+        tracker.date = 1_000_000
+        for event in annotator.take([], [icmp, raw, l2, otherIface, strayUdp], time: 1) {
+            tracker.handle(event)
+        }
+        // Expire the unmatched UDP peer after 3 seconds so it becomes an unmatched outgoing packet on en0.
+        tracker.date = 1_000_005
+        for event in annotator.take([], [], time: 5) {
+            tracker.handle(event)
+        }
+        #expect(tracker.unmatchedPackets.count == 1)
+        #expect(tracker.unmatchedPackets[0].item == UnmatchedPacket(transport: .udp, remoteIP: "9.9.9.9", remotePort: 9999, interface: "en0"))
+
+        // Without any BPF sender, unmatched socketless packets must NOT generate standalone signs.
+        let aloneSigns = SecurityCheck(tracker: tracker, listeners: [], startup: []) { path, _ in ProgramFacts(path: path, signature: .none) }.run()
+        #expect(!aloneSigns.contains { $0.evidence.joined().contains("55555") || $0.evidence.joined().contains("9999") })
+        #expect(aloneSigns.contains { $0.title == "Traffic using an unusual link-layer protocol (IEEE local experimental (0x88b5))" })
+        #expect(tracker.findings(window: 300).contains { $0.title == "Unusual IP traffic" && $0.evidence.contains { $0.subject.contains("0x88b5") } })
+
+        // Active non-Mother BPF sender with increasing `sent` on en0 at t=1_000_002 correlates all en0 anomalies,
+        // NOT the utun4 anomaly, and labels everything as correlated (not proven kernel PID attribution).
+        var sender = PacketReader(app: "craft", process: "craft", path: "/Users/x/craft", pid: 77, date: 1_000_002)
+        sender.interfaces = ["en0"]
+        sender.sent = 25
+        sender.noteSent(25, on: "en0", at: 1_000_002, increased: true)
+
+        // A stale BPF sender from 10 minutes earlier must NOT correlate.
+        var stale = PacketReader(app: "oldtool", process: "oldtool", path: "/Users/x/oldtool", pid: 88, date: 999_000)
+        stale.interfaces = ["en0"]
+        stale.sent = 10
+        stale.noteSent(10, on: "en0", at: 999_000, increased: true)
+
+        let signs = SecurityCheck(tracker: tracker, listeners: [], startup: [], readers: [sender, stale]) { path, _ in
+            ProgramFacts(path: path, signature: .adHoc)
+        }.run()
+
+        let craftSign = try #require(signs.first { $0.app == "craft" && $0.title == "Goes straight to the network card" })
+        let craftEvidence = craftSign.evidence.joined(separator: "\n")
+        #expect(craftEvidence.contains("Correlated (same interface en0 and time window, not kernel-attributed PID)"))
+        #expect(craftEvidence.contains("unusual IP protocol GRE to 9.9.9.9"))
+        #expect(craftEvidence.contains("unusual ICMP traffic with 9.9.9.9"))
+        #expect(craftEvidence.contains("unusual L2 IEEE local experimental (0x88b5)"))
+        #expect(craftEvidence.contains("outgoing UDP to 9.9.9.9:9999 with no matching socket"))
+        #expect(!craftEvidence.contains("8.8.8.8"), "Must not correlate traffic on another interface (utun4)")
+
+        let staleSign = try #require(signs.first { $0.app == "oldtool" })
+        #expect(!staleSign.evidence.joined().contains("Correlated ("), "Must not correlate outside the time window")
+
+        let l2Sign = try #require(signs.first { $0.title.contains("0x88b5") })
+        #expect(l2Sign.evidence.contains { $0.contains("Correlated (same interface en0") && $0.contains("craft (PID 77)") })
+
+        let utunSign = try #require(signs.first { $0.title.contains("IP-in-IP") })
+        #expect(!utunSign.evidence.joined().contains("craft"), "Different interface must not correlate")
+
+        // Privacy veil hides MAC addresses in L2 events and IPs in unmatched packets.
+        var veil = Veil()
+        let covered = tracker.covered(by: &veil)
+        #expect(!covered.l2Activity.contains { $0.item.destination.contains("aa:bb") })
+        #expect(!covered.unmatchedPackets.contains { $0.item.remoteIP == "9.9.9.9" })
+    }
 }

@@ -74,16 +74,51 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     use To::{Label as L, Next};
     let mut a = Assembler::default();
 
+    if link == 14 {
+        a.op(LD_H_ABS, 12);
+        a.jump(JEQ, 0x0800, L("v4?"), Next);
+        a.jump(JEQ, 0x86dd, L("v6?"), Next);
+        a.jump(JEQ, 0x0806, L("arp"), Next);
+        // IEEE 802.3 length frames (<= 1500, e.g. STP/LLC) and routine link-layer protocols are dropped;
+        // unusual non-IP/non-ARP EtherTypes are sampled (header only) for inspection.
+        a.jump(JGT, 0x05dc, Next, L("l2_drop"));
+        for routine in [
+            0x8035, // RARP
+            0x8100, // 802.1Q VLAN
+            0x8808, // Ethernet Flow Control (PAUSE)
+            0x8809, // Slow Protocols (LACP)
+            0x8863, // PPPoE Discovery
+            0x8864, // PPPoE Session
+            0x888e, // EAPOL (802.1X / Wi-Fi)
+            0x88a8, // 802.1ad QinQ
+            0x88c7, // 802.11i Pre-Authentication
+            0x88cc, // LLDP
+            0x88f7, // PTP
+            0x890d, // 802.11 TDLS
+            0x9000, // Ethernet Loopback
+        ] {
+            a.jump(JEQ, routine, L("l2_drop"), Next);
+        }
+        a.op(RET, SAMPLE);
+        a.label("arp");
+        a.op(RET, LITTLE);
+        a.label("l2_drop");
+        a.op(RET, 0);
+    }
+
+    a.label("v4?");
     a.op(LD_B_ABS, link);
     a.op(AND, 0xf0);
-    a.jump(JEQ, 0x40, Next, L("v6?"));
+    a.jump(JEQ, 0x40, Next, if link == 14 { L("drop") } else { L("v6?") });
     a.op(LD_H_ABS, link + 6);
     a.jump(JSET, 0x1fff, L("drop"), Next); // Later fragments have no ports
     a.op(LDX_MSH, link);
     a.op(LD_B_ABS, link + 9);
     a.jump(JEQ, 6, L("tcp"), L("udp?"));
     a.label("v6?");
-    a.jump(JEQ, 0x60, Next, L("arp?"));
+    a.op(LD_B_ABS, link);
+    a.op(AND, 0xf0);
+    a.jump(JEQ, 0x60, Next, L("drop"));
     a.op(LDX_IMM, 40);
     a.op(LD_B_ABS, link + 6);
     a.jump(JEQ, 6, L("tcp"), L("udp?"));
@@ -178,14 +213,6 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     }
     a.op(RET, 0);
 
-    a.label("arp?");
-    if link == 14 {
-        a.op(LD_H_ABS, 12);
-        a.jump(JEQ, 0x0806, L("little"), L("drop")); // Which device has which address on the local network
-    } else {
-        a.op(RET, 0);
-    }
-
     a.label("udp?");
     a.jump(JEQ, 17, Next, L("icmp?"));
     a.op(LD_H_IND, link);
@@ -266,14 +293,33 @@ mod tests {
         fn bpf_validate(program: *const bpf_insn, length: i32) -> i32;
     }
 
-    fn runs(link: usize, framed: &[u8]) -> bool {
+    fn run_len(link: usize, framed: &[u8]) -> u32 {
         let p = program(link as u32);
         assert_eq!(unsafe { bpf_validate(p.as_ptr(), p.len() as i32) }, 1);
-        unsafe { bpf_filter(p.as_ptr(), framed.as_ptr(), framed.len() as u32, framed.len() as u32) > 0 }
+        unsafe { bpf_filter(p.as_ptr(), framed.as_ptr(), framed.len() as u32, framed.len() as u32) }
+    }
+
+    fn runs(link: usize, framed: &[u8]) -> bool {
+        run_len(link, framed) > 0
     }
 
     fn keeps(packet: &[u8]) -> bool {
-        let results: Vec<_> = [0usize, 4, 14].iter().map(|&link| runs(link, &[vec![0u8; link], packet.to_vec()].concat())).collect();
+        let eth_header = |packet: &[u8]| {
+            let mut h = vec![0u8; 14];
+            match packet.first().map(|b| b >> 4) {
+                Some(4) => h[12..14].copy_from_slice(&[0x08, 0x00]),
+                Some(6) => h[12..14].copy_from_slice(&[0x86, 0xdd]),
+                _ => {}
+            }
+            h
+        };
+        let results: Vec<_> = [0usize, 4, 14]
+            .iter()
+            .map(|&link| {
+                let prefix = if link == 14 { eth_header(packet) } else { vec![0u8; link] };
+                runs(link, &[prefix, packet.to_vec()].concat())
+            })
+            .collect();
         assert!(results.iter().all(|r| *r == results[0]));
         results[0]
     }
@@ -344,8 +390,23 @@ mod tests {
             }
         }
         assert!(keeps(&udp(false, 5353, 5353, b"hello")) && !keeps(&udp(false, 50000, 5353, b"hello")));
-        let arp = |kind: [u8; 2]| [&[9; 12][..], &kind, &[0, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();
-        assert!(runs(14, &arp([8, 6])) && !runs(14, &arp([8, 7])) && !runs(4, &arp([8, 6])));
+        let l2 = |kind: [u8; 2], first: u8| [&[9; 12][..], &kind, &[first, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();
+        // ARP passes on Ethernet with LITTLE snaplen, not on tunnel links.
+        assert_eq!(run_len(14, &l2([0x08, 0x06], 0)), LITTLE);
+        assert!(!runs(4, &l2([0x08, 0x06], 0)));
+        // IEEE 802.3 length frames and routine L2 EtherTypes are dropped.
+        for routine in [0x0040u16, 0x05dc, 0x8035, 0x8100, 0x8808, 0x8809, 0x8863, 0x8864, 0x888e, 0x88a8, 0x88c7, 0x88cc, 0x88f7, 0x890d, 0x9000] {
+            assert!(!runs(14, &l2(routine.to_be_bytes(), 0)), "routine EtherType {routine:#06x} should drop");
+        }
+        // Unusual L2 EtherTypes are sampled with SAMPLE snaplen, even if payload starts with 0x45 or 0x60.
+        for unusual in [0x0807u16, 0x0842, 0x88a2, 0x88b5] {
+            for first in [0x00u8, 0x45, 0x60] {
+                assert_eq!(run_len(14, &l2(unusual.to_be_bytes(), first)), SAMPLE, "unusual EtherType {unusual:#06x} first={first:#04x}");
+            }
+        }
+        // Malformed IPv4 EtherType with non-IPv4 payload drops.
+        assert!(!runs(14, &l2([0x08, 0x00], 0x60)));
+        assert!(!runs(14, &l2([0x86, 0xdd], 0x45)));
         assert!(!keeps(&[0; 60]));
         assert!(!keeps(&[]));
     }

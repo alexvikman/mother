@@ -169,6 +169,7 @@ public enum PacketNews: Sendable, Equatable {
     case conflict(Conflict)
     case icmp(IcmpActivity)
     case rawProtocol(RawProtocolActivity)
+    case l2(L2Activity)
     /// What a device on the local network says that it is called.
     case device(ip: String, name: String)
     /// Which network card has an address on the local network.
@@ -211,11 +212,17 @@ public enum PacketNews: Sendable, Equatable {
             guard parts.count == 3 else { return nil }
             self = .card(ip: String(parts[1]), card: String(parts[2]))
         case "icmp":
-            guard parts.count == 5, let packets = Int(parts[2]), let bytes = Int(parts[3]), let maxPayload = Int(parts[4]) else { return nil }
-            self = .icmp(IcmpActivity(ip: String(parts[1]), packets: packets, bytes: bytes, maxPayload: maxPayload))
+            guard parts.count == 5 || parts.count == 6, let packets = Int(parts[2]), let bytes = Int(parts[3]), let maxPayload = Int(parts[4]) else { return nil }
+            let interface = parts.count == 6 ? String(parts[5]) : ""
+            self = .icmp(IcmpActivity(ip: String(parts[1]), packets: packets, bytes: bytes, maxPayload: maxPayload, interface: interface))
         case "rawproto":
-            guard parts.count == 5, let proto = Int(parts[2]), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
-            self = .rawProtocol(RawProtocolActivity(ip: String(parts[1]), proto: proto, packets: packets, bytes: bytes))
+            guard parts.count == 5 || parts.count == 6, let proto = Int(parts[2]), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
+            let interface = parts.count == 6 ? String(parts[5]) : ""
+            self = .rawProtocol(RawProtocolActivity(ip: String(parts[1]), proto: proto, packets: packets, bytes: bytes, interface: interface))
+        case "l2":
+            guard parts.count == 5 || parts.count == 6, let etherType = UInt16(parts[1], radix: 16), let packets = Int(parts[3]), let bytes = Int(parts[4]) else { return nil }
+            let interface = parts.count == 6 ? String(parts[5]) : ""
+            self = .l2(L2Activity(etherType: etherType, destination: String(parts[2]), packets: packets, bytes: bytes, interface: interface))
         default:
             guard parts.count >= 6, !parts[4].isEmpty, let local = UInt16(parts[3]), let remote = UInt16(parts[5]) else { return nil }
             let ends = Endpoints(parts[1] == "udp" ? .udp : .tcp, String(parts[2]), local, String(parts[4]), remote)
@@ -277,7 +284,7 @@ public struct Annotator: Sendable {
         var hasName: Bool
         var endedAt: Double?
     }
-    private struct Early { var identity = Identity(); var isCut = false; var notices: [Notice] = []; var time: Double }
+    private struct Early { var identity = Identity(); var isCut = false; var isOutgoing = false; var notices: [Notice] = []; var time: Double }
 
     private var flows: [Endpoints: Known] = [:]
     private var ends: [UInt64: Endpoints] = [:]
@@ -294,6 +301,8 @@ public struct Annotator: Sendable {
     /// The servers that this Mac is set to ask about names. Only their answers give names to addresses, as a program could otherwise
     /// ask a server of its own, and have it call an address anything. Empty when it is not known.
     public var resolvers: Set<String> = []
+    /// Local IP address -> interface name (e.g. `en0`, `utun4`), used to tag unmatched outgoing packets for BPF correlation.
+    public var interfaceByIP: [String: String] = [:]
     private struct Loose { let pid: Int32, localIP: String; var seen: [String] = [] }
     /// Connections without a known other end, by local port.
     private var loose: [UInt16: [UInt64: Loose]] = [:]
@@ -326,23 +335,36 @@ public struct Annotator: Sendable {
             if ends[id] == key { ends[id] = nil }
         }
         if !early.isEmpty, early.values.contains(where: { time - $0.time >= 10 }) {
+            for (key, item) in early where time - item.time >= 10 {
+                if item.isOutgoing, let iface = interfaceByIP[key.localIP], !iface.isEmpty {
+                    result.append(.unmatched(UnmatchedPacket(transport: key.transport, remoteIP: key.remoteIP, remotePort: key.remotePort, interface: iface)))
+                }
+            }
             early = early.filter { time - $0.value.time < 10 }
         }
         if !strangers.isEmpty, strangers.values.contains(where: { time - $0.time >= 3 }) {
+            for (port, item) in strangers where time - item.time >= 3 {
+                if loose[port] == nil, flows[item.key] == nil, let iface = interfaceByIP[item.key.localIP], !iface.isEmpty {
+                    result.append(.unmatched(UnmatchedPacket(transport: item.key.transport, remoteIP: item.key.remoteIP, remotePort: item.key.remotePort, interface: iface)))
+                }
+            }
             strangers = strangers.filter { time - $0.value.time < 3 }
         }
         return result
     }
 
     private mutating func take(_ news: PacketNews, _ time: Double, _ result: inout [FlowEvent]) {
-        func identify(_ key: Endpoints, _ change: (inout Identity) -> Void) {
+        func identify(_ key: Endpoints, outgoing: Bool = false, _ change: (inout Identity) -> Void) {
             if let id = connection(key) {
                 var identity = Identity()
                 change(&identity)
                 if identity.host != nil { flows[key]?.hasName = true }
                 result.append(.identified(id, identity))
             } else {
-                change(&early[key, default: Early(time: time)].identity)
+                var item = early[key] ?? Early(time: time)
+                change(&item.identity)
+                if outgoing { item.isOutgoing = true }
+                early[key] = item
             }
         }
         func notice(_ key: Endpoints, _ notice: Notice) {
@@ -350,11 +372,11 @@ public struct Annotator: Sendable {
             else if early[key]?.notices.count ?? 0 < 8 { early[key, default: Early(time: time)].notices.append(notice) }
         }
         switch news {
-        case .speaks(let key, let proto): identify(key) { $0.proto = proto }
+        case .speaks(let key, let proto): identify(key, outgoing: true) { $0.proto = proto }
         case .shell(let key, let shell): identify(key) { $0.shell = shell; $0.proto = .ssh }
         case .noticed(let key, let what): notice(key, what)
         case .tunnel(let key, let proto, let isAnswered):
-            identify(key) { $0.proto = proto }
+            identify(key, outgoing: true) { $0.proto = proto }
             notice(key, .tunnel(isAnswered: isAnswered))
         case .device(let ip, let name):
             // A name that someone has looked up says more.
@@ -369,18 +391,19 @@ public struct Annotator: Sendable {
         case .conflict(let conflict): result.append(.conflict(conflict))
         case .icmp(let item): result.append(.icmp(item))
         case .rawProtocol(let item): result.append(.rawProtocol(item))
+        case .l2(let item): result.append(.l2(item))
         case .name(let key, let host, let proto):
             let base = TargetResolver.baseDomain(host)
             let mismatch = (proto == .https || proto == .tls || proto == .quic)
                 && (dnsDomains[key.remoteIP].map { !$0.isEmpty && $0.count <= 3 && !$0.contains(base) } ?? false)
-            identify(key) { $0.host = host; $0.proto = proto; if mismatch { $0.isHostMismatch = true } }
+            identify(key, outgoing: true) { $0.host = host; $0.proto = proto; if mismatch { $0.isHostMismatch = true } }
         case .secure(let key, let security): identify(key) { Security.learn(security, &$0.security) }
         case .refused(let key, let refusal):
             identify(key) { $0.refusal = refusal }
             notice(key, .refused(refusal))
-        case .opened(let key, let opener): identify(key) { Opener.learn(opener, &$0.opener) }
-        case .hidden(let key): identify(key) { $0.isNameHidden = true }
-        case .ja4(let key, let fp): identify(key) { $0.ja4 = fp }
+        case .opened(let key, let opener): identify(key, outgoing: opener == .here) { Opener.learn(opener, &$0.opener) }
+        case .hidden(let key): identify(key, outgoing: true) { $0.isNameHidden = true }
+        case .ja4(let key, let fp): identify(key, outgoing: true) { $0.ja4 = fp }
         case .reset(let key):
             if let known = flows[key] { cut[known.id] = time } else { early[key, default: Early(time: time)].isCut = true }
         case .peer(let key):

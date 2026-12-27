@@ -16,8 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Devices without an interface, for those that appear later, such as a VPN.
-const SPARES: usize = 4;
+/// Devices without an interface, for those that appear later, such as a VPN or VM.
+const SPARES: usize = 8;
 /// How many of each kind can run at a time. macOS has 256 devices for all programs.
 const MOST: usize = 6;
 const BUFFER: u32 = 256 * 1024;
@@ -89,8 +89,10 @@ pub fn serve(owner: u32) -> io::Result<()> {
     for (device, name) in opened {
         match prepare(device, name.clone()) {
             Ok(source) => sources.push(source),
-            Err(device) => {
-                unknown.push(name);
+            Err(PrepareError { device, unsupported_link }) => {
+                if unsupported_link {
+                    unknown.push(name);
+                }
                 spares.push(device);
             }
         }
@@ -140,11 +142,23 @@ fn open_device() -> io::Result<OwnedFd> {
     Err(last)
 }
 
-struct Source {
-    device: OwnedFd,
+struct Source<D = OwnedFd> {
+    device: D,
     interface: String,
     link: usize,
     buf_len: usize,
+}
+
+struct PrepareError {
+    device: OwnedFd,
+    /// True only when `BIOCGDLT` succeeded with a link-layer type we do not understand.
+    /// Transient ioctl failures during interface bring-up leave this false so we retry.
+    unsupported_link: bool,
+}
+
+enum AttachError<D> {
+    Transient(D),
+    UnsupportedLink(D),
 }
 
 fn attach(device: &OwnedFd, interface: &str) -> io::Result<()> {
@@ -157,25 +171,73 @@ fn attach(device: &OwnedFd, interface: &str) -> io::Result<()> {
 }
 
 /// Sets the filter that fits the kind of network. Returns the device back on unsupported link types or errors so spares are not lost.
-fn prepare(device: OwnedFd, interface: String) -> Result<Source, OwnedFd> {
+fn prepare(device: OwnedFd, interface: String) -> Result<Source, PrepareError> {
     let mut kind = 0u32;
     if control(&device, BIOCGDLT, &mut kind).is_err() {
-        return Err(device);
+        return Err(PrepareError { device, unsupported_link: false });
     }
     let link = match kind {
         0 => 4,    // Tunnels
         1 => 14,   // Ethernet and Wi-Fi
         12 => 0,   // Bare IP
-        _ => return Err(device),
+        _ => return Err(PrepareError { device, unsupported_link: true }),
     };
     let mut instructions = filter::program(link as u32);
     let mut program = libc::bpf_program { bf_len: instructions.len() as u32, bf_insns: instructions.as_mut_ptr() };
     if control(&device, BIOCSETF, &mut program).is_err() || control(&device, BIOCIMMEDIATE, &mut 1u32).is_err() {
-        return Err(device);
+        return Err(PrepareError { device, unsupported_link: false });
     }
     let mut size = BUFFER;
     let _ = control(&device, BIOCGBLEN, &mut size);
     Ok(Source { device, interface, link, buf_len: size as usize })
+}
+
+/// Reconciles active BPF sources, spare descriptors, and unknown-link names against the latest interface snapshot.
+/// Returns whether `sources` changed.
+fn sync_interfaces<D>(
+    sources: &mut Vec<Source<D>>,
+    spares: &mut Vec<D>,
+    unknown: &mut Vec<String>,
+    current: &[String],
+    mut open_on: impl FnMut(D, &str) -> Result<Source<D>, AttachError<D>>,
+) -> bool {
+    let present: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut changed = false;
+
+    // Proactively prune disappeared interfaces and recycle their BPF fds before attaching new ones.
+    let mut i = 0;
+    while i < sources.len() {
+        if present.contains(sources[i].interface.as_str()) {
+            i += 1;
+        } else {
+            spares.push(sources.remove(i).device);
+            changed = true;
+        }
+    }
+
+    // Drop unknown-link entries once those interfaces disappear so reused names can be tried again.
+    unknown.retain(|name| present.contains(name.as_str()));
+
+    for name in current {
+        if unknown.contains(name) || sources.iter().any(|s| s.interface == *name) {
+            continue;
+        }
+        let Some(device) = spares.pop() else { break };
+        match open_on(device, name) {
+            Ok(source) => {
+                sources.push(source);
+                changed = true;
+            }
+            Err(AttachError::UnsupportedLink(device)) => {
+                unknown.push(name.clone());
+                spares.push(device);
+            }
+            Err(AttachError::Transient(device)) => {
+                spares.push(device);
+            }
+        }
+    }
+    changed
 }
 
 fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<String>) -> io::Result<()> {
@@ -193,25 +255,15 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
             let snap = interface_snapshot();
             analysis.set_own(snap.own);
             analysis.set_network(snap.cards, snap.networks);
-            for name in &snap.interfaces {
-                if unknown.contains(name) || sources.iter().any(|s| s.interface == *name) {
-                    continue;
+            if sync_interfaces(&mut sources, &mut spares, &mut unknown, &snap.interfaces, |device, name| {
+                if attach(&device, name).is_err() {
+                    return Err(AttachError::Transient(device));
                 }
-                let Some(device) = spares.pop() else { break };
-                if attach(&device, name).is_ok() {
-                    match prepare(device, name.clone()) {
-                        Ok(source) => {
-                            sources.push(source);
-                            sources_changed = true;
-                        }
-                        Err(device) => {
-                            unknown.push(name.clone());
-                            spares.push(device);
-                        }
-                    }
-                } else {
-                    spares.push(device);
-                }
+                prepare(device, name.to_owned()).map_err(|e| {
+                    if e.unsupported_link { AttachError::UnsupportedLink(e.device) } else { AttachError::Transient(e.device) }
+                })
+            }) {
+                sources_changed = true;
             }
         }
         if sources_changed {
@@ -241,14 +293,18 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
                 continue;
             }
             let time = start.elapsed().as_secs_f64();
-            records(&buffer[..length as usize], |frame| {
+            records(&buffer[..length as usize], |frame, wire_len| {
                 let Some(packet) = frame.get(source.link..) else { return };
                 if source.link != 14 {
-                    analysis.take(packet, time)
-                } else if frame[12..14] == [8, 6] {
-                    analysis.arp(packet, time)
+                    analysis.take_on(&source.interface, packet, time);
                 } else {
-                    analysis.take_from(frame[6..12].try_into().expect("six bytes"), packet, time)
+                    let dst: [u8; 6] = frame[0..6].try_into().expect("six bytes");
+                    let src: [u8; 6] = frame[6..12].try_into().expect("six bytes");
+                    match [frame[12], frame[13]] {
+                        [0x08, 0x00] | [0x86, 0xdd] => analysis.take_from_on(&source.interface, src, packet, time),
+                        [0x08, 0x06] => analysis.arp(packet, time),
+                        eth => analysis.l2(&source.interface, dst, u16::from_be_bytes(eth), wire_len, time),
+                    }
                 }
             });
         }
@@ -272,14 +328,15 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
     }
 }
 
-/// Splits what was read into packets.
-fn records(mut b: &[u8], mut each: impl FnMut(&[u8])) {
+/// Splits what was read into packets, passing each captured slice and its original wire length.
+fn records(mut b: &[u8], mut each: impl FnMut(&[u8], usize)) {
     while b.len() >= 18 {
         let number = |at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().expect("four bytes")) as usize;
         let captured = number(8);
+        let wire_len = number(12).max(captured);
         let header = usize::from(u16::from_ne_bytes([b[16], b[17]]));
         let Some(frame) = b.get(header..header + captured) else { return };
-        each(frame);
+        each(frame, wire_len);
         let next = (header + captured + 3) & !3;
         if next == 0 || next >= b.len() {
             return;
@@ -468,21 +525,21 @@ mod tests {
 
     #[test]
     fn splits_records() {
-        let record = |bytes: &[u8]| {
+        let record = |bytes: &[u8], wire: u32| {
             let mut r = vec![0u8; 8];
             r.extend((bytes.len() as u32).to_ne_bytes());
-            r.extend((bytes.len() as u32).to_ne_bytes());
+            r.extend(wire.to_ne_bytes());
             r.extend([18, 0]);
             r.extend(bytes);
             r.resize(r.len().next_multiple_of(4), 0);
             r
         };
-        let all = [record(b"one"), record(b"seven"), record(b"")].concat();
+        let all = [record(b"one", 3), record(b"seven", 500), record(b"", 0)].concat();
         let mut seen = vec![];
-        records(&all, |f| seen.push(f.to_vec()));
-        assert_eq!(seen, [b"one".to_vec(), b"seven".to_vec(), vec![]]);
+        records(&all, |f, wire| seen.push((f.to_vec(), wire)));
+        assert_eq!(seen, [(b"one".to_vec(), 3), (b"seven".to_vec(), 500), (vec![], 0)]);
         for end in 0..all.len() {
-            records(&all[..end], |_| {});
+            records(&all[..end], |_, _| {});
         }
     }
 
@@ -492,5 +549,88 @@ mod tests {
         let (cards, networks) = network();
         assert!(!cards.contains(&[0; 6]));
         assert!(networks.iter().all(|(_, mask)| mask.leading_ones() + mask.trailing_zeros() == 32));
+    }
+
+    #[test]
+    fn sync_prunes_vanished_interfaces_and_recycles_spares_before_attaching() {
+        let mk = |device: usize, name: &str| Source { device, interface: name.to_owned(), link: 4, buf_len: 1024 };
+        let mut sources = vec![mk(1, "en0"), mk(2, "utun4")];
+        let mut spares: Vec<usize> = vec![]; // No spares left when utun4 swaps to utun5.
+        let mut unknown = vec![];
+
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["en0".into(), "utun5".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(changed);
+        assert_eq!(sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>(), ["en0", "utun5"]);
+        assert_eq!(sources[1].device, 2);
+        assert!(spares.is_empty());
+
+        // No-op tick reports unchanged.
+        let again = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["en0".into(), "utun5".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(!again);
+
+        // Removing utun5 recycles its fd to spares.
+        let pruned = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["en0".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(pruned);
+        assert_eq!(sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>(), ["en0"]);
+        assert_eq!(spares, [2]);
+    }
+
+    #[test]
+    fn sync_retries_transient_errors_and_prunes_unknown_link_types() {
+        let mk = |device: usize, name: &str| Source { device, interface: name.to_owned(), link: 4, buf_len: 1024 };
+        let mut sources = vec![];
+        let mut spares = vec![10, 11];
+        let mut unknown = vec![];
+
+        // Transient ioctl error during WireGuard bring-up must NOT blacklist the interface.
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into()], |dev, _| Err(AttachError::Transient(dev)));
+        assert!(!changed);
+        assert!(sources.is_empty());
+        assert!(unknown.is_empty());
+        assert_eq!(spares.len(), 2);
+
+        // Next tick succeeds once the interface is ready.
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(changed);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(spares.len(), 1);
+
+        // Unsupported BIOCGDLT link type enters unknown and is not retried while present.
+        let mut tries = 0;
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into(), "mystery0".into()], |dev, _| {
+            tries += 1;
+            Err(AttachError::UnsupportedLink(dev))
+        });
+        assert!(!changed);
+        assert_eq!(tries, 1);
+        assert_eq!(unknown, ["mystery0"]);
+        assert_eq!(spares.len(), 1);
+
+        let _ = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into(), "mystery0".into()], |dev, _| {
+            tries += 1;
+            Err(AttachError::UnsupportedLink(dev))
+        });
+        assert_eq!(tries, 1, "unknown link type should not be retried while still present");
+
+        // Once mystery0 disappears, it is pruned from unknown; if reused later with a supported link, it attaches.
+        let _ = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(unknown.is_empty());
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &["utun6".into(), "mystery0".into()], |dev, name| Ok(mk(dev, name)));
+        assert!(changed);
+        assert_eq!(sources.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>(), ["utun6", "mystery0"]);
+    }
+
+    #[test]
+    fn spares_cover_multiple_dynamic_interfaces() {
+        assert!(SPARES >= 8);
+        let mk = |device: usize, name: &str| Source { device, interface: name.to_owned(), link: 4, buf_len: 1024 };
+        let mut sources = vec![];
+        let mut spares: Vec<usize> = (0..SPARES).collect();
+        let mut unknown = vec![];
+        let names: Vec<String> = (0..SPARES + 2).map(|i| format!("utun{i}")).collect();
+        let changed = sync_interfaces(&mut sources, &mut spares, &mut unknown, &names, |dev, name| Ok(mk(dev, name)));
+        assert!(changed);
+        assert_eq!(sources.len(), SPARES);
+        assert!(spares.is_empty());
     }
 }
