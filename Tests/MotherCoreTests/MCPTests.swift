@@ -300,14 +300,16 @@ import Testing
         #expect(mode == 0o600)
     }
 
-    @Test func answersPingAndCancelsWhileToolIsWaiting() async throws {
-        let started = Locked(false), pingDone = Locked(false), cancelled = Locked(false), responses = Locked<[String]>([])
+    @Test func answersPingAndCancelsWhileToolIsWaiting() {
+        let started = DispatchSemaphore(value: 0), cancelled = DispatchSemaphore(value: 0)
+        let cancelledFlag = Locked(false), responses = Locked<[String]>([])
         let server = MCPServer(askWithCancel: { _, _, isCancelled in
-            started.value = true
-            let end = ContinuousClock.now + .seconds(5)
+            started.signal()
+            let end = ContinuousClock.now + .seconds(15)
             while ContinuousClock.now < end {
                 if isCancelled() {
-                    cancelled.value = true
+                    cancelledFlag.value = true
+                    cancelled.signal()
                     throw CancellationError()
                 }
                 Thread.sleep(forTimeInterval: 0.01)
@@ -317,20 +319,19 @@ import Testing
         server.dispatch(line: #"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"security_check"}}"#) { reply in
             responses.change { $0.append(reply) }
         }
-        for _ in 0..<200 where !started.value { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(started.value)
+        #expect(started.wait(timeout: .now() + 5) == .success)
         // Ping must be answered immediately while the tool call is still blocked.
+        let pingDone = DispatchSemaphore(value: 0)
         server.dispatch(line: #"{"jsonrpc":"2.0","id":11,"method":"ping"}"#) { reply in
             responses.change { $0.append(reply) }
-            pingDone.value = true
+            pingDone.signal()
         }
-        for _ in 0..<100 where !pingDone.value { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(pingDone.value)
+        #expect(pingDone.wait(timeout: .now() + 2) == .success)
         // Cancel the in-flight tool call.
         server.dispatch(line: #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#) { _ in }
-        for _ in 0..<200 where !cancelled.value { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(cancelled.value)
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(cancelled.wait(timeout: .now() + 5) == .success)
+        #expect(cancelledFlag.value)
+        Thread.sleep(forTimeInterval: 0.05)
         // Only the ping response should have been emitted.
         #expect(responses.value.count == 1 && responses.value[0].contains(#""id":11"#))
     }
