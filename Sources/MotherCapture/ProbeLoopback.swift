@@ -407,10 +407,12 @@ public enum ProbeLoopback {
         var diagnostics: [String] = []
         var failures: [String] = []
 
+        let startedSeen = OSAllocatedUnfairLock(initialState: false)
         let cancelledSeen = OSAllocatedUnfairLock(initialState: false)
         let server = MCPServer(askWithCancel: { tool, args, isCancelled in
             if tool == "security_check", args["slow"] != nil {
-                for _ in 0..<200 {
+                startedSeen.withLock { $0 = true }
+                for _ in 0..<500 {
                     if isCancelled() {
                         cancelledSeen.withLock { $0 = true }
                         throw CancellationError()
@@ -455,7 +457,9 @@ public enum ProbeLoopback {
             replies.withLock { $0.append(reply) }
             sem.signal()
         }
-        Thread.sleep(forTimeInterval: 0.05)
+        if !waitUntil(timeout: 3.0, { startedSeen.withLock { $0 } }) {
+            failures.append("MCP slow tool call 99 did not start within 3s")
+        }
         let pingStart = ContinuousClock.now
         let pingReply = sendSync(#"{"jsonrpc":"2.0","id":100,"method":"ping"}"#)
         let pingMs = ms(since: pingStart)

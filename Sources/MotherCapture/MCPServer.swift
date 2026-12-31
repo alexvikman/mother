@@ -29,10 +29,51 @@ public final class MCPServer: @unchecked Sendable {
         func cancel() { flag.withLock { $0 = true } }
     }
 
+    /// Runs blocking tool calls on dedicated bounded threads rather than GCD's shared pool so
+    /// concurrent work cannot starve other queues or delay cancellation under heavy load.
+    private final class ToolPool: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var queue: [@Sendable () -> Void] = []
+        private var active = 0
+        private let limit: Int
+
+        init(limit: Int) { self.limit = limit }
+
+        func submit(_ work: @escaping @Sendable () -> Void) {
+            condition.lock()
+            queue.append(work)
+            let shouldSpawn = active < limit
+            if shouldSpawn { active += 1 }
+            condition.unlock()
+            guard shouldSpawn else { return }
+            let thread = Thread { [self] in
+                while true {
+                    condition.lock()
+                    if queue.isEmpty {
+                        active -= 1
+                        condition.broadcast()
+                        condition.unlock()
+                        return
+                    }
+                    let next = queue.removeFirst()
+                    condition.unlock()
+                    next()
+                }
+            }
+            thread.name = "mother.mcp.tool"
+            thread.start()
+        }
+
+        func waitUntilIdle() {
+            condition.lock()
+            while active > 0 || !queue.isEmpty { condition.wait() }
+            condition.unlock()
+        }
+    }
+
     private let ask: @Sendable (String, [String: Any], @escaping @Sendable () -> Bool) throws -> String
     private let outputLock = NSLock()
-    private let workQueue = DispatchQueue(label: "mother.mcp.tools", attributes: .concurrent)
-    private let workGroup = DispatchGroup()
+    private let workPool = ToolPool(limit: 8)
     private let state = OSAllocatedUnfairLock(initialState: (initialized: false, inFlight: [RequestKey: CancelFlag]()))
 
     /// Asks the Mother that is open, or watches by itself when none is.
@@ -89,7 +130,7 @@ public final class MCPServer: @unchecked Sendable {
         }) { [self] line in
             dispatch(line: line) { [self] reply in say(reply) }
         }
-        workGroup.wait()
+        workPool.waitUntilIdle()
     }
 
     private func say(_ message: String) {
@@ -154,12 +195,8 @@ public final class MCPServer: @unchecked Sendable {
             state.withLock { $0.inFlight[key] = flag }
             nonisolated(unsafe) let idBox = id
             nonisolated(unsafe) let argsBox = arguments
-            workGroup.enter()
-            workQueue.async { [self] in
-                defer {
-                    state.withLock { _ = $0.inFlight.removeValue(forKey: key) }
-                    workGroup.leave()
-                }
+            workPool.submit { [self] in
+                defer { state.withLock { _ = $0.inFlight.removeValue(forKey: key) } }
                 let reply = runTool(id: idBox, tool: tool, arguments: argsBox, isCancelled: { flag.isCancelled })
                 if !flag.isCancelled, let reply { respond(reply) }
             }
