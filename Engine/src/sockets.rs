@@ -22,8 +22,10 @@ const KEYS: [&str; 19] = [
     "provider", "processID", "uniqueProcessID", "processName", "startAbsoluteTime", "localAddress", "remoteAddress", "ifLoopback", "TCPState", "interface",
     "rxBytes", "txBytes", "rxPackets", "txPackets", "txRetransmittedBytes", "rxOutOfOrderBytes", "rttAverage", "rttMinimum", "txWindow",
 ];
+const PROVIDER: usize = 0;
 const REMOTE: usize = 6;
 const LOOPBACK: usize = 7;
+const TCP_STATE: usize = 8;
 const STEP: Duration = Duration::from_millis(500);
 
 type Object = *const c_void;
@@ -100,6 +102,8 @@ struct News {
     next: u64,
     /// What was last said about each, as only changes are worth repeating.
     said: HashMap<u64, String>,
+    /// Established loopback TCP links already reported once (byte-counter updates are skipped).
+    loopback_links: std::collections::HashSet<u64>,
     lines: Vec<String>,
     is_asking: bool,
 }
@@ -196,9 +200,15 @@ extern "C" fn described(block: *const Block, about: Object) {
         let id = (*block).id;
         let loopback = is_loopback_value(CFDictionaryGetValue(about, functions.keys[LOOPBACK]), functions);
         let has_remote = loopback && has_raw_address_value(CFDictionaryGetValue(about, functions.keys[REMOTE]), functions);
+        let is_established_tcp = has_remote
+            && string_starts_with(CFDictionaryGetValue(about, functions.keys[PROVIDER]), functions, b"TCP")
+            && string_equals(CFDictionaryGetValue(about, functions.keys[TCP_STATE]), functions, b"Established");
         if has_remote {
             let news = news();
-            if !news.said.contains_key(&id) {
+            if is_established_tcp && news.loopback_links.contains(&id) {
+                return;
+            }
+            if !is_established_tcp && !news.said.contains_key(&id) {
                 return;
             }
         }
@@ -211,7 +221,7 @@ extern "C" fn described(block: *const Block, about: Object) {
                 }
                 write_value(CFDictionaryGetValue(about, key), functions, &mut line);
             }
-            news().take_line(id, has_remote, &line);
+            news().take_line(id, has_remote, is_established_tcp, &line);
         });
     }
 }
@@ -226,17 +236,29 @@ impl News {
     #[cfg(test)]
     fn take(&mut self, id: u64, values: &[String; KEYS.len()]) {
         let is_local_pair = values[LOOPBACK] == "1" && has_address(&values[REMOTE]);
-        if is_local_pair && !self.said.contains_key(&id) {
-            return;
+        let is_established_tcp = is_local_pair && values[PROVIDER].starts_with("TCP") && values[TCP_STATE] == "Established";
+        if is_local_pair {
+            if is_established_tcp && self.loopback_links.contains(&id) {
+                return;
+            }
+            if !is_established_tcp && !self.said.contains_key(&id) {
+                return;
+            }
         }
         let line = values.join("\t");
-        self.take_line(id, is_local_pair, &line);
+        self.take_line(id, is_local_pair, is_established_tcp, &line);
     }
 
-    fn take_line(&mut self, id: u64, is_local_pair: bool, line: &str) {
-        // Mother does not show what programs on the Mac say to each other, but has to know if a port it has been told about is used for that.
-        if let Some(existing) = self.said.get_mut(&id) {
-            if existing == line {
+    fn take_line(&mut self, id: u64, is_local_pair: bool, is_established_tcp: bool, line: &str) {
+        // Report established TCP loopback links once so local proxies/tunnels of system processes are visible,
+        // while ignoring other loopback traffic and suppressing noisy byte-counter updates on loopback links.
+        if is_local_pair && is_established_tcp {
+            if !self.loopback_links.insert(id) {
+                return;
+            }
+            self.said.insert(id, line.to_owned());
+        } else if let Some(existing) = self.said.get_mut(&id) {
+            if self.loopback_links.contains(&id) || existing == line {
                 return;
             }
             existing.clear();
@@ -253,9 +275,40 @@ impl News {
     }
 
     fn end(&mut self, id: u64) {
+        self.loopback_links.remove(&id);
         if self.said.remove(&id).is_some() {
             self.lines.push(format!("gone\t{id}"));
         }
+    }
+}
+
+unsafe fn string_starts_with(value: Object, f: &Functions, prefix: &[u8]) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    // SAFETY: valid CF object checked to be CFString before reading.
+    unsafe {
+        if CFGetTypeID(value) != f.cf_string {
+            return false;
+        }
+        let mut letters = [0 as c_char; 64];
+        CFStringGetCString(value, letters.as_mut_ptr(), letters.len() as isize, UTF8) != 0
+            && CStr::from_ptr(letters.as_ptr()).to_bytes().starts_with(prefix)
+    }
+}
+
+unsafe fn string_equals(value: Object, f: &Functions, expected: &[u8]) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    // SAFETY: valid CF object checked to be CFString before reading.
+    unsafe {
+        if CFGetTypeID(value) != f.cf_string {
+            return false;
+        }
+        let mut letters = [0 as c_char; 64];
+        CFStringGetCString(value, letters.as_mut_ptr(), letters.len() as isize, UTF8) != 0
+            && CStr::from_ptr(letters.as_ptr()).to_bytes() == expected
     }
 }
 
@@ -408,6 +461,8 @@ mod tests {
     fn inside() {
         let door = TcpListener::bind("127.0.0.1:0").unwrap();
         let (waiting, talking) = (UdpSocket::bind("127.0.0.1:0").unwrap(), TcpStream::connect(door.local_addr().unwrap()).unwrap());
+        let local_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        local_udp.connect(waiting.local_addr().unwrap()).unwrap();
         open().unwrap();
         sandbox::enter().unwrap();
         let (mut all, me) = (vec![], std::process::id().to_string());
@@ -415,12 +470,16 @@ mod tests {
             let parts: Vec<&str> = line.split('\t').collect();
             parts[0] == "socket" && parts.len() == KEYS.len() + 2 && parts[3] == me && parts[7].get(4..8) == Some(port)
         };
-        let (a, b, c) = (port(door.local_addr().unwrap()), port(waiting.local_addr().unwrap()), port(talking.local_addr().unwrap()));
-        until(&mut all, "Both are told", |all| all.iter().any(|l| of(l, &a) && l.contains("\tListen\t")) && all.iter().any(|l| of(l, &b) && l.contains("\tUDP\t")));
-        assert!(!all.iter().any(|l| of(l, &c)), "What stays on the Mac is left out");
-        let count = all.iter().filter(|l| of(l, &a)).count();
-        assert_eq!(count, 1, "Nothing is repeated");
-        let id = all.iter().find(|l| of(l, &a)).unwrap().split('\t').nth(1).unwrap().to_string();
+        let (a, b, c, d) = (port(door.local_addr().unwrap()), port(waiting.local_addr().unwrap()), port(talking.local_addr().unwrap()), port(local_udp.local_addr().unwrap()));
+        until(&mut all, "Listeners and established loopback link are told", |all| {
+            all.iter().any(|l| of(l, &a) && l.contains("\tListen\t"))
+                && all.iter().any(|l| of(l, &b) && l.contains("\tUDP\t"))
+                && all.iter().any(|l| of(l, &c) && l.contains("\tEstablished\t"))
+        });
+        assert!(!all.iter().any(|l| of(l, &d)), "Loopback UDP stays left out");
+        assert_eq!(all.iter().filter(|l| of(l, &a) && l.contains("\tListen\t")).count(), 1, "Nothing is repeated");
+        assert_eq!(all.iter().filter(|l| of(l, &c)).count(), 1, "Established loopback link is reported once");
+        let id = all.iter().find(|l| of(l, &a) && l.contains("\tListen\t")).unwrap().split('\t').nth(1).unwrap().to_string();
         drop(door);
         until(&mut all, "It ends", |all| all.contains(&format!("gone\t{id}")));
     }
@@ -443,11 +502,25 @@ mod tests {
     fn says_what_has_changed() {
         let mut news = News::default();
         let mut values = KEYS.map(String::from);
+        values[PROVIDER] = "UDP".into();
         values[LOOPBACK] = "1".into();
         values[REMOTE] = "10020016010203040000000000000000".into();
         news.take(1, &values);
         news.end(1);
-        assert!(news.lines.is_empty(), "Never told about, so nothing has ended");
+        assert!(news.lines.is_empty(), "Loopback UDP is never told about, so nothing has ended");
+
+        // Established TCP loopback link is reported once (byte-counter updates are suppressed) and reports gone on end.
+        values[PROVIDER] = "TCP".into();
+        values[TCP_STATE] = "Established".into();
+        news.take(2, &values);
+        values[10] = "99999".into(); // rxBytes changed
+        news.take(2, &values);
+        assert_eq!(news.lines.len(), 1);
+        news.end(2);
+        assert_eq!((news.lines.len(), news.lines.last().map(String::as_str)), (2, Some("gone\t2")));
+        news.lines.clear();
+
+        values[TCP_STATE] = "Listen".into();
         values[REMOTE] = "10020000000000000000000000000000".into();
         news.take(1, &values);
         news.take(1, &values);
@@ -457,7 +530,7 @@ mod tests {
         news.end(1);
         news.end(1);
         assert_eq!((news.lines.len(), news.lines.last().map(String::as_str)), (3, Some("gone\t1")));
-        assert!(news.said.is_empty());
+        assert!(news.said.is_empty() && news.loopback_links.is_empty());
     }
 
     #[test]

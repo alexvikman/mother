@@ -210,6 +210,14 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 0x15, L("alert?"), Next);
     a.jump(JEQ, 0, L("zero"), L("pushed?"));
     a.label("hello");
+    // Check TLS record version (0x03 0x00..=0x04) before reading byte 5 so split headers and multi-record
+    // ClientHellos are kept on any port when pushed, without letting arbitrary 0x16 bytes bypass filtering.
+    a.op(LD_B_IND, link + 1);
+    a.jump(JEQ, 3, Next, L("pushed?"));
+    a.op(LD_B_IND, link + 2);
+    a.jump(JGT, 4, L("pushed?"), Next);
+    a.op(LD_MEM, 0);
+    a.jump(JSET, 0x08, L("keep"), Next); // Pushed TLS handshake record (split header or multi-record ClientHello)
     a.op(LD_B_IND, link + 5);
     a.jump(JEQ, 1, L("keep"), Next); // ClientHello
     a.jump(JEQ, 2, L("keep"), L("drop")); // ServerHello
@@ -287,28 +295,22 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(LD_H_IND, link);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 5353, L("keep"), Next); // Devices on the local network that say what they are called
-    a.jump(JEQ, 443, L("quic_srv"), Next);
-    a.jump(JEQ, 853, L("quic_srv"), Next); // DNS-over-QUIC
-    a.jump(JEQ, 8443, L("quic_srv"), L("receiver"));
-    a.label("quic_srv");
-    a.op(LD_B_IND, link + 8);
-    a.op(AND, 0xf0);
-    a.jump(JEQ, 0xc0, L("keep"), Next); // The first answer over QUIC
-    a.jump(JEQ, 0xd0, L("keep"), Next); // The same in its second version
-    a.label("receiver");
     a.op(LD_H_IND, link + 2);
     a.jump(JEQ, 53, L("keep"), Next);
-    a.jump(JEQ, 443, L("quic_cli"), Next);
-    a.jump(JEQ, 853, L("quic_cli"), Next); // DNS-over-QUIC
-    a.jump(JEQ, 8443, L("quic_cli"), L("tunnel?"));
-    a.label("quic_cli");
-    a.op(LD_B_IND, link + 8);
-    a.op(AND, 0xc0);
-    a.jump(JEQ, 0xc0, L("keep"), Next); // QUIC, while the connection is being made
-    a.jump(JEQ, 0, L("tunnel?"), L("sample")); // Not QUIC at all
-    a.label("tunnel?");
     a.op(LD_H_IND, link + 4);
-    a.jump(JGT, 11, Next, L("sample")); // Short UDP (< 4 payload bytes) cannot be WireGuard/OpenVPN; still sample peer
+    a.jump(JGT, 11, Next, L("sample")); // Short UDP (< 4 payload bytes) cannot be QUIC/WireGuard/OpenVPN; still sample peer
+    // QUIC Initial (v1: 0xc? + version 1, v2: 0xd? + version 0x6b3343cf) on any port.
+    a.op(LD_B_IND, link + 8);
+    a.op(AND, 0xf0);
+    a.jump(JEQ, 0xc0, L("quic_v1"), Next);
+    a.jump(JEQ, 0xd0, L("quic_v2"), L("tunnel?"));
+    a.label("quic_v1");
+    a.op(LD_W_IND, link + 9);
+    a.jump(JEQ, 0x0000_0001, L("keep"), L("sample"));
+    a.label("quic_v2");
+    a.op(LD_W_IND, link + 9);
+    a.jump(JEQ, 0x6b33_43cf, L("keep"), L("sample"));
+    a.label("tunnel?");
     a.op(LD_W_IND, link + 8);
     a.jump(JEQ, 0x0100_0000, L("little"), Next); // WireGuard asks
     a.jump(JEQ, 0x0200_0000, L("little"), Next); // and answers
@@ -432,14 +434,19 @@ mod tests {
             assert!(keeps(&udp(v6, 50000, 443, &[0xc3, 0, 0, 0, 1])));
             assert!(keeps(&udp(v6, 50000, 853, &[0xc3, 0, 0, 0, 1])));
             assert!(keeps(&udp(v6, 50000, 8443, &[0xc3, 0, 0, 0, 1])));
-            assert!(keeps(&udp(v6, 853, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 8443, 50000, &[0xd1, 0x6b])));
+            assert!(keeps(&udp(v6, 50000, 55555, &[0xc3, 0, 0, 0, 1])), "QUIC v1 on any port");
+            assert!(keeps(&udp(v6, 50000, 55555, &[0xd1, 0x6b, 0x33, 0x43, 0xcf])), "QUIC v2 on any port");
+            assert!(keeps(&udp(v6, 853, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 8443, 50000, &[0xd1, 0x6b, 0x33, 0x43, 0xcf])));
+            assert!(!keeps(&udp(v6, 50000, 55555, &[0xc3, 9, 9, 9, 9])), "non-QUIC 0xc3 drops");
             assert!(keeps(&tcp(v6, 50000, 80, 1, PUSH, b"user=a&password=secret")));
             assert!(!keeps(&tcp(v6, 50000, 80, 1, ACK, b"bulk upload without push")));
 
             assert!(keeps(&tcp(v6, 443, 50000, 1, 0x12, b"")) && !keeps(&tcp(v6, 50000, 443, 1, 0x02, b"")));
             assert!(keeps(&tcp(v6, 50000, 443, 1, 0x02, &hello))); // Sent along with the question
+            assert!(keeps(&tcp(v6, 50000, 9999, 1, PUSH, &[0x16, 3, 1, 0, 10])), "split TLS header on any port");
+            assert!(keeps(&tcp(v6, 50000, 9999, 1, PUSH, &[0x16, 3, 1, 0, 10, 99, 99, 99])), "multi-record ClientHello continuation on any port");
             assert!(keeps(&tcp(v6, 443, 50000, 1, ACK, &[0x15, 3, 3, 0, 2, 2, 40])) && !keeps(&tcp(v6, 443, 50000, 1, PUSH, &[0x15, 3, 3, 0, 26, 2, 40])));
-            assert!(keeps(&udp(v6, 443, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 443, 50000, &[0xd1, 0x6b])));
+            assert!(keeps(&udp(v6, 443, 50000, &[0xc1, 0, 0, 0, 1])) && keeps(&udp(v6, 443, 50000, &[0xd1, 0x6b, 0x33, 0x43, 0xcf])));
             assert!(!keeps(&udp(v6, 443, 50000, &[0xe1, 0, 0, 0, 1])) && !keeps(&udp(v6, 443, 50000, &[0x41, 0, 0, 0, 1])));
 
             assert!(!keeps(&tcp(v6, 50000, 443, 1, ACK, b"")));

@@ -649,16 +649,18 @@ impl Analysis {
                 return;
             }
         }
-        if p.content.starts_with(&[0x16]) && p.content.get(5) == Some(&1) {
+        let starts_client_hello = p.content.starts_with(&[0x16, 0x03])
+            && p.content.get(2).is_some_and(|&v| v <= 4)
+            && (p.content.len() < 6 || p.content[5] == 1);
+        if starts_client_hello && !self.hellos.contains_key(&key) {
+            Self::make_room(&mut self.hellos, &self.own);
+            let mut pieces = quic::Assembly::default();
+            let early = self.strays.iter().filter(|s| s.key == key);
+            pieces.add(early.map(|s| (u64::from(s.sequence.wrapping_sub(p.sequence)), s.bytes.clone())).collect());
+            self.strays.retain(|s| s.key != key);
+            self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, pieces, named: false });
+        } else if starts_client_hello && self.hellos.get(&key).is_some_and(|w| w.sequence == p.sequence) {
             // The same beginning sent again takes nothing away from what has come since.
-            if self.hellos.get(&key).is_none_or(|w| w.sequence != p.sequence) {
-                Self::make_room(&mut self.hellos, &self.own);
-                let mut pieces = quic::Assembly::default();
-                let early = self.strays.iter().filter(|s| s.key == key);
-                pieces.add(early.map(|s| (u64::from(s.sequence.wrapping_sub(p.sequence)), s.bytes.clone())).collect());
-                self.strays.retain(|s| s.key != key);
-                self.hellos.insert(key, Waiting { since: time, sequence: p.sequence, pieces, named: false });
-            }
         } else if !self.hellos.contains_key(&key) {
             if tls::PORTS.contains(&p.to.port()) && !p.content.is_empty() {
                 self.strays.truncate(MOST_STRAYS - 1);
@@ -1464,5 +1466,28 @@ mod tests {
         let v6_hbh = ip(true, 0, &[hop_by_hop.as_slice(), &inner_tcp[40..]].concat(), false);
         let hbh_lines = lines(&[v6_hbh]);
         assert!(hbh_lines.iter().any(|l| l == "name\ttcp\tfd00::2\t50000\t2a00::9\t443\thbh.example\ttls"), "{hbh_lines:?}");
+
+        // Multi-record split TLS ClientHello on a non-standard port (9999) still yields SNI.
+        let full_msg = &client_hello("split-rec.example", 0)[5..];
+        let rec1 = [&[0x16u8, 3, 1], &((20u16).to_be_bytes())[..], &full_msg[..20]].concat();
+        let rec2 = [&[0x16u8, 3, 1], &(((full_msg.len() - 20) as u16).to_be_bytes())[..], &full_msg[20..]].concat();
+        let split_lines = lines(&[
+            tcp(false, 50000, 9999, 10, PUSH, &rec1),
+            tcp(false, 50000, 9999, 10 + rec1.len() as u32, PUSH, &rec2),
+        ]);
+        assert!(split_lines.iter().any(|l| l == "name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t9999\tsplit-rec.example\ttls"), "{split_lines:?}");
+
+        // Tiny 4-byte split TLS record header on port 4443 still yields SNI.
+        let raw_hello = client_hello("tiny-hdr.example", 0);
+        let tiny_lines = lines(&[
+            tcp(false, 50000, 4443, 1, PUSH, &raw_hello[..4]),
+            tcp(false, 50000, 4443, 5, PUSH, &raw_hello[4..]),
+        ]);
+        assert!(tiny_lines.iter().any(|l| l == "name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t4443\ttiny-hdr.example\ttls"), "{tiny_lines:?}");
+
+        // QUIC Initial on a non-standard port (4443) still yields SNI.
+        let q_hello = &client_hello("alt-quic.example", 0)[5..];
+        let q_lines = lines(&[udp(false, 50000, 4443, &seal(&[2; 8], 0, &crypto(0, q_hello)))]);
+        assert!(q_lines.iter().any(|l| l == "name\tudp\t10.0.0.2\t50000\t9.9.9.9\t4443\talt-quic.example\tquic"), "{q_lines:?}");
     }
 }

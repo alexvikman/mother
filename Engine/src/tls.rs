@@ -3,9 +3,9 @@
 use crate::packet::{be16, be32};
 use sha2::{Digest, Sha256};
 
-/// Where encryption begins with the first byte: web, mail, names, push notifications and what runs servers.
+/// Where encryption begins with the first byte: web, mail, names, push notifications, MQTT and alternate HTTPS ports.
 /// Only here is the end of a hello that did not fit in one packet looked for, as it looks like anything else.
-pub const PORTS: [u16; 10] = [443, 465, 636, 853, 993, 995, 5223, 6443, 8443, 9443];
+pub const PORTS: [u16; 17] = [443, 465, 636, 853, 993, 995, 2053, 2083, 2087, 2096, 4443, 5223, 6443, 8080, 8443, 8883, 9443];
 
 /// What the app asked for.
 #[derive(Debug, PartialEq)]
