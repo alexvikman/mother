@@ -1005,15 +1005,20 @@ fn verify_docker_expectations(lines: &[String], byte_drop_pct: f64, failures: &m
         ("TLS split/MTU ClientHello (split.mother.test)", |l| l.starts_with("name\ttcp\t") && l.contains("\tsplit.mother.test\ttls")),
         ("QUIC HTTP/3 SNI (quic.mother.test)", |l| l.starts_with("name\tudp\t") && l.contains("\tquic.mother.test\tquic")),
         ("Alt-port QUIC HTTP/3 SNI on 8443 (alt-quic.mother.test)", |l| l.starts_with("name\tudp\t") && l.contains("\t8443\talt-quic.mother.test\tquic")),
+        ("Non-standard-port QUIC HTTP/3 SNI on 4443 (any-quic.mother.test)", |l| l.starts_with("name\tudp\t") && l.contains("\t4443\tany-quic.mother.test\tquic")),
         ("TLS fatal Alert (handshake failure)", |l| l.starts_with("alert\ttcp\t")),
         ("HTTP Host header (plain.mother.test)", |l| l.starts_with("name\ttcp\t") && l.contains("\tplain.mother.test\thttp")),
         ("HTTP split POST Host (post.mother.test)", |l| l.starts_with("name\ttcp\t") && l.contains("\tpost.mother.test\thttp")),
+        ("HTTP split GET Host (splitget.mother.test)", |l| l.starts_with("name\ttcp\t") && l.contains("\tsplitget.mother.test\thttp")),
+        ("HTTP CONNECT proxy Host (tunnel.mother.test)", |l| l.starts_with("name\ttcp\t") && l.contains("\t3128\ttunnel.mother.test\thttp")),
         ("HTTP cleartext password", |l| l.starts_with("password\ttcp\t") && l.ends_with("\tHTTP")),
         ("HTTP 404/503 error (weberror)", |l| l.starts_with("weberror\ttcp\t") && (l.ends_with("\t404") || l.ends_with("\t503"))),
-        ("FTP cleartext PASS password", |l| l.starts_with("password\ttcp\t") && l.ends_with("\tFTP")),
+        ("FTP cleartext PASS password (port 21)", |l| l.starts_with("password\ttcp\t") && l.contains("\t21\tFTP")),
+        ("FTP cleartext PASS password (alt port 2121)", |l| l.starts_with("password\ttcp\t") && l.contains("\t2121\tFTP")),
         ("SMTP cleartext AUTH PLAIN password", |l| l.starts_with("password\ttcp\t") && l.ends_with("\tSMTP")),
         ("DNS ok answer (web.mother.test)", |l| l.starts_with("dns\t") && l.contains("\tok\t") && l.contains("\tweb.mother.test\t")),
         ("DNS NXDOMAIN (missing.mother.test)", |l| l.starts_with("dns\t") && l.contains("\tmissing\t") && l.contains("\tmissing.mother.test\t")),
+        ("DNS over TCP (tcp-dns.mother.test)", |l| l.starts_with("dns\t") && l.contains("\ttcp-dns.mother.test\t")),
         ("SSH protocol detection", |l| l.starts_with("speaks\ttcp\t") && l.ends_with("\tssh")),
         ("SSH cipher agreement (modern)", |l| l.starts_with("shell\ttcp\t") && l.ends_with('\t')),
         ("SSH weak crypto detection (legacy)", |l| l.starts_with("shell\ttcp\t") && !l.ends_with('\t')),
@@ -1064,18 +1069,7 @@ fn verify_docker_expectations(lines: &[String], byte_drop_pct: f64, failures: &m
 // ============================================================================
 
 fn dispatch_frame(analysis: &mut Analysis, link: usize, interface: &str, frame: &[u8], wire_len: usize, time: f64) {
-    let Some(packet) = frame.get(link..) else { return };
-    if link != 14 {
-        analysis.take_on(interface, packet, time);
-    } else if frame.len() >= 14 {
-        let dst: [u8; 6] = frame[0..6].try_into().expect("six bytes");
-        let src: [u8; 6] = frame[6..12].try_into().expect("six bytes");
-        match [frame[12], frame[13]] {
-            [0x08, 0x00] | [0x86, 0xdd] => analysis.take_from_on(interface, src, packet, time),
-            [0x08, 0x06] => analysis.arp(packet, time),
-            eth => analysis.l2(interface, dst, u16::from_be_bytes(eth), wire_len, time),
-        }
-    }
+    crate::capture::dispatch_frame(analysis, link, interface, frame, wire_len, time);
 }
 
 fn wrap_eth(src: [u8; 6], dst: [u8; 6], ip_pkt: &[u8]) -> Vec<u8> {

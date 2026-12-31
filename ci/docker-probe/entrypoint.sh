@@ -29,7 +29,7 @@ EOF
       -out /run/probe-certs/server.crt \
       -days 1 \
       -subj "/CN=web.mother.test" \
-      -addext "subjectAltName=DNS:web.mother.test,DNS:split.mother.test,DNS:quic.mother.test,DNS:alt-quic.mother.test" \
+      -addext "subjectAltName=DNS:web.mother.test,DNS:split.mother.test,DNS:quic.mother.test,DNS:alt-quic.mother.test,DNS:any-quic.mother.test" \
       >/dev/null 2>&1
     # 2 MiB deterministic bulk file so HTTPS download tests BPF bulk-payload shedding.
     dd if=/dev/urandom of=/srv/www/bulk.bin bs=65536 count=32 status=none
@@ -56,7 +56,7 @@ EOF
     }
 }
 
-:443, :8443 {
+:443, :4443, :8443 {
     tls /run/probe-certs/server.crt /run/probe-certs/server.key
     handle /bulk {
         root * /srv/www
@@ -142,10 +142,14 @@ EOF
     mariadbd --user=mysql --datadir=/tmp/mysqldata --bind-address=0.0.0.0 --port=3306 --skip-networking=0 --skip-grant-tables &
     PIDS="${PIDS} $!"
 
-    # 5. Lightweight FTP (21) and SMTP (587) cleartext listeners so real PASS / AUTH PLAIN flow on wire.
+    # 5. Lightweight FTP (21, 2121), SMTP (587) and HTTP proxy CONNECT (3128) listeners.
     (while true; do printf '220 mother-ftp ready\r\n331 ok\r\n230 ok\r\n' | nc -l -p 21 -w 2 >/dev/null 2>&1 || true; done) &
     PIDS="${PIDS} $!"
+    (while true; do printf '220 mother-alt-ftp ready\r\n331 ok\r\n230 ok\r\n' | nc -l -p 2121 -w 2 >/dev/null 2>&1 || true; done) &
+    PIDS="${PIDS} $!"
     (while true; do printf '220 mother-smtp ready\r\n250 ok\r\n235 ok\r\n' | nc -l -p 587 -w 2 >/dev/null 2>&1 || true; done) &
+    PIDS="${PIDS} $!"
+    (while true; do printf 'HTTP/1.1 200 Connection Established\r\n\r\n' | nc -l -p 3128 -w 2 >/dev/null 2>&1 || true; done) &
     PIDS="${PIDS} $!"
 
     # shellcheck disable=SC2064
@@ -177,9 +181,10 @@ EOF
     }
     trap stop_capture EXIT
 
-    echo "[client] 1. DNS queries (OK + NXDOMAIN)"
+    echo "[client] 1. DNS queries (UDP + TCP, OK + NXDOMAIN)"
     dig +time=2 +tries=1 "@${DNS_IP}" web.mother.test A >/dev/null || true
     dig +time=2 +tries=1 "@${DNS_IP}" missing.mother.test A >/dev/null || true
+    dig +tcp +time=2 +tries=1 "@${DNS_IP}" tcp-dns.mother.test A >/dev/null || true
 
     echo "[client] 2. HTTPS TLS 1.3 (web.mother.test) + 2 MiB bulk download"
     curl -ksS --resolve "web.mother.test:443:${WEB_IP}" https://web.mother.test/ >/dev/null
@@ -197,9 +202,10 @@ EOF
     tc qdisc del dev eth0 root 2>/dev/null || true
     ip link set dev eth0 mtu 1500 2>/dev/null || true
 
-    echo "[client] 4. Real HTTP/3 QUIC handshakes (443 + alt port 8443) + TLS fatal alert"
+    echo "[client] 4. Real HTTP/3 QUIC handshakes (443 + 8443 + non-standard 4443) + TLS fatal alert"
     printf 'Q' | openssl s_client -quic -alpn h3 -servername quic.mother.test -connect "${WEB_IP}:443" >/dev/null 2>&1 || true
     printf 'Q' | openssl s_client -quic -alpn h3 -servername alt-quic.mother.test -connect "${WEB_IP}:8443" >/dev/null 2>&1 || true
+    printf 'Q' | openssl s_client -quic -alpn h3 -servername any-quic.mother.test -connect "${WEB_IP}:4443" >/dev/null 2>&1 || true
     # Force an incompatible TLS 1.2 RSA-only cipher against Caddy's ECDSA cert to trigger a real fatal Alert (40).
     printf 'Q' | openssl s_client -tls1_2 -cipher AES128-SHA -servername alert.mother.test -connect "${WEB_IP}:443" >/dev/null 2>&1 || true
 
@@ -215,12 +221,36 @@ EOF
       cat <&3 >/dev/null 2>&1 || true
       exec 3>&-
     ) || true
+    # Split-segment HTTP GET with Host + Basic Auth in segment 2, plus HTTP CONNECT + Proxy-Authorization.
+    (
+      exec 3<>"/dev/tcp/${WEB_IP}/80"
+      printf 'GET / HTTP/1.1\r\nUser-Agent: probe\r\n' >&3
+      sleep 0.1
+      printf 'Host: splitget.mother.test\r\nAuthorization: Basic c2VjcmV0\r\nConnection: close\r\n\r\n' >&3
+      cat <&3 >/dev/null 2>&1 || true
+      exec 3>&-
+    ) || true
+    (
+      exec 3<>"/dev/tcp/${SVC_IP}/3128"
+      printf 'CONNECT tunnel.mother.test:443 HTTP/1.1\r\nHost: tunnel.mother.test:443\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n' >&3
+      cat <&3 >/dev/null 2>&1 || true
+      exec 3>&-
+    ) || true
     curl -sS --resolve "plain.mother.test:80:${WEB_IP}" http://plain.mother.test/missing >/dev/null || true
     curl -sS --resolve "plain.mother.test:80:${WEB_IP}" http://plain.mother.test/down >/dev/null || true
 
-    echo "[client] 5b. FTP cleartext PASS + SMTP cleartext AUTH PLAIN"
+    echo "[client] 5b. FTP cleartext PASS (21 + alt 2121) + SMTP cleartext AUTH PLAIN"
     (
       exec 3<>"/dev/tcp/${SVC_IP}/21"
+      printf 'USER probe\r\n' >&3
+      sleep 0.1
+      printf 'PASS %s\r\n' "${LAB_PASS}" >&3
+      sleep 0.1
+      printf 'QUIT\r\n' >&3
+      exec 3>&-
+    ) || true
+    (
+      exec 3<>"/dev/tcp/${SVC_IP}/2121"
       printf 'USER probe\r\n' >&3
       sleep 0.1
       printf 'PASS %s\r\n' "${LAB_PASS}" >&3

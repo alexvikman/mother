@@ -119,8 +119,8 @@ pub struct Analysis {
     raw_protos: HashMap<(String, IpAddr, u8), RawProto>,
     /// Unusual L2 EtherTypes by interface, EtherType and destination MAC.
     l2_flows: HashMap<(String, u16, [u8; 6]), L2Flow>,
-    /// Recent HTTP POST/PUT/PATCH requests whose body may arrive in the next TCP segment.
-    http_posts: HashMap<(SocketAddr, SocketAddr), f64>,
+    /// Recent HTTP requests whose headers or body may arrive in a following TCP segment.
+    http_requests: HashMap<(SocketAddr, SocketAddr), f64>,
     /// What has been said about a connection, so that it is not said over and over.
     said: HashMap<(SocketAddr, SocketAddr, &'static str), f64>,
     devices: HashMap<[u8; 4], Holder>,
@@ -263,7 +263,7 @@ impl Analysis {
         self.icmp.retain(|_, f| time - f.since < 60.0);
         self.raw_protos.retain(|_, r| time - r.since < 60.0);
         self.l2_flows.retain(|_, l| time - l.since < 60.0);
-        self.http_posts.retain(|_, since| time - *since < HELLO_PATIENCE);
+        self.http_requests.retain(|_, since| time - *since < HELLO_PATIENCE);
         let silent: Vec<_> = self.tunnels.iter().filter(|(_, since)| time - **since >= TUNNEL_PATIENCE).map(|(k, _)| *k).collect();
         for key in silent {
             self.tunnels.remove(&key);
@@ -418,7 +418,9 @@ impl Analysis {
             entry.packets = entry.packets.saturating_add(1);
             entry.bytes = entry.bytes.saturating_add(payload as u64);
             entry.max_payload = entry.max_payload.max(payload);
-            let unusual = if is_echo {
+            let unusual = if ip.is_fragmented {
+                true
+            } else if is_echo {
                 entry.max_payload > 128 || (entry.max_payload > 64 && entry.packets >= 10) || (entry.packets >= 30 && entry.bytes >= 8192)
             } else {
                 entry.packets >= 3 || payload > 32
@@ -620,23 +622,23 @@ impl Analysis {
             }
             return;
         }
-        if p.content.get(..4).is_some_and(|start| protocols::HTTP_METHODS.iter().any(|m| start == *m)) {
+        if protocols::is_http_request(p.content) {
             if let Some(host) = http_host(p.content) {
                 let (local, remote) = self.local_remote(p.from, p.to);
                 self.line("name", p.transport, local, remote, &[&host, "http"]);
             }
             if self.is_asking(p) {
                 if protocols::http_has_password(p.content) {
-                    self.http_posts.remove(&(p.from, p.to));
+                    self.http_requests.remove(&(p.from, p.to));
                     self.say(p, "password", "HTTP", time);
-                } else if matches!(p.content.get(..4), Some(b"POST" | b"PUT " | b"PATC")) {
-                    Self::bound_map(&mut self.http_posts, MOST_WAITING, time, HELLO_PATIENCE, |&since| since);
-                    self.http_posts.insert((p.from, p.to), time);
+                } else if !p.content.windows(4).any(|w| w == b"\r\n\r\n") || matches!(p.content.get(..4), Some(b"POST" | b"PUT " | b"PATC")) {
+                    Self::bound_map(&mut self.http_requests, MOST_WAITING, time, HELLO_PATIENCE, |&since| since);
+                    self.http_requests.insert((p.from, p.to), time);
                 }
             }
             return;
         }
-        if self.http_posts.get(&(p.from, p.to)).is_some_and(|&since| time - since < HELLO_PATIENCE) {
+        if self.http_requests.get(&(p.from, p.to)).is_some_and(|&since| time - since < HELLO_PATIENCE) {
             if let Some(host) = http_host_line(p.content) {
                 let (local, remote) = self.local_remote(p.from, p.to);
                 if self.note(local, remote, "http-host", time) {
@@ -644,7 +646,7 @@ impl Analysis {
                 }
             }
             if self.is_asking(p) && (protocols::http_has_password(p.content) || protocols::body_has_password(p.content)) {
-                self.http_posts.remove(&(p.from, p.to));
+                self.http_requests.remove(&(p.from, p.to));
                 self.say(p, "password", "HTTP", time);
                 return;
             }
@@ -1489,5 +1491,32 @@ mod tests {
         let q_hello = &client_hello("alt-quic.example", 0)[5..];
         let q_lines = lines(&[udp(false, 50000, 4443, &seal(&[2; 8], 0, &crypto(0, q_hello)))]);
         assert!(q_lines.iter().any(|l| l == "name\tudp\t10.0.0.2\t50000\t9.9.9.9\t4443\talt-quic.example\tquic"), "{q_lines:?}");
+
+        // Fragmented IPv4 ICMP Echo (MF=1 with only 16B payload in frag 1) still triggers immediately.
+        let mut frag_icmp = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 1][..], &[0x58; 16]].concat(), false);
+        frag_icmp[6] = 0x20; // MF=1, offset=0
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        a.take_on("en0", &frag_icmp, 1.0);
+        assert_eq!(a.lines, ["icmp\t9.9.9.9\t1\t16\t16\ten0"]);
+
+        // Split HTTP GET with Host + Basic Auth in segment 2 is detected.
+        let split_get = lines(&[
+            tcp(false, 50000, 80, 1, PUSH, b"GET / HTTP/1.1\r\nUser-Agent: test\r\n"),
+            tcp(false, 50000, 80, 35, PUSH, b"Host: splitget.example\r\nAuthorization: Basic c2VjcmV0\r\n\r\n"),
+        ]);
+        assert!(split_get.contains(&"name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t80\tsplitget.example\thttp".into()), "{split_get:?}");
+        assert!(split_get.contains(&"password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t80\tHTTP".into()), "{split_get:?}");
+
+        // HTTP CONNECT proxy tunnel + Proxy-Authorization: Basic is detected.
+        let connect = lines(&[tcp(false, 50000, 3128, 1, PUSH, b"CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n")]);
+        assert!(connect.contains(&"name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t3128\ttunnel.example\thttp".into()), "{connect:?}");
+        assert!(connect.contains(&"password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t3128\tHTTP".into()), "{connect:?}");
+
+        // HTTP POST with spaced JSON password and non-standard port FTP PASS are detected.
+        let spaced = lines(&[tcp(false, 50000, 80, 1, PUSH, b"POST / HTTP/1.1\r\nHost: sp.example\r\n\r\n{\"password\" : \"secret\"}")]);
+        assert!(spaced.contains(&"password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t80\tHTTP".into()), "{spaced:?}");
+        let alt_ftp = lines(&[tcp(false, 50000, 2121, 1, PUSH, b"PASS hunter2\r\n")]);
+        assert_eq!(alt_ftp, ["password\ttcp\t10.0.0.2\t50000\t9.9.9.9\t2121\tFTP"]);
     }
 }

@@ -318,7 +318,7 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
 }
 
 /// Routes one captured link-layer frame into `Analysis`, unwrapping a single 802.1Q VLAN tag on Ethernet.
-fn dispatch_frame(analysis: &mut Analysis, link: usize, interface: &str, frame: &[u8], wire_len: usize, time: f64) {
+pub(crate) fn dispatch_frame(analysis: &mut Analysis, link: usize, interface: &str, frame: &[u8], wire_len: usize, time: f64) {
     let Some(packet) = frame.get(link..) else { return };
     if link != 14 {
         analysis.take_on(interface, packet, time);

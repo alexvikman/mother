@@ -259,9 +259,16 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(AND, 0xff00_ffff);
     a.jump(JEQ, 0x2a00_0d0a, L("redis"), Next); // "*2\r\n"
     a.op(AND, 0xff);
-    a.jump(JEQ, 0, Next, L("mqtt?"));
+    a.jump(JEQ, 0, Next, L("text_auth?"));
     a.op(LD_B_IND, link + 4);
-    a.jump(JEQ, 10, L("little"), L("mqtt?")); // The greeting of MySQL
+    a.jump(JEQ, 10, L("little"), L("text_auth?")); // The greeting of MySQL
+    a.label("text_auth?");
+    // Cleartext FTP/SMTP/POP3 auth commands on non-standard ports (e.g. 2121, 2525).
+    a.op(LD_W_IND, link);
+    a.op(AND, 0xdfdf_dfdf);
+    for word in [b"PASS", b"AUTH", b"USER"] {
+        a.jump(JEQ, u32::from_be_bytes(*word), L("little"), Next);
+    }
     a.label("mqtt?");
     a.op(LD_B_IND, link);
     a.jump(JEQ, 0x10, Next, L("http_body?"));
@@ -270,11 +277,14 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
         a.jump(JEQ, u32::from_be_bytes(*b"MQTT"), L("little"), Next);
     }
     a.label("http_body?");
-    // Split HTTP POST bodies on port 80 arrive in a pushed continuation segment without an HTTP method prefix.
+    // Split HTTP headers or POST bodies on common HTTP/proxy ports arrive in a pushed continuation segment.
     a.op(LD_MEM, 0);
     a.jump(JSET, 0x08, Next, L("drop"));
     a.op(LD_MEM, 1);
-    a.jump(JEQ, 80, L("little"), L("drop"));
+    for port in [80, 3128, 8000, 8080] {
+        a.jump(JEQ, port, L("little"), Next);
+    }
+    a.op(RET, 0);
     a.label("answer");
     a.op(LD_B_IND, link + 9);
     a.jump(JEQ, u32::from(b'4'), L("little"), Next);

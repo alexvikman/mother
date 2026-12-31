@@ -130,7 +130,13 @@ pub fn mqtt_connect(b: &[u8]) -> Option<bool> {
     (name == b"MQTT" || name == b"MQIsdp").then_some(flags & 0x40 != 0)
 }
 
-pub const HTTP_METHODS: [&[u8; 4]; 7] = [b"GET ", b"POST", b"HEAD", b"PUT ", b"DELE", b"PATC", b"OPTI"];
+pub const HTTP_METHODS: [&[u8; 4]; 8] = [b"GET ", b"POST", b"HEAD", b"PUT ", b"DELE", b"PATC", b"OPTI", b"CONN"];
+
+/// Whether a TCP payload begins with a valid HTTP request line method.
+pub fn is_http_request(b: &[u8]) -> bool {
+    const FULL: [&[u8]; 8] = [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"PATCH ", b"OPTIONS ", b"CONNECT "];
+    FULL.iter().any(|m| b.starts_with(m))
+}
 
 fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -144,7 +150,11 @@ pub fn body_has_password(raw_body: &[u8]) -> bool {
     let body = raw_body[..raw_body.len().min(4096)].to_ascii_lowercase();
     const FIELDS: [&[u8]; 4] = [b"password", b"passwd", b"pwd", b"pass"];
     let form = body.split(|&c| c == b'&').any(|part| FIELDS.iter().any(|f| part.strip_prefix(*f).is_some_and(|v| v.len() > 1 && v[0] == b'=')));
-    let json = [b"\"password\":".as_slice(), b"\"passwd\":", b"\"pwd\":"].iter().any(|f| body.windows(f.len()).any(|w| w == *f));
+    let json = [b"\"password\"".as_slice(), b"\"passwd\"", b"\"pwd\""].iter().any(|key| {
+        body.windows(key.len()).enumerate().any(|(i, w)| {
+            w == *key && body[i + key.len()..].iter().find(|&&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')) == Some(&b':')
+        })
+    });
     form || json
 }
 
@@ -178,7 +188,7 @@ pub enum Line {
 
 /// What an app says to a server for files or mail. Nothing can be read once the connection is encrypted.
 pub fn text_line(port: u16, b: &[u8]) -> Line {
-    if !matches!(port, 21 | 25 | 110 | 143 | 587) || b.is_empty() {
+    if b.is_empty() {
         return Line::Other;
     }
     let text = b[..b.len().min(64)].to_ascii_uppercase();
@@ -189,6 +199,18 @@ pub fn text_line(port: u16, b: &[u8]) -> Line {
         110 if text.starts_with(b"PASS ") || text.starts_with(b"AUTH PLAIN") => Line::Password("POP3"),
         143 if second == b"LOGIN" || second == b"AUTHENTICATE" && text.windows(6).any(|w| w == b" PLAIN") => Line::Password("IMAP"),
         25 | 587 if text.starts_with(b"AUTH PLAIN") || text.starts_with(b"AUTH LOGIN") => Line::Password("SMTP"),
+        // On non-standard ports (e.g. FTP on 2121 or SMTP on 2525), require a line terminator to avoid binary false matches.
+        _ if b[..b.len().min(256)].contains(&b'\n') => {
+            if text.starts_with(b"USER ANONYMOUS") || text.starts_with(b"USER FTP\r") {
+                Line::Anonymous
+            } else if text.starts_with(b"PASS ") && b.len() > 6 {
+                Line::Password("FTP")
+            } else if text.starts_with(b"AUTH PLAIN") || text.starts_with(b"AUTH LOGIN") {
+                Line::Password("SMTP")
+            } else {
+                Line::Other
+            }
+        }
         _ => Line::Other,
     }
 }
