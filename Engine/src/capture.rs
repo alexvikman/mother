@@ -294,18 +294,7 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
             }
             let time = start.elapsed().as_secs_f64();
             records(&buffer[..length as usize], |frame, wire_len| {
-                let Some(packet) = frame.get(source.link..) else { return };
-                if source.link != 14 {
-                    analysis.take_on(&source.interface, packet, time);
-                } else {
-                    let dst: [u8; 6] = frame[0..6].try_into().expect("six bytes");
-                    let src: [u8; 6] = frame[6..12].try_into().expect("six bytes");
-                    match [frame[12], frame[13]] {
-                        [0x08, 0x00] | [0x86, 0xdd] => analysis.take_from_on(&source.interface, src, packet, time),
-                        [0x08, 0x06] => analysis.arp(packet, time),
-                        eth => analysis.l2(&source.interface, dst, u16::from_be_bytes(eth), wire_len, time),
-                    }
-                }
+                dispatch_frame(&mut analysis, source.link, &source.interface, frame, wire_len, time);
             });
         }
         // A VPN that is turned off takes its interface with it. The device can be used again.
@@ -325,6 +314,28 @@ fn run(mut sources: Vec<Source>, mut spares: Vec<OwnedFd>, mut unknown: Vec<Stri
             out.flush()?;
             analysis.lines.clear();
         }
+    }
+}
+
+/// Routes one captured link-layer frame into `Analysis`, unwrapping a single 802.1Q VLAN tag on Ethernet.
+fn dispatch_frame(analysis: &mut Analysis, link: usize, interface: &str, frame: &[u8], wire_len: usize, time: f64) {
+    let Some(packet) = frame.get(link..) else { return };
+    if link != 14 {
+        analysis.take_on(interface, packet, time);
+        return;
+    }
+    let dst: [u8; 6] = frame[0..6].try_into().expect("six bytes");
+    let src: [u8; 6] = frame[6..12].try_into().expect("six bytes");
+    let (eth, payload) = if frame[12] == 0x81 && frame[13] == 0x00 {
+        let (Some(inner), Some(rest)) = (frame.get(16..18), frame.get(18..)) else { return };
+        ([inner[0], inner[1]], rest)
+    } else {
+        ([frame[12], frame[13]], packet)
+    };
+    match eth {
+        [0x08, 0x00] | [0x86, 0xdd] => analysis.take_from_on(interface, src, payload, time),
+        [0x08, 0x06] => analysis.arp(payload, time),
+        eth => analysis.l2(interface, dst, u16::from_be_bytes(eth), wire_len, time),
     }
 }
 
@@ -632,5 +643,15 @@ mod tests {
         assert!(changed);
         assert_eq!(sources.len(), SPARES);
         assert!(spares.is_empty());
+    }
+
+    #[test]
+    fn dispatches_vlan_tagged_ethernet_frames() {
+        use crate::testing::{PUSH, client_hello, tcp};
+        let mut a = Analysis::default();
+        let hello = tcp(false, 50000, 443, 1, PUSH, &client_hello("vlan-inner.example", 0));
+        let frame = [&[0xaa; 6][..], &[0xbb; 6], &[0x81, 0x00, 0x00, 0x2a], &[0x08, 0x00], &hello].concat();
+        dispatch_frame(&mut a, 14, "en0", &frame, frame.len(), 1.0);
+        assert!(a.lines.iter().any(|l| l == "name\ttcp\t10.0.0.2\t50000\t9.9.9.9\t443\tvlan-inner.example\ttls"), "{:?}", a.lines);
     }
 }

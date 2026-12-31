@@ -98,6 +98,9 @@ import Testing
         #expect(has(check("/Users/x/tool", .adHoc, down: 1_000_000, up: 90_000_000), "far more", .medium))
         #expect(has(check(app, .adHoc) { $0.fileExists = false }, "file is gone", .medium))
         #expect(has(check("/Users/x/tool", .adHoc, opened: (0..<10).map { 1000 + Double($0) * 60 }), "steady interval", .medium))
+        #expect(has(check("", .unknown, down: 500, up: 500), "could not be checked", .low))
+        #expect(has(check("", .unknown, down: 50_000, up: 80_000), "could not be checked", .medium))
+        #expect(RawProtocolActivity(ip: "9.9.9.9", proto: 50, packets: 3, bytes: 600).name == "ESP (IPsec)")
         let signs = check("/bin/bash", .apple, port: 4444)
         #expect(signs.map(\.level) == signs.map(\.level).sorted(by: >) && worst(signs) == .high)
     }

@@ -1,6 +1,6 @@
 //! Turns packets into lines of text for the app, one event per line with tabs in between.
 
-use crate::{dns, packet::{IpPacket, Packet, Transport, ip_packet, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
+use crate::{dns, packet::{self, IpPacket, Packet, Transport, ip_packet, parse}, protocols::{self, Line, Step, Vpn}, quic, tls};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
@@ -243,6 +243,9 @@ impl Analysis {
                     Self::bound_map(&mut self.done, MOST_WAITING, time, 30.0, |&since| since);
                     self.done.insert((p.from, p.to), time);
                 }
+                if (p.from.port() == 53 || p.to.port() == 53) && self.dns_tcp(&p, time) {
+                    return;
+                }
                 self.tcp(&p, time);
             }
         }
@@ -388,15 +391,21 @@ impl Analysis {
         }
     }
 
-    /// Tracks ICMP Echo traffic (which can carry hidden data) and unusual IP protocols outside TCP and UDP.
+    /// Tracks ICMP traffic (Echo smuggling or unusual ICMP types) and unusual IP protocols outside TCP and UDP.
     fn other_ip(&mut self, interface: &str, ip: &IpPacket<'_>, time: f64) {
         let (from_here, to_here) = (self.own.contains(&ip.from), self.own.contains(&ip.to));
         if !self.own.is_empty() && from_here == to_here {
             return;
         }
         let remote = if from_here || !to_here { ip.to } else { ip.from };
-        // ICMPv4 Echo (8/0) or ICMPv6 Echo (128/129).
-        if (ip.protocol == 1 && matches!(ip.body.first(), Some(8 | 0))) || (ip.protocol == 58 && matches!(ip.body.first(), Some(128 | 129))) {
+        if ip.protocol == 1 || ip.protocol == 58 {
+            let Some(&kind) = ip.body.first() else { return };
+            let is_echo = (ip.protocol == 1 && matches!(kind, 0 | 8)) || (ip.protocol == 58 && matches!(kind, 128 | 129));
+            let is_routine = (ip.protocol == 1 && matches!(kind, 3 | 4 | 5 | 9 | 10 | 11 | 12))
+                || (ip.protocol == 58 && matches!(kind, 1 | 2 | 3 | 4 | 130 | 131 | 132 | 133 | 134 | 135 | 136 | 137 | 143));
+            if is_routine {
+                return;
+            }
             let payload = ip.body.len().saturating_sub(8);
             let key = (interface.to_owned(), remote);
             if !self.icmp.contains_key(&key) {
@@ -409,16 +418,19 @@ impl Analysis {
             entry.packets = entry.packets.saturating_add(1);
             entry.bytes = entry.bytes.saturating_add(payload as u64);
             entry.max_payload = entry.max_payload.max(payload);
-            let is_large = entry.max_payload > 128;
-            let is_heavy = entry.packets >= 30 && entry.bytes >= 8192;
-            if (is_large || is_heavy) && time - entry.told >= 30.0 {
+            let unusual = if is_echo {
+                entry.max_payload > 128 || (entry.max_payload > 64 && entry.packets >= 10) || (entry.packets >= 30 && entry.bytes >= 8192)
+            } else {
+                entry.packets >= 3 || payload > 32
+            };
+            if unusual && time - entry.told >= 30.0 {
                 entry.told = time;
                 self.lines.push(format!("icmp\t{remote}\t{}\t{}\t{}\t{interface}", entry.packets, entry.bytes, entry.max_payload));
             }
             return;
         }
-        // Ignore routine link/multicast/IPsec protocols (IGMP=2, ICMP=1, IPv6-ICMP=58, HOPOPT=0, ESP=50).
-        if matches!(ip.protocol, 0 | 1 | 2 | 6 | 17 | 50 | 58) {
+        // Ignore routine link/multicast protocols (HOPOPT=0, ICMP=1, IGMP=2, TCP=6, UDP=17, IPv6-ICMP=58).
+        if matches!(ip.protocol, 0 | 1 | 2 | 6 | 17 | 58) {
             return;
         }
         let key = (interface.to_owned(), remote, ip.protocol);
@@ -762,23 +774,52 @@ impl Analysis {
     }
 
     fn dns(&mut self, p: &Packet, time: f64) {
-        // Only what this computer asks. Others could otherwise make up both questions and answers.
-        let Some((id, is_answer)) = dns::number(p.content) else { return };
-        if if is_answer { !self.questions.contains_key(&(p.to, p.from, id)) } else { !self.own.is_empty() && !self.own.contains(&p.from.ip()) } {
-            return;
+        self.dns_message(p.from, p.to, p.content, time);
+    }
+
+    /// Parses one or more RFC 1035 2-byte length-prefixed DNS messages carried over TCP port 53.
+    fn dns_tcp(&mut self, p: &Packet, time: f64) -> bool {
+        let b = p.content;
+        let (mut at, mut parsed) = (0usize, false);
+        for _ in 0..16 {
+            let Some(len) = packet::be16(b, at).map(usize::from) else { break };
+            if len < 12 {
+                break;
+            }
+            let start = at + 2;
+            let end = (start + len).min(b.len());
+            if start >= end {
+                break;
+            }
+            if self.dns_message(p.from, p.to, &b[start..end], time) {
+                parsed = true;
+            }
+            if start + len > b.len() {
+                break;
+            }
+            at = start + len;
         }
-        let Some(m) = dns::parse(p.content) else { return };
+        parsed
+    }
+
+    fn dns_message(&mut self, from: SocketAddr, to: SocketAddr, content: &[u8], time: f64) -> bool {
+        // Only what this computer asks. Others could otherwise make up both questions and answers.
+        let Some((id, is_answer)) = dns::number(content) else { return false };
+        if if is_answer { !self.questions.contains_key(&(to, from, id)) } else { !self.own.is_empty() && !self.own.contains(&from.ip()) } {
+            return false;
+        }
+        let Some(m) = dns::parse(content) else { return false };
         if !m.is_answer {
-            if !self.questions.contains_key(&(p.from, p.to, m.id)) {
+            if !self.questions.contains_key(&(from, to, m.id)) {
                 Self::bound_map(&mut self.questions, MOST_WAITING, time, DNS_PATIENCE, |q| q.since);
             }
             // Asked again: the time counts from the first.
-            self.questions.entry((p.from, p.to, m.id)).or_insert(Question { since: time, name: m.name, kind: m.kind });
-            return;
+            self.questions.entry((from, to, m.id)).or_insert(Question { since: time, name: m.name, kind: m.kind });
+            return true;
         }
-        let Some(q) = self.questions.remove(&(p.to, p.from, m.id)) else { return };
+        let Some(q) = self.questions.remove(&(to, from, m.id)) else { return false };
         if q.name != m.name {
-            return;
+            return false;
         }
         let outcome = match m.code {
             0 => "ok",
@@ -792,7 +833,8 @@ impl Analysis {
             }
             let _ = write!(addresses, "{addr}");
         }
-        self.answer(p.from, outcome, time - q.since, &q, &addresses);
+        self.answer(from, outcome, time - q.since, &q, &addresses);
+        true
     }
 
     fn answer(&mut self, server: SocketAddr, outcome: &str, seconds: f64, q: &Question, addresses: &str) {
@@ -1375,5 +1417,52 @@ mod tests {
         let mut short_tcp = tcp(false, 50000, 443, 1, PUSH, b"hello");
         short_tcp[20 + 12] = 0x40; // TCP data offset = 4 (< 5)
         assert!(crate::packet::parse(&short_tcp).is_none());
+    }
+
+    #[test]
+    fn parses_dns_over_tcp_and_unusual_icmp_and_esp() {
+        // DNS over TCP (RFC 1035 2-byte length prefix).
+        let mut q = dns_answer(9, "tcp-dns.example", 0, &[]);
+        q[2] = 1;
+        let a_msg = dns_answer(9, "tcp-dns.example", 0, &["5.6.7.8".parse().unwrap()]);
+        let frame = |m: &[u8]| [((m.len() as u16).to_be_bytes()).as_slice(), m].concat();
+        let out = lines(&[tcp(false, 50000, 53, 1, PUSH, &frame(&q)), tcp_answer(50000, 53, &frame(&a_msg))]);
+        assert_eq!(out, ["dns\t9.9.9.9\tok\t10.00\tA\ttcp-dns.example\t5.6.7.8"]);
+
+        // Sustained >64B ICMP Echo smuggling (10 packets of 80 bytes) triggers even below 128B.
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        let mid_ping = ip(false, 1, &[&[8, 0, 0, 0, 0, 1, 0, 1][..], &[0x41; 80]].concat(), false);
+        for i in 0..9 {
+            a.take_on("en0", &mid_ping, i as f64);
+        }
+        assert!(a.lines.is_empty());
+        a.take_on("en0", &mid_ping, 9.0);
+        assert_eq!(a.lines, ["icmp\t9.9.9.9\t10\t800\t80\ten0"]);
+
+        // Unusual non-echo ICMPv4 type (Timestamp = 13) triggers after 3 packets.
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        let ts = ip(false, 1, &[&[13, 0, 0, 0, 0, 1, 0, 1][..], &[0; 12]].concat(), false);
+        for i in 0..3 {
+            a.take_on("en0", &ts, i as f64);
+        }
+        assert_eq!(a.lines, ["icmp\t9.9.9.9\t3\t36\t12\ten0"]);
+
+        // Raw IPsec ESP (protocol 50) is reported via rawproto.
+        let mut a = Analysis::default();
+        a.set_own(["10.0.0.2".parse().unwrap()].into());
+        let esp = ip(false, 50, &[0xde; 200], false);
+        for i in 0..3 {
+            a.take_on("en0", &esp, i as f64);
+        }
+        assert_eq!(a.lines, ["rawproto\t9.9.9.9\t50\t3\t600\ten0"]);
+
+        // IPv6 with Hop-by-Hop extension header wrapping TLS ClientHello still yields SNI.
+        let inner_tcp = tcp(true, 50000, 443, 1, PUSH, &client_hello("hbh.example", 0));
+        let hop_by_hop = [6u8, 0, 0, 0, 0, 0, 0, 0]; // Next Header = TCP (6), Hdr Ext Len = 0 (8 bytes)
+        let v6_hbh = ip(true, 0, &[hop_by_hop.as_slice(), &inner_tcp[40..]].concat(), false);
+        let hbh_lines = lines(&[v6_hbh]);
+        assert!(hbh_lines.iter().any(|l| l == "name\ttcp\tfd00::2\t50000\t2a00::9\t443\thbh.example\ttls"), "{hbh_lines:?}");
     }
 }

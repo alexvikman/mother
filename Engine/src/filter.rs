@@ -10,6 +10,7 @@ const SAMPLE: u32 = 96;
 /// Enough to recognise what is spoken.
 const LITTLE: u32 = 512;
 
+const LD_IMM: u16 = 0x00;
 const LD_H_ABS: u16 = 0x28;
 const LD_B_ABS: u16 = 0x30;
 const LD_W_IND: u16 = 0x40;
@@ -19,10 +20,12 @@ const LD_MEM: u16 = 0x60;
 const LDX_IMM: u16 = 0x01;
 const LDX_MSH: u16 = 0xb1; // X = 4 * (byte & 15), the length of an IPv4 header
 const ST: u16 = 0x02;
+const ADD: u16 = 0x04;
 const AND: u16 = 0x54;
 const RSH: u16 = 0x74;
 const ADD_X: u16 = 0x0c;
 const TAX: u16 = 0x07;
+const TXA: u16 = 0x87;
 const JEQ: u16 = 0x15;
 const JGT: u16 = 0x25;
 const JSET: u16 = 0x45;
@@ -79,12 +82,18 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
         a.jump(JEQ, 0x0800, L("v4?"), Next);
         a.jump(JEQ, 0x86dd, L("v6?"), Next);
         a.jump(JEQ, 0x0806, L("arp"), Next);
+        a.jump(JEQ, 0x8100, Next, L("l2_check")); // 802.1Q VLAN: inspect inner EtherType
+        a.op(LD_H_ABS, 16);
+        a.jump(JEQ, 0x0800, L("vlan_v4"), Next);
+        a.jump(JEQ, 0x86dd, L("vlan_v6"), Next);
+        a.jump(JEQ, 0x0806, L("arp"), Next);
+        a.label("l2_check");
         // IEEE 802.3 length frames (<= 1500, e.g. STP/LLC) and routine link-layer protocols are dropped;
         // unusual non-IP/non-ARP EtherTypes are sampled (header only) for inspection.
         a.jump(JGT, 0x05dc, Next, L("l2_drop"));
         for routine in [
             0x8035, // RARP
-            0x8100, // 802.1Q VLAN
+            0x8100, // Nested 802.1Q VLAN
             0x8808, // Ethernet Flow Control (PAUSE)
             0x8809, // Slow Protocols (LACP)
             0x8863, // PPPoE Discovery
@@ -104,26 +113,74 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
         a.op(RET, LITTLE);
         a.label("l2_drop");
         a.op(RET, 0);
+
+        // 802.1Q VLAN-tagged IPv4/IPv6: add 4 bytes to X so all indexed loads below hit the inner transport header.
+        a.label("vlan_v4");
+        a.op(LD_B_ABS, 18);
+        a.op(AND, 0xf0);
+        a.jump(JEQ, 0x40, Next, L("ip_drop"));
+        a.op(LD_H_ABS, 18 + 6);
+        a.jump(JSET, 0x1fff, L("ip_drop"), Next);
+        a.op(LD_H_ABS, 18 + 4);
+        a.op(ST, 4); // M4: IPv4 identification for UDP peer sampling
+        a.op(LDX_MSH, 18);
+        a.op(TXA, 0);
+        a.op(ADD, 4);
+        a.op(TAX, 0);
+        a.op(LD_B_ABS, 18 + 9);
+        a.jump(JEQ, 6, L("tcp"), L("v4_proto"));
+
+        a.label("vlan_v6");
+        a.op(LD_B_ABS, 18);
+        a.op(AND, 0xf0);
+        a.jump(JEQ, 0x60, Next, L("ip_drop"));
+        a.op(LD_IMM, 0);
+        a.op(ST, 4); // M4: no IPv4 ID
+        a.op(LDX_IMM, 44); // 4-byte VLAN tag + 40-byte IPv6 header
+        a.op(LD_B_ABS, 18 + 6);
+        a.jump(JEQ, 6, L("tcp"), L("v6_proto"));
     }
 
     a.label("v4?");
     a.op(LD_B_ABS, link);
     a.op(AND, 0xf0);
-    a.jump(JEQ, 0x40, Next, if link == 14 { L("drop") } else { L("v6?") });
+    a.jump(JEQ, 0x40, Next, if link == 14 { L("ip_drop") } else { L("v6?") });
     a.op(LD_H_ABS, link + 6);
-    a.jump(JSET, 0x1fff, L("drop"), Next); // Later fragments have no ports
+    a.jump(JSET, 0x1fff, L("ip_drop"), Next); // Later fragments have no ports
+    a.op(LD_H_ABS, link + 4);
+    a.op(ST, 4); // M4: IPv4 identification for UDP peer sampling
     a.op(LDX_MSH, link);
     a.op(LD_B_ABS, link + 9);
-    a.jump(JEQ, 6, L("tcp"), L("udp?"));
+    a.jump(JEQ, 6, L("tcp"), Next);
+    a.label("v4_proto");
+    a.jump(JEQ, 17, L("udp"), Next);
+    a.jump(JEQ, 1, L("icmp4"), Next);
+    for routine in [0, 2] {
+        a.jump(JEQ, routine, L("ip_drop"), Next); // Reserved / IGMP
+    }
+    a.op(RET, SNAP); // Unusual IPv4 protocols (GRE, ESP, AH, SCTP, IP-in-IP, etc.)
+
     a.label("v6?");
     a.op(LD_B_ABS, link);
     a.op(AND, 0xf0);
-    a.jump(JEQ, 0x60, Next, L("drop"));
+    a.jump(JEQ, 0x60, Next, L("ip_drop"));
+    a.op(LD_IMM, 0);
+    a.op(ST, 4); // M4: no IPv4 ID
     a.op(LDX_IMM, 40);
     a.op(LD_B_ABS, link + 6);
-    a.jump(JEQ, 6, L("tcp"), L("udp?"));
+    a.jump(JEQ, 6, L("tcp"), Next);
+    a.label("v6_proto");
+    a.jump(JEQ, 17, L("udp"), Next);
+    a.jump(JEQ, 58, L("icmp6"), Next);
+    a.jump(JEQ, 2, L("ip_drop"), Next); // IGMP
+    // IPv6 extension headers (0=Hop-by-Hop, 43=Routing, 44=Fragment, 60=DestOpts) and unusual protocols (GRE, ESP, etc.)
+    // pass to userspace where `packet::ip_packet` walks extension headers.
+    a.op(RET, SNAP);
 
-    // X is the length of the IP header from here on.
+    a.label("ip_drop");
+    a.op(RET, 0);
+
+    // X is the length of the IP header (+4 for 802.1Q VLAN) from here on.
     a.label("tcp");
     a.op(LD_B_IND, link + 13);
     a.jump(JSET, 0x05, L("keep"), Next); // Reset, or done sending
@@ -131,6 +188,8 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JSET, 0x10, L("little"), Next); // The answer to a connection being opened, which tells who asked for it
     a.label("content");
     a.op(ST, 0); // M0: flags
+    a.op(LD_H_IND, link);
+    a.op(ST, 2); // M2: source port
     a.op(LD_H_IND, link + 2);
     a.op(ST, 1); // M1: destination port
     a.op(LD_B_IND, link + 12);
@@ -140,6 +199,12 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.op(TAX, 0);
     // X now points at the content. Reading past the end of a packet drops it.
     a.op(LD_B_IND, link);
+    a.op(ST, 3); // M3: first payload byte
+    a.op(LD_MEM, 1);
+    a.jump(JEQ, 53, L("keep"), Next); // DNS over TCP
+    a.op(LD_MEM, 2);
+    a.jump(JEQ, 53, L("keep"), Next);
+    a.op(LD_MEM, 3);
     a.jump(JEQ, 0x17, L("drop"), Next); // Encrypted content
     a.jump(JEQ, 0x16, L("hello"), Next);
     a.jump(JEQ, 0x15, L("alert?"), Next);
@@ -218,8 +283,7 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     }
     a.op(RET, 0);
 
-    a.label("udp?");
-    a.jump(JEQ, 17, Next, L("icmp?"));
+    a.label("udp");
     a.op(LD_H_IND, link);
     a.jump(JEQ, 53, L("keep"), Next);
     a.jump(JEQ, 5353, L("keep"), Next); // Devices on the local network that say what they are called
@@ -243,6 +307,8 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.jump(JEQ, 0xc0, L("keep"), Next); // QUIC, while the connection is being made
     a.jump(JEQ, 0, L("tunnel?"), L("sample")); // Not QUIC at all
     a.label("tunnel?");
+    a.op(LD_H_IND, link + 4);
+    a.jump(JGT, 11, Next, L("sample")); // Short UDP (< 4 payload bytes) cannot be WireGuard/OpenVPN; still sample peer
     a.op(LD_W_IND, link + 8);
     a.jump(JEQ, 0x0100_0000, L("little"), Next); // WireGuard asks
     a.jump(JEQ, 0x0200_0000, L("little"), Next); // and answers
@@ -252,14 +318,7 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     a.label("small?");
     a.op(LD_H_IND, link + 4);
     a.jump(JGT, 168, L("sample"), L("little"));
-    a.label("icmp?");
-    a.jump(JEQ, 1, L("icmp4"), Next);
-    a.jump(JEQ, 58, L("icmp6"), Next);
-    // Routine link, multicast, and IPsec protocols are ignored; unusual IP protocols are kept for inspection.
-    for routine in [0, 2, 50] {
-        a.jump(JEQ, routine, L("drop"), Next);
-    }
-    a.op(RET, SNAP);
+
     a.label("icmp4");
     a.op(LD_B_IND, link);
     for kind in [3, 11] {
@@ -268,7 +327,12 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     for kind in [0, 8] {
         a.jump(JEQ, kind, L("keep"), Next); // Echo request / reply
     }
-    a.op(RET, 0);
+    // Routine ICMPv4 control messages are dropped; other types (Timestamp, Mask, custom) are kept for inspection.
+    for routine in [4, 5, 9, 10, 12] {
+        a.jump(JEQ, routine, L("drop"), Next);
+    }
+    a.op(RET, SNAP);
+
     a.label("icmp6");
     a.op(LD_B_IND, link);
     for kind in [1, 3] {
@@ -277,12 +341,27 @@ pub fn program(link: u32) -> Vec<bpf_insn> {
     for kind in [128, 129] {
         a.jump(JEQ, kind, L("keep"), Next); // Echo request / reply
     }
-    a.op(RET, 0);
-    // The kernel does not know who an app talks to through an open UDP port, such as a VPN. One packet in 64 tells.
-    // What picks them is the content, where most protocols are encrypted and so as good as random.
+    // Routine ICMPv6 control, MLD, and NDP messages are dropped; other types are kept for inspection.
+    for routine in [2, 4, 130, 131, 132, 133, 134, 135, 136, 137, 143] {
+        a.jump(JEQ, routine, L("drop"), Next);
+    }
+    a.op(RET, SNAP);
+
+    // The kernel does not know who an app talks to through an open UDP port, such as a VPN.
+    // Sample via UDP checksum (works for short/fixed payloads), IPv4 ID (works under TX checksum offload),
+    // and payload bytes (works for encrypted traffic).
     a.label("sample");
+    a.op(LD_H_IND, link + 6);
+    a.jump(JEQ, 0, L("sample_id"), Next);
+    a.jump(JSET, 0x7f, L("sample_id"), L("sample_hit"));
+    a.label("sample_id");
+    a.op(LD_MEM, 4);
+    a.jump(JEQ, 0, L("sample_body"), Next);
+    a.jump(JSET, 0x7f, L("sample_body"), L("sample_hit"));
+    a.label("sample_body");
     a.op(LD_H_IND, link + 8 + 16);
     a.jump(JSET, 0x3f, L("drop"), Next);
+    a.label("sample_hit");
     a.op(RET, SAMPLE);
     a.label("drop");
     a.op(RET, 0);
@@ -392,26 +471,56 @@ mod tests {
             let sampled = (0..=255u8).filter(|i| keeps(&udp(v6, 50000, 5000, &[[0; 17].as_slice(), &[*i, 0]].concat()))).count();
             assert_eq!(sampled, 4);
         }
-        for (v6, protocol, kept, other) in [(false, 1, &[0, 3, 8, 11][..], &[5, 13][..]), (true, 58, &[1, 3, 128, 129][..], &[135, 136][..])] {
+        for (v6, protocol, kept, other) in [
+            (false, 1, &[0, 3, 8, 11, 13, 14][..], &[4, 5, 9, 10, 12][..]),
+            (true, 58, &[1, 3, 128, 129, 200][..], &[2, 4, 130, 133, 135, 136, 143][..]),
+        ] {
             assert!(kept.iter().all(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
             assert!(!other.iter().any(|kind| keeps(&ip(v6, protocol, &[&[*kind][..], &[0; 40]].concat(), false))));
         }
-        for v6 in [false, true] {
-            // Unusual raw IP protocols (GRE=47, SCTP=132) pass; routine protocols (HOPOPT=0, IGMP=2, ESP=50) drop.
-            for proto in [47, 132] {
-                assert!(keeps(&ip(v6, proto, &[0; 40], false)));
-            }
-            for proto in [0, 2, 50] {
-                assert!(!keeps(&ip(v6, proto, &[0; 40], false)));
-            }
+        // Unusual raw IP protocols (GRE=47, ESP=50, SCTP=132) pass; IPv4 proto 0 and IGMP=2 drop.
+        // IPv6 Next Header 0 (Hop-by-Hop) and other extension headers pass so userspace can walk them.
+        for proto in [47, 50, 132] {
+            assert!(keeps(&ip(false, proto, &[0; 40], false)));
+            assert!(keeps(&ip(true, proto, &[0; 40], false)));
         }
+        assert!(!keeps(&ip(false, 0, &[0; 40], false)));
+        assert!(keeps(&ip(true, 0, &[0; 40], false)), "IPv6 Hop-by-Hop must not be dropped");
+        assert!(!keeps(&ip(false, 2, &[0; 40], false)) && !keeps(&ip(true, 2, &[0; 40], false)));
+        // DNS over TCP port 53 (with payload) passes in both directions; empty ACKs drop.
+        for v6 in [false, true] {
+            assert!(keeps(&tcp(v6, 50000, 53, 1, PUSH, b"\x00\x10query_bytes_here")));
+            assert!(keeps(&tcp(v6, 53, 50000, 1, ACK, b"\x00\x10answer_bytes_here")));
+            assert!(!keeps(&tcp(v6, 50000, 53, 1, ACK, b"")));
+        }
+        // Short unconnected UDP packets (< 18 B) are sampled via UDP checksum and IPv4 ID.
+        let csum_sampled = (1..=255u16).filter(|&csum| {
+            let mut p = udp(true, 50000, 5000, b"hi");
+            p[40 + 6..40 + 8].copy_from_slice(&csum.to_be_bytes());
+            keeps(&p)
+        }).count();
+        assert_eq!(csum_sampled, 1, "1 in 128 for checksum 1..=255 (128)");
+        let id_sampled = (1..=255u16).filter(|&id| {
+            let mut p = udp(false, 50000, 5000, b"hi");
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            keeps(&p)
+        }).count();
+        assert_eq!(id_sampled, 1, "1 in 128 for IPv4 ID 1..=255 (128)");
+
         assert!(keeps(&udp(false, 5353, 5353, b"hello")) && !keeps(&udp(false, 50000, 5353, b"hello")));
         let l2 = |kind: [u8; 2], first: u8| [&[9; 12][..], &kind, &[first, 1, 8, 0, 6, 4, 0, 1], &[0; 20]].concat();
         // ARP passes on Ethernet with LITTLE snaplen, not on tunnel links.
         assert_eq!(run_len(14, &l2([0x08, 0x06], 0)), LITTLE);
         assert!(!runs(4, &l2([0x08, 0x06], 0)));
+        // 802.1Q VLAN-tagged IPv4/IPv6/ARP frames are filtered just like untagged frames.
+        let vlan = |inner_eth: [u8; 2], payload: &[u8]| [&[9; 12][..], &[0x81, 0x00, 0x00, 0x0a], &inner_eth, payload].concat();
+        assert_eq!(run_len(14, &vlan([0x08, 0x00], &tcp(false, 50000, 443, 1, PUSH, &client_hello("vlan.example", 0)))), SNAP);
+        assert_eq!(run_len(14, &vlan([0x86, 0xdd], &udp(true, 50000, 53, b"query"))), SNAP);
+        assert_eq!(run_len(14, &vlan([0x08, 0x06], &[0; 28])), LITTLE);
+        assert!(!runs(14, &vlan([0x08, 0x00], &tcp(false, 50000, 443, 1, PUSH, &[0x17, 3, 3, 0, 5, 1, 2, 3, 4, 5]))));
+        assert!(!runs(14, &vlan([0x81, 0x00], &[0; 20])));
         // IEEE 802.3 length frames and routine L2 EtherTypes are dropped.
-        for routine in [0x0040u16, 0x05dc, 0x8035, 0x8100, 0x8808, 0x8809, 0x8863, 0x8864, 0x888e, 0x88a8, 0x88c7, 0x88cc, 0x88f7, 0x890d, 0x9000] {
+        for routine in [0x0040u16, 0x05dc, 0x8035, 0x8808, 0x8809, 0x8863, 0x8864, 0x888e, 0x88a8, 0x88c7, 0x88cc, 0x88f7, 0x890d, 0x9000] {
             assert!(!runs(14, &l2(routine.to_be_bytes(), 0)), "routine EtherType {routine:#06x} should drop");
         }
         // Unusual L2 EtherTypes are sampled with SAMPLE snaplen, even if payload starts with 0x45 or 0x60.

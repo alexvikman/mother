@@ -505,6 +505,11 @@ public struct SecurityCheck {
         } else if !outside.isEmpty, [.adHoc, .none].contains(f.signature) || { if case .other = f.signature { true } else { false } }() {
             add(Self.homebrew(p.path) ? .low : .medium, Self.unvouched, ["Signature: \(f.signature.description)"] + places + origin,
                 "Most malware for Mac is unsigned or signed ad hoc. So is what you build yourself or install with Homebrew.")
+        } else if !outside.isEmpty, f.signature == .unknown {
+            let total = outside.reduce(0.0) { $0 + $1.up + $1.down }, count = outside.reduce(0) { $0 + $1.count }
+            add(total >= 100_000 || count >= 10 ? .medium : .low, "Used the internet, but its file could not be checked",
+                ["Signature: \(f.signature.description)"] + places + origin,
+                "The program ended before Mother could read its file, or only an administrator can read it. Short-lived system helpers and malware that closes or deletes itself quickly look the same.")
         }
 
         // Who it talks to
@@ -535,7 +540,8 @@ public struct SecurityCheck {
         }
         // DNS-over-HTTPS / DNS-over-TLS bypasses macOS' DNS so Mother cannot see the lookups.
         let doh = outside.filter { Self.isEncryptedDNS($0.flow) }
-        if !doh.isEmpty, !Self.dohNormalApps.contains(p.app.lowercased()), !Self.dohNormalApps.contains(p.process.lowercased()) {
+        let isNormalDoH = isTrusted && (Self.dohNormalApps.contains(p.app.lowercased()) || Self.dohNormalApps.contains(p.process.lowercased()))
+        if !doh.isEmpty, !isNormalDoH {
             add(!isTrusted || isShell ? .high : .medium, "Bypasses system DNS with encrypted DNS", Self.summary(doh) + script + origin,
                 "This app talks directly to an encrypted DNS server instead of using macOS DNS, which hides what names it looks up from Mother and from DNS filters. Privacy apps and some VPNs also do this.")
         }

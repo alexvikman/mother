@@ -146,6 +146,12 @@ import Testing
         #expect(dohSigns.count == 2)
         #expect(!dohSigns.contains { $0.app == "Safari" })
         #expect(tracker.findings(window: 300).contains { $0.title == "DNS bypass" })
+
+        // An untrusted binary pretending to be Safari must NOT get the browser DoH exemption.
+        let spoofSigns = SecurityCheck(tracker: tracker, listeners: [], startup: []) { path, _ in
+            ProgramFacts(path: path, signature: .none)
+        }.run()
+        #expect(spoofSigns.contains { $0.app == "Safari" && $0.level == .high && $0.title == "Bypasses system DNS with encrypted DNS" })
     }
 
     // MARK: - #6 & #7: ICMP, raw protocols, JA4 & SNI mismatch

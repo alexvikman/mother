@@ -366,6 +366,7 @@ public struct RawProtocolActivity: Sendable, Equatable {
         case 4: "IP-in-IP"
         case 41: "IPv6-in-IPv4"
         case 47: "GRE"
+        case 50: "ESP (IPsec)"
         case 51: "AH"
         case 89: "OSPF"
         case 132: "SCTP"
